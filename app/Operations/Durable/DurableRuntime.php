@@ -61,6 +61,7 @@ use Symfony\Component\Messenger\Worker;
  */
 final class DurableRuntime
 {
+    public private(set) bool $stopRequested = false;
     public FencedEventStoreInterface $events;
     public DbalWorkflowMetadataStore $metadata;
     public WorkflowRegistry $workflows;
@@ -229,13 +230,17 @@ final class DurableRuntime
                 /** @var callable|int $previous */
                 $previous = pcntl_signal_get_handler($signal);
                 $signals[$signal] = $previous;
-                pcntl_signal($signal, $worker->stop(...));
+                pcntl_signal($signal, function () use ($worker): void {
+                    $this->stopRequested = true;
+                    $worker->stop();
+                });
             }
         }
 
         try {
             $worker->run(['stop_when_empty' => $once]);
         } finally {
+            $this->stopRequested = false;
             foreach ($signals as $signal => $handler) {
                 pcntl_signal($signal, $handler);
             }

@@ -27,14 +27,16 @@ final readonly class IntegrationWorkCommands
 
     /**
      * Save or resume the Input run before admitting discovery; failed admission leaves replayable work.
+     * Refresh uses the configured external Input's previously completed baseline.
      */
     #[ConsoleCommand('input:discover')]
-    public function discover(string $inputId): void
+    public function discover(string $inputId, string $intent = 'complete'): void
     {
         $configuration = $this->configurations->read('input', $inputId);
+        $inputId = $configuration['id'];
         $this->discovery->lock($inputId);
         try {
-            $run = $this->discovery->start($configuration);
+            $run = $this->discovery->start($configuration, $intent);
             // Save the replayable run before admission. A failed admission leaves it resumable.
             $assignment = $this->worker->do(new DiscoverInput($run['id']));
         } finally {

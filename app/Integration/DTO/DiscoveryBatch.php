@@ -17,6 +17,7 @@ final class DiscoveryBatch
     /** @var list<\App\Integration\DTO\DiscoveredItem> */
     #[Rules\IsArrayList]
     public array $items;
+    /** @var array{more?: string, finished?: array{kind: string, refresh_state?: ?string, deficiencies?: array, diagnostic?: array}} */
     #[IsProtocolValue('array')]
     public array $progress;
 }

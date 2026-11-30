@@ -42,6 +42,10 @@ final readonly class AcquisitionAdmission
             throw new RuntimeException('Finish discovery before admitting acquisitions.');
         }
 
+        if ($this->discovery->configuration($runId)['component'] === 'external') {
+            return ['first_assignment_id' => null, 'assignment_id' => null, ...$this->read($runId)];
+        }
+
         $this->database->connect()->execute(new Query('SELECT pg_advisory_lock(hashtext(current_schema()), hashtext(?))', ['acquisition-admission:' . $runId]));
         try {
             $db = $this->database->connect();
@@ -120,6 +124,7 @@ final readonly class AcquisitionAdmission
     public function read(string $runId, string $after = ''): array
     {
         $this->discovery->read($runId);
+        $blocked = $this->discovery->configuration($runId)['component'] === 'external';
         $row = $this->database->connect()->fetchFirst(new Query(<<<'SQL'
         SELECT r.admission_cursor, r.status AS discovery_status,
             (SELECT count(*) FROM discovery_items d WHERE d.run_id = r.id) AS total,
@@ -159,7 +164,12 @@ final readonly class AcquisitionAdmission
             'outstanding' => (int) $row['outstanding'],
             'failed' => $failed,
             'cursor' => $row['admission_cursor'],
-            'status' => $failed > 0 ? 'failed' : ($row['discovery_status'] === 'finished' && (int) $row['settled'] === (int) $row['total'] ? 'complete' : 'running'),
+            'status' => match (true) {
+                $blocked => 'blocked',
+                $failed > 0 => 'failed',
+                $row['discovery_status'] === 'finished' && (int) $row['settled'] === (int) $row['total'] => 'complete',
+                default => 'running',
+            },
             'items' => $items,
             'next' => $next,
         ];

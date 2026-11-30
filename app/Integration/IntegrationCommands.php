@@ -6,7 +6,7 @@ use Tempest\Console\Console;
 use Tempest\Console\ConsoleCommand;
 
 /**
- * Expose persistent in-process Input and Broadcast configuration through Tempest.
+ * Expose persistent Input and Broadcast configuration through Tempest.
  *
  * Commands report JSON configuration only; they never discover or move bytes.
  */
@@ -37,6 +37,15 @@ final readonly class IntegrationCommands
     public function createInput(string $component, string $root): void
     {
         $this->report($this->configurations->create('input', $component, $root));
+    }
+
+    /**
+     * Probe and resolve an opaque source using an explicitly selected installed Input.
+     */
+    #[ConsoleCommand(name: 'input:create-external', description: 'Configure an Input by resolving a source with an exact installed plugin revision.')]
+    public function createExternalInput(string $plugin, string $revision, string $component, string $reference): void
+    {
+        $this->report($this->configurations->createExternalInput($plugin, $revision, $component, $reference));
     }
 
     /**

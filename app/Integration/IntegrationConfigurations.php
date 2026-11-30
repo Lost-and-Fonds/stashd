@@ -5,6 +5,7 @@ namespace App\Integration;
 use App\Administration\VaultConfig;
 use InvalidArgumentException;
 use RuntimeException;
+use stdClass;
 use Symfony\Component\Uid\Uuid;
 use Tempest\Database\Database;
 use Tempest\Database\Migrations\CreateMigrationsTable;
@@ -16,9 +17,8 @@ use function Tempest\Database\query;
 /**
  * Save Input and Broadcast settings in a separate database schema.
  *
- * Filesystem is the only integration available here so far. Saving settings never
- * creates source, destination or Vault contents. Database locks make callers check
- * and save one configuration at a time, preventing conflicting roots.
+ * Saving settings never creates source, destination or Vault contents. Database
+ * locks serialize configuration and prevent conflicting Filesystem roots.
  *
  * @phpstan-type Configuration array{id: string, kind: string, component: string, settings: array<string, mixed>}
  */
@@ -33,6 +33,7 @@ final readonly class IntegrationConfigurations
         private FilesystemRoots $roots,
         private OperationsDatabase $database,
         private MigrationManager $migrations,
+        private ExternalInputRunner $external,
     ) {}
 
     /**
@@ -54,6 +55,52 @@ final readonly class IntegrationConfigurations
             }
 
             $this->migrations->up();
+        });
+    }
+
+    /**
+     * Resolve a source with exactly the selected package before saving an immutable Input.
+     *
+     * No process runs inside the configuration transaction. Installing a revision
+     * does not change an existing Input; selecting another revision creates a separate Input.
+     *
+     * @return Configuration
+     */
+    public function createExternalInput(string $plugin, string $revision, string $component, string $reference): array
+    {
+        if ($this->external->invoke($plugin, $revision, $component, 'can-resolve', $reference)['result'] !== true) {
+            throw new InvalidArgumentException('The selected external Input does not recognize this source.');
+        }
+
+        $result = $this->external->invoke($plugin, $revision, $component, 'resolve', $reference)['result'];
+        $resolved = $result instanceof stdClass ? $result->ok ?? null : null;
+        if (! $resolved instanceof stdClass) {
+            throw new InvalidArgumentException('The selected external Input could not resolve this source.');
+        }
+
+        $settings = [
+            'plugin' => $plugin,
+            'revision' => $revision,
+            'component' => $component,
+            'resolved_input_id' => ExternalInputWire::text($resolved->id),
+        ];
+        $database = $this->database->connect();
+
+        return $this->database->transaction(function () use ($database, $settings): array {
+            $this->lock($database);
+            $encoded = json_encode($settings, JSON_THROW_ON_ERROR);
+            $existing = $database->fetchFirst(new Query(
+                "SELECT id, kind, component, settings FROM configurations WHERE kind = 'input' AND component = 'external' AND settings = CAST(? AS jsonb)",
+                [$encoded],
+            ));
+            if ($existing !== null) {
+                return $this->decode($existing);
+            }
+
+            $record = ['id' => Uuid::v7()->toString(), 'kind' => 'input', 'component' => 'external', 'settings' => $settings];
+            $database->execute(query('configurations')->insert(id: $record['id'], kind: 'input', component: 'external', settings: $encoded));
+
+            return $record;
         });
     }
 

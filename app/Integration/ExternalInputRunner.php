@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Integration;
 
+use App\Integration\DTO\DiscoveryRequest;
 use Closure;
 use RuntimeException;
 use stdClass;
@@ -37,6 +38,79 @@ final readonly class ExternalInputRunner
             throw new RuntimeException('Expected can-resolve or resolve and a timeout in (0, 60] seconds.');
         }
 
+        $params = ['source' => ['reference' => $reference, 'values' => []]];
+        if ($operation === 'resolve') {
+            $params['credentials'] = [];
+        }
+
+        return $this->run($plugin, $revision, $component, $operation, $params, $timeout, $cancelled);
+    }
+
+    /**
+     * Deliver discoveries to a caller that saves each batch before this runner replies.
+     *
+     * The caller owns the run and decides its outcome from stored progress on any failure.
+     *
+     * @param Closure(array): void $commit
+     * @param Closure(): bool $cancelled
+     */
+    public function discover(
+        string $plugin,
+        string $revision,
+        string $component,
+        DiscoveryRequest $request,
+        Closure $commit,
+        Closure $cancelled,
+    ): void {
+        $result = $this->run(
+            $plugin,
+            $revision,
+            $component,
+            'discover',
+            [
+                'request' => [
+                    'input-id' => $request->input_id,
+                    'intent' => $request->intent,
+                    'options' => [],
+                    'continuation' => $request->continuation === null ? null : ['value' => $request->continuation],
+                    'refresh-state' => $request->refresh_state === null ? null : ['value' => $request->refresh_state],
+                    'maximum-items-per-batch' => $request->maximum_items_per_batch,
+                ],
+                'credentials' => [],
+            ],
+            60,
+            $cancelled,
+            $commit,
+            $request->maximum_items_per_batch,
+        )['result'];
+        if ($result instanceof stdClass && isset($result->error)) {
+            $error = ExternalInputWire::record($result->error, ['tag', 'value']);
+            $detail = ExternalInputWire::record($error->value, ['message', 'retryable']);
+            throw new RuntimeException(
+                'External discovery returned ' . ExternalInputWire::text($error->tag) . ' (plugin retryable: ' . ($detail->retryable === true ? 'yes' : 'no') . ').',
+            );
+        }
+    }
+
+    /**
+     * Run one correlated lifecycle request and service only its allowed callbacks.
+     *
+     * @param array<string, mixed> $params
+     * @param (Closure(): bool)|null $cancelled
+     * @param (Closure(array): void)|null $commit
+     * @return array{revision: string, invocation: string, result: bool|stdClass}
+     */
+    private function run(
+        string $plugin,
+        string $revision,
+        string $component,
+        string $operation,
+        array $params,
+        float $timeout,
+        ?Closure $cancelled,
+        ?Closure $commit = null,
+        int $batchLimit = 0,
+    ): array {
         $installed = $this->packages->input($plugin, $revision, $component);
         $argv = [
             '/usr/bin/python3',
@@ -133,17 +207,17 @@ final readonly class ExternalInputRunner
                 return $cancelled === null ? $remaining : min($remaining, 100_000_000);
             };
             $hello = $this->read($output, 4096, $budget);
-            $this->record($hello, ['protocol', 'kind', 'id', 'method', 'params']);
-            $params = $this->record($hello->params, ['min', 'max', 'max-frame-bytes']);
-            $maximum = $params->{'max-frame-bytes'};
+            ExternalInputWire::record($hello, ['protocol', 'kind', 'id', 'method', 'params']);
+            $negotiation = ExternalInputWire::record($hello->params, ['min', 'max', 'max-frame-bytes']);
+            $maximum = $negotiation->{'max-frame-bytes'};
             if (
                 $hello->protocol !== 1
                 || $hello->kind !== 'request'
                 || $hello->method !== 'hello'
                 || ! is_string($hello->id)
                 || $hello->id === ''
-                || $params->min !== 1
-                || $params->max !== 1
+                || $negotiation->min !== 1
+                || $negotiation->max !== 1
                 || ! is_int($maximum)
                 || $maximum < 4096
                 || $maximum > 4_294_967_295
@@ -157,11 +231,6 @@ final readonly class ExternalInputRunner
                 4096,
                 $budget,
             );
-            $params = ['source' => ['reference' => $reference, 'values' => []]];
-            if ($operation === 'resolve') {
-                $params['credentials'] = [];
-            }
-
             $this->write(
                 $input,
                 ['protocol' => 1, 'kind' => 'request', 'id' => 'input', 'invocation' => $invocation, 'method' => 'stashd:plugin/input-plugin.' . $operation, 'params' => $params],
@@ -169,7 +238,10 @@ final readonly class ExternalInputRunner
                 $budget,
             );
             $callbacks = [];
-            for ($callbackCount = 0; $callbackCount <= 100; $callbackCount++) {
+            $diagnostics = 0;
+            $finished = false;
+            $callbackLimit = $commit === null ? 100 : 1000;
+            while (true) {
                 $frame = $this->read($output, self::MAX_FRAME, $budget);
                 if (($frame->protocol ?? null) !== 1 || ($frame->invocation ?? null) !== $invocation) {
                     throw new RuntimeException('Unexpected RPC invocation.');
@@ -179,30 +251,55 @@ final readonly class ExternalInputRunner
                     break;
                 }
 
-                $this->record($frame, ['protocol', 'kind', 'id', 'invocation', 'method', 'params']);
+                ExternalInputWire::record($frame, ['protocol', 'kind', 'id', 'invocation', 'method', 'params']);
                 if (
-                    $operation !== 'resolve'
+                    $operation === 'can-resolve'
                     || $frame->kind !== 'request'
-                    || $frame->method !== 'stashd:plugin/logging-host.log'
                     || ! is_string($frame->id)
                     || $frame->id === ''
                     || $frame->id === 'input'
-                    || isset($callbacks[$frame->id])
-                    || $callbackCount === 100
+                    || count($callbacks) === $callbackLimit
                 ) {
                     throw new RuntimeException('Unexpected or excessive RPC capability call.');
                 }
 
-                if (! is_string($this->record($frame->params, ['message'])->message)) {
-                    throw new RuntimeException('Invalid RPC diagnostic.');
+                $callback = hash('sha256', $frame->id);
+                if (isset($callbacks[$callback])) {
+                    throw new RuntimeException('Repeated RPC capability request.');
                 }
 
-                $callbacks[$frame->id] = true;
-                $this->logger->info('External Input reported a diagnostic.', ['invocation' => $invocation, 'revision' => $revision]);
-                $this->write($input, ['protocol' => 1, 'kind' => 'response', 'id' => $frame->id, 'invocation' => $invocation, 'result' => null], $maximum, $budget);
+                $callbacks[$callback] = true;
+                $budget();
+                $failure = null;
+                $reply = null;
+                if ($commit !== null && $frame->method === 'stashd:plugin/input-host.commit-discovery-batch') {
+                    $batch = ExternalInputWire::record($frame->params, ['batch'])->batch;
+                    $count = ExternalInputWire::batchCount($batch);
+                    if ($finished === true || $count > $batchLimit) {
+                        $failure = new RuntimeException('Discovery batch is outside the active run or exceeds the host limit.');
+                        $reply = ['error' => 'rejected'];
+                    } else {
+                        $batch = ExternalInputWire::batch($batch);
+                        // If storage throws, close the channel without claiming an outcome.
+                        $commit($batch);
+                        $finished = isset($batch['progress']['finished']);
+                        $reply = ['ok' => null];
+                    }
+                } else {
+                    if ($finished === true || ++$diagnostics > 100) {
+                        throw new RuntimeException('Unexpected or excessive RPC capability call.');
+                    }
+
+                    $this->diagnostic($operation, $frame, $invocation, $revision);
+                }
+
+                $this->write($input, ['protocol' => 1, 'kind' => 'response', 'id' => $frame->id, 'invocation' => $invocation, 'result' => $reply], $maximum, $budget);
+                if ($failure !== null) {
+                    throw $failure;
+                }
             }
 
-            $this->record($frame, ['protocol', 'kind', 'id', 'invocation', 'result']);
+            ExternalInputWire::record($frame, ['protocol', 'kind', 'id', 'invocation', 'result']);
             if ($frame->id !== 'input') {
                 throw new RuntimeException('Unmatched RPC response.');
             }
@@ -220,17 +317,31 @@ final readonly class ExternalInputRunner
     }
 
     /**
-     * Require precisely the named members before interpreting a wire record.
-     *
-     * @param list<string> $fields
+     * Validate the supported diagnostic callbacks without trusting plugin text in host logs.
      */
-    private function record(mixed $value, array $fields): stdClass
+    private function diagnostic(string $operation, stdClass $frame, string $invocation, string $revision): void
     {
-        if (! $value instanceof stdClass || count(get_object_vars($value)) !== count($fields) || array_diff($fields, array_keys(get_object_vars($value))) !== []) {
-            throw new RuntimeException('Invalid RPC record.');
+        if ($frame->method === 'stashd:plugin/logging-host.log') {
+            ExternalInputWire::text(ExternalInputWire::record($frame->params, ['message'])->message);
+            $this->logger->info('External Input reported a diagnostic.', ['invocation' => $invocation, 'revision' => $revision]);
+
+            return;
         }
 
-        return $value;
+        if ($operation === 'discover' && $frame->method === 'stashd:plugin/progress-host.report-progress') {
+            $progress = ExternalInputWire::record(ExternalInputWire::record($frame->params, ['progress'])->progress, ['stage', 'fraction']);
+            ExternalInputWire::text($progress->stage);
+            $fraction = $progress->fraction;
+            if ($fraction !== null && (! is_int($fraction) && ! is_float($fraction) || ! is_finite($fraction) || $fraction < 0 || $fraction > 1)) {
+                throw new RuntimeException('Invalid RPC progress fraction.');
+            }
+
+            $this->logger->info('External Input reported discovery progress.', ['invocation' => $invocation, 'revision' => $revision, 'fraction' => $fraction]);
+
+            return;
+        }
+
+        throw new RuntimeException('Unexpected or excessive RPC capability call.');
     }
 
     /**
@@ -243,9 +354,9 @@ final readonly class ExternalInputRunner
         }
 
         if ($value instanceof stdClass && property_exists($value, 'error')) {
-            $result = $this->record($value, ['error']);
-            $error = $this->record($result->error, ['tag', 'value']);
-            $detail = $this->record($error->value, ['message', 'retryable']);
+            $result = ExternalInputWire::record($value, ['error']);
+            $error = ExternalInputWire::record($result->error, ['tag', 'value']);
+            $detail = ExternalInputWire::record($error->value, ['message', 'retryable']);
             if (
                 ! in_array(
                     $error->tag,
@@ -255,37 +366,36 @@ final readonly class ExternalInputRunner
                 || ! is_string($detail->message)
                 || ! is_bool($detail->retryable)
             ) {
-                throw new RuntimeException('Invalid Input resolution error.');
+                throw new RuntimeException('Invalid Input lifecycle error.');
             }
 
             return $result;
         }
 
-        $result = $this->record($value, ['ok']);
-        $input = $this->record($result->ok, ['id', 'canonical-reference', 'estimated-item-count', 'size-bytes', 'size-estimated', 'metadata']);
+        $result = ExternalInputWire::record($value, ['ok']);
+        if ($operation === 'discover') {
+            if ($result->ok !== null) {
+                throw new RuntimeException('Invalid RPC discovery lifecycle success.');
+            }
+
+            return $result;
+        }
+
+        $input = ExternalInputWire::record($result->ok, ['id', 'canonical-reference', 'estimated-item-count', 'size-bytes', 'size-estimated', 'metadata']);
         $count = $input->{'estimated-item-count'};
         $size = $input->{'size-bytes'};
         if (
             ! is_string($input->id)
             || $input->{'canonical-reference'} !== null && ! is_string($input->{'canonical-reference'})
             || $count !== null && (! is_int($count) || $count < 0 || $count > 4_294_967_295)
-            || $size !== null
-            && (! is_string($size) || preg_match('/\\A(?:0|[1-9][0-9]{0,19})\\z/', $size) !== 1 || strlen($size) === 20 && strcmp($size, '18446744073709551615') > 0)
+            || $size !== null && (! is_string($size) || ! ExternalInputWire::unsigned($size))
             || ! is_bool($input->{'size-estimated'})
             || $size === null && $input->{'size-estimated'} === true
-            || ! is_array($input->metadata)
         ) {
             throw new RuntimeException('Invalid resolved Input.');
         }
 
-        foreach ($input->metadata as $facet) {
-            $facet = $this->record($facet, ['schema', 'json']);
-            if (! is_string($facet->schema) || $facet->schema === '' || ! is_string($facet->json)) {
-                throw new RuntimeException('Invalid resolved Input metadata.');
-            }
-
-            PluginJson::validateObject($facet->json);
-        }
+        ExternalInputWire::metadata($input->metadata);
 
         return $result;
     }
@@ -369,8 +479,9 @@ final readonly class ExternalInputRunner
             $reads = $writing ? [] : [$stream];
             $writes = $writing ? [$stream] : [];
             $except = null;
-            $ready = stream_select($reads, $writes, $except, intdiv($remaining, 1_000_000_000), intdiv($remaining % 1_000_000_000, 1000));
+            $ready = @stream_select($reads, $writes, $except, intdiv($remaining, 1_000_000_000), intdiv($remaining % 1_000_000_000, 1000));
             if ($ready === false) {
+                $budget();
                 throw new RuntimeException('Plugin transport was interrupted.');
             }
         } while ($ready === 0);
