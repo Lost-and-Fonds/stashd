@@ -37,7 +37,7 @@ final readonly class DiscoveryBatchValidator
      *
      * Invalid output throws before any of the batch is saved.
      */
-    public function validate(array $batch, int $maximumItems): DiscoveryBatch
+    public function validate(array $batch, int $maximumItems, bool $external = false): DiscoveryBatch
     {
         $this->check(DiscoveryBatch::class, $batch);
         if ($this->validator->validateValue($batch['items'], new HasCount(max: $maximumItems)) !== []) {
@@ -58,7 +58,7 @@ final readonly class DiscoveryBatchValidator
         /** @var array $progress */
         $progress = $batch['progress'];
         if (array_keys($progress) === ['more']) {
-            if ($this->validator->validateValue($progress['more'], new \Tempest\Validation\Rules\IsNotEmptyString()) !== []) {
+            if (! is_string($progress['more']) || ! $external && $progress['more'] === '') {
                 throw new RuntimeException('Discovery continuation must be a nonempty string.');
             }
         } elseif (array_keys($progress) === ['finished']) {

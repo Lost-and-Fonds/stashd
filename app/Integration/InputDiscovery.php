@@ -12,7 +12,7 @@ use Closure;
  * Core does not interpret adapter-specific IDs, references, metadata or scan positions.
  * Only Core's callback may accept a batch and save its files and progress together.
  *
- * @phpstan-type Item array{id: string, reference: string, source: ?array, size_bytes: ?int, size_estimated: bool, metadata: list<array{schema: string, json: string}>}
+ * @phpstan-type Item array{id: string, reference: string, source: ?array, size_bytes: int|string|null, size_estimated: bool, metadata: list<array{schema: string, json: string}>}
  * @phpstan-type Batch array{items: list<Item>, progress: array}
  */
 interface InputDiscovery

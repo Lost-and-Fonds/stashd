@@ -128,3 +128,7 @@ php tempest input:external peer "$peer_revision" input can-resolve "$root/packag
 test ! -e "$STASHD_PLUGIN_ROOT/$peer_revision/write-check"
 
 printf 'Published Input, revision selection, rejection, transport and sandbox checks passed.\n'
+
+if [[ ${1:-} == --with-discovery ]]; then
+    bash tests/fixtures/verify-external-discovery.sh "$root" "$revision"
+fi

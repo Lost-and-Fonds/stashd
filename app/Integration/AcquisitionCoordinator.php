@@ -113,16 +113,20 @@ final readonly class AcquisitionCoordinator
     public function catalogue(string $runId, ?AssignmentContext $context): array
     {
         $run = $this->discovery->read($runId);
+        $external = $this->discovery->configuration($runId)['component'] === 'external';
         $this->discovery->lock($run['input_id']);
         try {
-            $this->reassociate($run['input_id'], $context);
+            if (! $external) {
+                $this->reassociate($run['input_id'], $context);
+            }
+
             $after = '';
             do {
                 $page = $this->discovery->items($runId, $after, 100);
                 assert(is_array($page['items']), 'Discovery returns bounded saved observations.');
                 foreach ($page['items'] as $item) {
                     assert(is_array($item), 'Each observation is a discovery record.');
-                    $this->store->start($runId, $run['input_id'], $item['id'], $context);
+                    $this->store->start($runId, $run['input_id'], $item['id'], $context, awaitingAdapter: $external);
                 }
 
                 $after = $page['next'];

@@ -92,6 +92,29 @@ final readonly class PublicationAuthority implements MutationAuthority
     }
 
     /**
+     * Detect lost execution while waiting on a subprocess, without opening a transaction.
+     *
+     * This observation can become stale immediately; mutations still require protect().
+     */
+    public function isCurrent(AssignmentContext $context): bool
+    {
+        $owner = $this->claims->current;
+        if ($owner === null || (string) $this->claims->domain?->attemptId !== (string) $context->attemptId) {
+            return false;
+        }
+
+        $database = $this->connections->journal;
+
+        return (
+            $database->fetchOne('SELECT current_attempt FROM operation_demands WHERE uuid = ? AND assignment_id = ?', [
+                $context->demandId->uuidFor(Demand::class),
+                $context->assignmentId->uuidFor(Assignment::class),
+            ]) === $context->attemptId->uuidFor(Attempt::class)
+            && SessionActivityClaims::owns($database, $owner)
+        );
+    }
+
+    /**
      * Protect a model write using the current Activity, including inside a service transaction.
      * DBAL owns nesting; an open transaction alone never establishes authority.
      *

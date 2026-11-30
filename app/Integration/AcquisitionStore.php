@@ -77,10 +77,11 @@ final readonly class AcquisitionStore
      *
      * Retries return the existing attempt. The caller must hold the Input lock.
      * A worker context fences Item, source mapping and attempt creation together.
+     * External discoveries reserve the same identities but await an acquisition adapter.
      */
-    public function start(string $run, string $input, string $source, ?AssignmentContext $context = null): array
+    public function start(string $run, string $input, string $source, ?AssignmentContext $context = null, bool $awaitingAdapter = false): array
     {
-        $work = function () use ($run, $input, $source): array {
+        $work = function () use ($run, $input, $source, $awaitingAdapter): array {
             $database = $this->database->connect();
             $saved = $database->fetchFirst(query('acquisition_sources')->select('item_uri')->where('input_id', $input)->where('source_id', $source));
             $uri = $saved['item_uri'] ?? 'urn:uuid:' . Uuid::v7()->toString();
@@ -99,7 +100,15 @@ final readonly class AcquisitionStore
                 return $attempt;
             }
 
-            $attempt = ['id' => Uuid::v7()->toString(), 'run_id' => $run, 'source_id' => $source, 'item_uri' => $uri, 'status' => 'acquiring', 'result' => null, 'error' => null];
+            $attempt = [
+                'id' => Uuid::v7()->toString(),
+                'run_id' => $run,
+                'source_id' => $source,
+                'item_uri' => $uri,
+                'status' => $awaitingAdapter ? 'awaiting_adapter' : 'acquiring',
+                'result' => null,
+                'error' => null,
+            ];
             $database->execute(query('acquisition_attempts')->insert(...$attempt));
 
             return $attempt;

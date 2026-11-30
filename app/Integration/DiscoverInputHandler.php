@@ -7,6 +7,7 @@ namespace App\Integration;
 use App\Catalogue\Catalogue;
 use App\Operations\Authority\PublicationAuthority;
 use App\Operations\DTO\AssignmentContext;
+use App\Operations\Durable\DurableRuntime;
 use App\Operations\HandlesJob;
 use App\Operations\Models\Result;
 
@@ -24,6 +25,7 @@ final readonly class DiscoverInputHandler
         private AcquisitionCoordinator $acquisition,
         private Catalogue $catalogue,
         private PublicationAuthority $authority,
+        private DurableRuntime $runtime,
     ) {}
 
     /**
@@ -32,7 +34,12 @@ final readonly class DiscoverInputHandler
     public function __invoke(DiscoverInput $job, AssignmentContext $context): void
     {
         $run = $this->discovery->read($job->runId);
-        $result = $this->discovery->discover($run['input_id'], $job->runId);
+        $result = $this->discovery->discover(
+            $run['input_id'],
+            $job->runId,
+            $context,
+            fn (): bool => $this->runtime->stopRequested || ! $this->authority->isCurrent($context),
+        );
         $this->acquisition->catalogue($job->runId, $context);
         $this->catalogue->discovered($job->runId, $context);
         Result::record($this->authority, $context, json_encode($result, JSON_THROW_ON_ERROR));
