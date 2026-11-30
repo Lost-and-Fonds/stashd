@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   round-trip:
-    name: Real application round trips (100 / 1000 / pinned 10000)
+    name: Real application round trips (100 / 1,000; 10,000 on release)
     # A PR closing without a merge must not run the expensive fixture.
     if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
     runs-on: ubuntu-24.04
@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 240
     services:
       postgres:
-        image: postgres:16.13-alpine
+        image: postgres:18.7-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: stashd-disposable-ci
@@ -33,7 +33,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
@@ -82,7 +82,7 @@ jobs:
           # One private key for every fresh process/retry in this job, never an ephemeral per-worker key.
           php -r 'file_put_contents(".env", "ENVIRONMENT=testing\nSIGNING_KEY=" . base64_encode(random_bytes(32)) . "\n"); chmod(".env", 0600);'
           printf '%s\n' '{"dsn":"pgsql:host=lerd-postgres;port=5432;dbname=postgres","username":"postgres","password":"stashd-disposable-ci"}' > tmp/transaction-projection-admin.json
-          php -r '$db = new PDO("pgsql:host=lerd-postgres;port=5432;dbname=postgres", "postgres", "stashd-disposable-ci"); if ($db->query("SHOW server_version_num")->fetchColumn() < 160000) { exit(1); }'
+          php -r '$db = new PDO("pgsql:host=lerd-postgres;port=5432;dbname=postgres", "postgres", "stashd-disposable-ci"); $version = $db->query("SHOW server_version_num")->fetchColumn(); if ($version < 180000 || $version >= 190000) { fwrite(STDERR, "Expected PostgreSQL 18, got server_version_num=$version\n"); exit(1); }'
 
       - name: Prove the full workflow with 100 Items
         timeout-minutes: 5
@@ -93,6 +93,7 @@ jobs:
         run: ./bin/test.sh tests/Stress/Integration/FilesystemRoundTripPr5StressTest.php --filter='1,000 Items' --compact --colors=never
 
       - name: Measure the pinned 10000-Item Vault-only round trip and corruption control
+        if: github.event_name == 'release'
         timeout-minutes: 180
         run: ./bin/test.sh tests/Stress/Integration/FilesystemRoundTripPr5StressTest.php --filter='pinned 10,000 Items' --compact --colors=never
 
