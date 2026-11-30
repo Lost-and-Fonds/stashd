@@ -435,16 +435,13 @@ not be reset or dropped.
 
 ## Automated workflow integration
 
-`.github/workflows/microtext-stress.yml` now executes the **real application**
-test in three separate, ordered steps: **100 → 1,000 → pinned 10,000**. The
-illustrative `cp -a` job is removed. The test itself retains independent source
-and output/reference checks, actual source deletion, inode checks and corrupted
-output rejection. A failed smaller case prevents larger cases from running.
-
-Heavy execution remains limited to **merged PR closures targeting dev, release
-publication and manual dispatch**. An ordinary PR update does not run stress;
-closing an unmerged PR does not run it either. Routine CI still runs the small
-regressions. All action revisions are pinned.
+`.github/workflows/microtext-stress.yml` runs the real application for **100
+and 1,000 Items** after a PR merges into `dev`, on publication of a release,
+and on manual dispatch. **Only published releases** run the pinned 10,000-Item
+case, after the two smaller cases pass. Each case retains independent source
+and output checks, source deletion, inode checks and corrupted output
+rejection. Routine PR CI still runs the small regressions. All action
+revisions are pinned.
 
 The job creates one private `.env` with a random **32-byte signing key once**,
 before any acceptance process. Every worker and retry uses that same key; each

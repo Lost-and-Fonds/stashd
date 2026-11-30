@@ -57,9 +57,9 @@ First inspect the merged implementation and current architectural notes, especia
 - Establish the smallest *single-file* authentic Stash → Input → Catalogue → Job → Vault → Broadcast round trip with independent output verification, ideally as an acceptance test written first.
 - Extend to bounded directory discovery, repeatability and exact version updates, still with tiny smoke fixtures.
 - Introduce explicit fault-injection/restart and filesystem confinement tests before scaling.
-- Use the pinned 10,000-file fixture in the separate post-merge/release workflow. The full stress stage should call actual app entrypoints, then externally verify outputs and produce measurements.
+- Reserve the pinned 10,000-file fixture for release runs. The full stress stage should call actual app entrypoints, then externally verify outputs and produce measurements.
 - Split the work into focused PRs targeting `dev`, preserving the existing user-first success contracts. Follow repository `AGENTS.md` (Tempest-first; database models extend shared `AppPersistenceModel` where relevant). Do not introduce generic orchestration, new workflow engines, a second file storage subsystem or unsupported guarantees simply for the stress test.
 
 ## Workflow frequency
 
-The standalone `.github/workflows/microtext-stress.yml` runs on **merged PRs targeting `dev`**, published releases and manual dispatch. A merely closed PR does not run it. The normal PR CI should execute only lightweight unit/smoke checks, **never 10,000-file round trips**. The stress workflow runs the corpus self-check for now; it does *not* claim to test preservation or publication until later implementation wires them in.
+The standalone `.github/workflows/microtext-stress.yml` runs real 100- and 1,000-Item round trips after a PR merges into `dev`, when a release is published, and on manual dispatch. Only published releases run the pinned 10,000-Item round trip. Closing a PR without merging it does not run the workflow.
