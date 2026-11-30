@@ -2,15 +2,15 @@
 
 `.github/workflows/ci.yml` runs on pull requests to `dev`, pushes to `dev` and
 `main`, and manual dispatch. One Ubuntu 24.04 job uses PHP 8.5, Composer 2.10.3,
-and a disposable PostgreSQL 16.13 service. Actions are pinned to commit SHAs.
+and a disposable PostgreSQL 18.7 service. Actions are pinned to commit SHAs.
 Only Composer download archives are cached, keyed by the committed lockfile;
 `vendor/`, discovery caches, fixture credentials and databases are never cached.
 Dependencies, including development tools, are installed from `composer.lock`.
 
 Checks use the existing non-mutating `github:fmt`, `github:lint` and
 `github:analyse` Composer scripts, then `./bin/test.sh --compact --colors=never`.
-The wrapper's existing `CI` path calls Pest directly, without Lerd. One test
-process runs the entire configured suite, including Filesystem, PostgreSQL,
+The wrapper's existing `CI` path calls Pest directly, without Lerd. Two test
+processes run the entire configured suite, including Filesystem, PostgreSQL,
 OCFL, HTTP, SIGKILL, transaction recovery and historical-pin proofs. Intentional
 incomplete tests remain reported as incomplete, not converted to passing tests.
 The local `composer qa` command is not used in CI because it includes formatting
@@ -38,8 +38,9 @@ administrator or a CI-only fixture implementation.
 
 ## Local reproduction
 
-From the Core checkout, install the lockfile and configure the existing private
-Lerd test administrator as described in
+From the Core checkout, use a PostgreSQL 18 Lerd service (verify with
+`SHOW server_version;`), install the lockfile and configure the existing
+private Lerd test administrator as described in
 `../preservation/recoverable-transactions-phase2.md`. Then run:
 
 ```sh
@@ -51,10 +52,15 @@ STASHD_TEST_PROCESSES=1 ./bin/test.sh --compact --colors=never
 git diff --exit-code
 ```
 
-On a disposable non-Lerd Linux host with PHP 8.5 and PostgreSQL 16, use the same
+On a disposable non-Lerd Linux host with PHP 8.5 and PostgreSQL 18, use the same
 loopback hostname mapping and temporary configuration as the workflow, then run
 `CI=true STASHD_TEST_PROCESSES=1 ./bin/test.sh --compact --colors=never`.
 Never map that hostname to a persistent or remote database. Remove the private
 configuration afterwards. The workflow has a 20-minute job limit and a 12-minute
 test limit; superseded runs are cancelled. No branch protection, deployment,
 release publishing or coverage service is configured here.
+
+Both database-backed workflows use `postgres:18.7-alpine` and check the actual
+server major over PDO. They rely on the image's disposable storage with its
+default PostgreSQL 18 `PGDATA`. For persistent mounts or existing PostgreSQL 16
+data, follow the [upgrade guide](postgresql-18.md).

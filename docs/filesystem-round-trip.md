@@ -51,7 +51,7 @@ The synchronous commands documented below remain available for diagnostics.
 
 ## Configure through the CLI
 
-Use the normal Lerd shell (`lerd shell`) and Tempest CLI. Provision a PostgreSQL
+Use the normal Lerd shell (`lerd shell`) and Tempest CLI. Provision a PostgreSQL 18
 database and an unprivileged application owner first. Supply these environment
 settings through the normal application environment/secret provider:
 

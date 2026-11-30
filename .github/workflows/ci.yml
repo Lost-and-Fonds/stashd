@@ -16,12 +16,12 @@ concurrency:
 
 jobs:
   qa:
-    name: PHP 8.5 / PostgreSQL 16
+    name: PHP 8.5 / PostgreSQL 18
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16.13-alpine
+        image: postgres:18.7-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: stashd-disposable-ci
@@ -29,7 +29,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
@@ -83,7 +83,7 @@ jobs:
           mkdir -p tmp
           php -r 'file_put_contents(".env", "ENVIRONMENT=testing\nSIGNING_KEY=" . base64_encode(random_bytes(32)) . "\n"); chmod(".env", 0600);'
           printf '%s\n' '{"dsn":"pgsql:host=lerd-postgres;port=5432;dbname=postgres","username":"postgres","password":"stashd-disposable-ci"}' > tmp/transaction-projection-admin.json
-          php -r '$db = new PDO("pgsql:host=lerd-postgres;port=5432;dbname=postgres", "postgres", "stashd-disposable-ci"); if ($db->query("SHOW server_version_num")->fetchColumn() < 160000) { exit(1); }'
+          php -r '$db = new PDO("pgsql:host=lerd-postgres;port=5432;dbname=postgres", "postgres", "stashd-disposable-ci"); $version = $db->query("SHOW server_version_num")->fetchColumn(); if ($version < 180000 || $version >= 190000) { fwrite(STDERR, "Expected PostgreSQL 18, got server_version_num=$version\n"); exit(1); }'
 
       - name: Complete Pest suite including acceptance and crash recovery
         timeout-minutes: 12
