@@ -1,4 +1,7 @@
+mod acquisition;
 mod filesystem;
+
+pub use acquisition::{ACQUISITION, acquire, acquisition_status, admit_acquisition};
 
 use std::path::{Path, PathBuf};
 

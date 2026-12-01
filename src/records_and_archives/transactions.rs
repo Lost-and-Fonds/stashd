@@ -176,6 +176,21 @@ impl Vault {
         id: String,
         uri: String,
         sources: BTreeMap<String, PathBuf>,
+        metadata: Value,
+        pins: Vec<Pin>,
+    ) -> Result<Seal> {
+        let sources = sources
+            .into_iter()
+            .map(|(key, path)| Ok((key, Payload::acquire(&path)?)))
+            .collect::<Result<_>>()?;
+        self.seal_transaction(id, uri, sources, metadata, pins)
+    }
+
+    fn seal_transaction(
+        &self,
+        id: String,
+        uri: String,
+        sources: BTreeMap<String, Payload>,
         mut metadata: Value,
         pins: Vec<Pin>,
     ) -> Result<Seal> {
@@ -196,10 +211,10 @@ impl Vault {
             .prefix(&format!("{bucket}.preparing-"))
             .tempdir_in(descriptor_path(&transactions))?;
         let mut changes = BTreeMap::new();
-        for (key, path) in sources {
+        for (key, payload) in sources {
             asset_id(&uri, &key)?;
             validate_metadata_name(&key)?;
-            let Payload::Acquired { mut file, evidence } = Payload::acquire(&path)? else {
+            let Payload::Acquired { mut file, evidence } = payload else {
                 return Err(Error::msg("Expected an acquired file"));
             };
             let name = format!("custody-{}", changes.len());
@@ -338,6 +353,59 @@ impl Vault {
     fn journal_directory(&self, id: &str) -> Result<File> {
         let path = format!("extensions/stashd-transactions/{}", bucket(id)?);
         Ok(confined_open(&self.root, &path, OFlags::DIRECTORY)?)
+    }
+
+    /// Preserve one Filesystem acquisition or independently verify unchanged content.
+    /// The admitted transaction ID is stable across Operations Attempts.
+    pub(crate) fn preserve_filesystem(
+        &self,
+        transaction: &str,
+        uri: String,
+        source: impl FnOnce() -> Result<PathBuf>,
+        provenance: Value,
+    ) -> Result<Value> {
+        let journal_path = format!("extensions/stashd-transactions/{}", bucket(transaction)?);
+        if present(&self.root, &journal_path)? {
+            return self.finalize_filesystem(transaction);
+        }
+        let path = source()?;
+        let acquired = Payload::acquire(&path)?;
+        let id = item_id(&uri)?;
+        let mut metadata = serde_json::json!({ "stashd.filesystem.source": provenance });
+        compatible_metadata(&mut metadata)?;
+        if let Some(head) = self.verified_head(&id)? {
+            let (_, item) = self.read_item(&id, Some(head))?;
+            let original = asset_id(&uri, "original")?;
+            if item.metadata.get("stashd.filesystem.source")
+                == metadata.get("stashd.filesystem.source")
+                && let Some(pin) = item.pins.iter().find(|pin| pin.object_id == original)
+            {
+                verify_pin(self, &uri, pin)?;
+                let asset = self.read_asset(&pin.object_id, pin.version)?;
+                if asset.files.get("data.bin") == Some(acquired.evidence()?) {
+                    return Ok(serde_json::json!({
+                        "status":"unchanged", "transaction_id":transaction,
+                        "item":{"object_id":id,"version":head}, "pin":pin,
+                    }));
+                }
+            }
+        }
+        self.seal_transaction(
+            transaction.into(),
+            uri,
+            BTreeMap::from([("original".into(), acquired)]),
+            metadata,
+            Vec::new(),
+        )?;
+        self.finalize_filesystem(transaction)
+    }
+
+    fn finalize_filesystem(&self, transaction: &str) -> Result<Value> {
+        let completion = self.recover_transaction(transaction)?;
+        self.release_transaction_custody(transaction)?;
+        Ok(serde_json::json!({
+            "status":"preserved", "transaction_id":completion.transaction_id, "item":completion.item,
+        }))
     }
 }
 

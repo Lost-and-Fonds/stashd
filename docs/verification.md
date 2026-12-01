@@ -75,6 +75,14 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   position. Coverage and all 120 paths/identities were observed independently;
   changed rescan preserved existing memberships without altering the Vault.
   Reproduce with `cargo build --locked && python3 -B tests/discovery_acceptance.py`.
+- 2026-12-02: verified 101 Filesystem acquisitions through real worker and
+  local custody. Two concurrent refill requests admitted a total of 100;
+  independent PostgreSQL confirmed the bound. After SIGKILL at candidate seal,
+  the successor ran with that file removed, published from private custody,
+  and released its redundant copy. All 101 Items and Assets were independently
+  hashed and an unchanged rescan added no version or custody bytes. Reproduce
+  after building the fault binary below:
+  `python3 -B tests/acquisition_acceptance.py .local/stashd-core-fault`.
 
 ## Reproduce the preservation checks
 

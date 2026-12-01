@@ -25,6 +25,13 @@ pub(in crate::records_and_archives) enum Payload {
 }
 
 impl Payload {
+    pub fn evidence(&self) -> Result<&Evidence> {
+        match self {
+            Self::Acquired { evidence, .. } => Ok(evidence),
+            Self::Record(_) => Err(Error::msg("Expected an acquired byte stream")),
+        }
+    }
+
     pub fn acquire(path: &Path) -> Result<Self> {
         let mut source = open_source(path)?;
         let before = source.metadata()?;
@@ -32,12 +39,15 @@ impl Payload {
         io::copy(&mut source, &mut file)?;
         file.rewind()?;
         let evidence = Evidence::measure(&mut file)?;
+        source.rewind()?;
+        let reread = Evidence::measure(&mut source)?;
         let after = source.metadata()?;
         let current = open_source(path)?.metadata()?;
         if before.dev() != current.dev()
             || before.ino() != current.ino()
             || before.len() != after.len()
             || before.len() != evidence.size
+            || evidence != reread
             || before.mtime() != after.mtime()
             || before.mtime_nsec() != after.mtime_nsec()
             || before.ctime() != after.ctime()

@@ -328,6 +328,9 @@ async fn work(
                 .await
                 .and_then(|result| Ok(serde_json::to_value(result)?)),
             crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
+            crate::integration::ACQUISITION => {
+                crate::integration::acquire(&attempt, root.clone()).await
+            }
             _ => Err(Error::msg("No executor installed for the Job type")),
         };
         let outcome = match result {
@@ -419,6 +422,34 @@ async fn discoveries(
             .await?
             .to_string(),
     );
+    Ok(())
+}
+
+/// Admit a bounded refill of per-file acquisition work from a finished Run.
+#[command("input:acquire")]
+async fn acquire_input(
+    run: Uuid,
+    #[arg(long)] interactive: bool,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let priority = if interactive {
+        Priority::Interactive
+    } else {
+        Priority::Routine
+    };
+    console.line(
+        crate::integration::admit_acquisition(&run.to_string(), config.root()?, priority)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Read saved acquisition progress without starting any new work.
+#[command("input:admission")]
+async fn acquisition_status(run: Uuid, console: &mut Console) -> Result<()> {
+    console.line(crate::integration::acquisition_status(&run.to_string()).await?);
     Ok(())
 }
 

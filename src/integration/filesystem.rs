@@ -256,6 +256,11 @@ fn valid_name(name: &str) -> bool {
             .is_some_and(|bytes| bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
+pub(super) fn valid_relative(path: &str) -> bool {
+    path.split('/')
+        .all(|part| !matches!(part, "" | "." | "..") && valid_name(part))
+}
+
 fn open_relative(parent: &File, relative: &str, flags: OFlags) -> std::io::Result<File> {
     let access = if flags.contains(OFlags::PATH) {
         OFlags::empty()
