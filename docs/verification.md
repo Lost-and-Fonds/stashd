@@ -47,3 +47,39 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   during publication. `cargo build --locked` and
   `cargo clippy --locked --all-targets -- -D warnings` passed.
   See the coverage matrix for unimplemented paths.
+- 2026-12-02: added unpacked native package import and sandboxed Input
+  probe/resolve. Installed the public SDK example in an isolated Composer root
+  and checked Git pins. Its probe/resolve and exact revision checks passed.
+  The independent PHP peer passed runtime isolation, descriptor closure,
+  loopback denial, typed and malformed frames, timeout and SIGTERM descendant
+  cleanup. Re-ran PostgreSQL and Vault foundation checks successfully.
+
+## Reproduce the plugin checks
+
+Keep tooling and files in an unused private `.local` directory. The reference
+checkout is read only. The host needs `/usr/bin/php` with supported SDK
+extensions, Composer, and working unprivileged Bubblewrap namespaces.
+
+```sh
+mkdir -p .local/sdk-proof
+git clone --depth 1 --branch v0.4.0 \
+  https://github.com/Lost-and-Fonds/stashd-php-sdk.git .local/sdk-proof/sdk
+test "$(git -C .local/sdk-proof/sdk rev-parse HEAD)" = dc1807ed302b54683455ba442dad2f7a14f99862
+cp -pR .local/sdk-proof/sdk/examples/minimal-input .local/sdk-proof/fixture
+env -u COMPOSER_AUTH -u COMPOSER_VENDOR_DIR \
+  COMPOSER_HOME="$PWD/.local/sdk-proof/composer" GIT_CONFIG_NOSYSTEM=1 \
+  GIT_CONFIG_GLOBAL=/dev/null /usr/bin/php /usr/bin/composer \
+  --working-dir="$PWD/.local/sdk-proof/fixture" install \
+  --no-dev --no-scripts --no-plugins --no-interaction --no-progress
+git -C ../core show 4f8c835:tests/fixtures/external-input-peer.php \
+  > .local/sdk-proof/external-input-peer.php
+cargo build --locked
+python3 -B tests/plugin_acceptance.py \
+  .local/sdk-proof/fixture .local/sdk-proof/external-input-peer.php
+```
+
+The test checks both Composer lock pins and the actual two vendor checkout
+commits/cleanliness. The full test uses production commands; `ps`, `/proc` and
+a live loopback listener independently observe behavior. The PID observations
+are scoped to a uniquely named temporary fixture. No use of installed production
+plugins, global Composer configuration, or existing Vaults is necessary.

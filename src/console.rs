@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::operations::{self, Outcome, Priority, WorkKey};
+use crate::plugins::{InputMethod, Packages, run_input};
 use crate::records_and_archives::{Inspection, Vault, Version};
 
 #[derive(Clone, Section)]
@@ -206,5 +207,59 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
     .await?
     .ok_or_else(|| Error::msg("Assignment not found"))?;
     console.line(json);
+    Ok(())
+}
+
+#[derive(Clone, Section)]
+struct PluginConfig {
+    #[env("STASHD_PLUGIN_ROOT")]
+    root: Option<String>,
+}
+
+impl PluginConfig {
+    fn root(&self) -> Result<PathBuf> {
+        self.root.as_ref().map(PathBuf::from).ok_or_else(|| {
+            Error::msg("Set STASHD_PLUGIN_ROOT to the absolute path of the private plugin store")
+        })
+    }
+}
+
+/// Import an unpacked plugin package as an immutable revision.
+#[command("plugin:install")]
+async fn install_plugin(
+    path: PathBuf,
+    config: Section<PluginConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let installed = task::spawn_blocking(move || Packages::open(&root)?.install(&path)).await??;
+    console.line(serde_json::to_string(&installed)?);
+    Ok(())
+}
+
+/// Run probe or resolve against an exact external Input package revision.
+#[command("input:external")]
+async fn external_input(
+    plugin: String,
+    revision: String,
+    component: String,
+    method: InputMethod,
+    reference: String,
+    #[arg(long, default_value_t = 10)] timeout: u64,
+    console: &mut Console,
+) -> Result<()> {
+    let root = laravel::config().section::<PluginConfig>().root()?;
+    let packages = Packages::open(&root)?;
+    let reply = run_input(
+        packages,
+        plugin,
+        revision,
+        component,
+        method,
+        reference,
+        Duration::from_secs(timeout),
+    )
+    .await?;
+    console.line(reply.to_string());
     Ok(())
 }

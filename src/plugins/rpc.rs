@@ -1,0 +1,427 @@
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+use std::str::FromStr;
+use std::time::Duration;
+
+use laravel::{Error, Result, task};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
+use uuid::Uuid;
+
+use super::json as strict_json;
+use super::packages::{Input, Packages};
+
+const HELLO_LIMIT: u32 = 4096;
+const RECEIVE_LIMIT: u32 = 1_048_576;
+const MAX_DIAGNOSTICS: usize = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputMethod {
+    CanResolve,
+    Resolve,
+}
+
+impl FromStr for InputMethod {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "can-resolve" => Ok(Self::CanResolve),
+            "resolve" => Ok(Self::Resolve),
+            _ => Err(Error::msg("Expected can-resolve or resolve")),
+        }
+    }
+}
+
+pub(crate) async fn run_input(
+    packages: Packages,
+    plugin: String,
+    revision: String,
+    component: String,
+    method: InputMethod,
+    reference: String,
+    deadline: Duration,
+) -> Result<Value> {
+    if deadline.is_zero() || deadline > Duration::from_secs(60) {
+        return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
+    }
+    let selected = revision.clone();
+    let input =
+        task::spawn_blocking(move || packages.input(&plugin, &selected, &component)).await??;
+    let mut terminated = signal(SignalKind::terminate())?;
+    let mut interrupted = signal(SignalKind::interrupt())?;
+    let mut child = sandbox(input)?;
+    let invocation = Uuid::new_v4().simple().to_string();
+    let result = tokio::select! {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, reference, &invocation)) => {
+            response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
+        }
+        _ = terminated.recv() => Err(Error::msg("Plugin invocation cancelled")),
+        _ = interrupted.recv() => Err(Error::msg("Plugin invocation cancelled")),
+    };
+    if child.try_wait()?.is_none() {
+        child.start_kill()?;
+        tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .map_err(|_| Error::msg("Plugin namespace supervisor did not exit"))??;
+    }
+    Ok(json!({ "revision": revision, "invocation": invocation, "result": result? }))
+}
+
+fn sandbox(input: Input) -> Result<Child> {
+    let mut command = Command::new("/usr/bin/prlimit");
+    command
+        .args([
+            "--as=536870912",
+            "--cpu=60",
+            "--fsize=16777216",
+            "--nofile=64",
+            "--core=0",
+            "--",
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--cap-drop",
+            "ALL",
+            "--new-session",
+            "--die-with-parent",
+            "--clearenv",
+        ])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for path in ["/usr", "/bin", "/lib", "/lib64"] {
+        if Path::new(path).is_dir() {
+            command.args(["--ro-bind", path, path]);
+        }
+    }
+    command
+        .args([
+            "--dev",
+            "/dev",
+            "--size",
+            "16777216",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+        ])
+        .arg(input.root)
+        .args([
+            "/plugin",
+            "--chdir",
+            "/plugin",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "PHP_INI_SCAN_DIR",
+            "",
+            "--",
+        ])
+        .arg(Path::new("/plugin").join(input.executable));
+    // SAFETY: only a raw async-signal-safe Linux syscall and errno handling run
+    // after fork. Keep the stdlib's error pipe usable until exec but inherit
+    // no descriptors except configured stdin/stdout/stderr in the launcher.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(command.spawn()?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hello {
+    protocol: u32,
+    kind: String,
+    id: String,
+    method: String,
+    params: HelloParams,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct HelloParams {
+    min: u32,
+    max: u32,
+    max_frame_bytes: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum Incoming {
+    Response {
+        protocol: u32,
+        id: String,
+        invocation: String,
+        result: Value,
+    },
+    Request {
+        protocol: u32,
+        id: String,
+        invocation: String,
+        method: String,
+        params: Value,
+    },
+}
+
+async fn exchange(
+    child: &mut Child,
+    method: InputMethod,
+    reference: String,
+    invocation: &str,
+) -> Result<Value> {
+    let mut send = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::msg("Plugin stdin is unavailable"))?;
+    let mut recv = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::msg("Plugin stdout is unavailable"))?;
+    let hello: Hello = serde_json::from_value(read_frame(&mut recv, HELLO_LIMIT).await?)?;
+    if hello.protocol != 1
+        || hello.kind != "request"
+        || hello.method != "hello"
+        || hello.id.is_empty()
+        || hello.params.min != 1
+        || hello.params.max != 1
+        || hello.params.max_frame_bytes < HELLO_LIMIT
+    {
+        return Err(Error::msg("Invalid RPC hello"));
+    }
+    write_frame(
+        &mut send,
+        HELLO_LIMIT,
+        json!({
+            "protocol": 1, "kind": "response", "id": hello.id,
+            "result": {"protocol": 1, "min": 1, "max": 1, "max-frame-bytes": RECEIVE_LIMIT}
+        }),
+    )
+    .await?;
+    let limit = hello.params.max_frame_bytes;
+    let source = json!({ "reference": reference, "values": [] });
+    let (name, params) = match method {
+        InputMethod::CanResolve => (
+            "stashd:plugin/input-plugin.can-resolve",
+            json!({"source": source}),
+        ),
+        InputMethod::Resolve => (
+            "stashd:plugin/input-plugin.resolve",
+            json!({"source": source, "credentials": []}),
+        ),
+    };
+    let request_id = "input";
+    write_frame(
+        &mut send,
+        limit,
+        json!({
+            "protocol": 1, "kind": "request", "id": request_id, "invocation": invocation,
+            "method": name, "params": params
+        }),
+    )
+    .await?;
+    let mut callbacks = HashSet::new();
+    loop {
+        match serde_json::from_value(read_frame(&mut recv, RECEIVE_LIMIT).await?)? {
+            Incoming::Response {
+                protocol,
+                id,
+                invocation: peer,
+                result,
+            } => {
+                validate_invocation(protocol, &peer, invocation)?;
+                if id != request_id {
+                    return Err(Error::msg("Unmatched RPC response"));
+                }
+                validate_result(method, &result)?;
+                return Ok(result);
+            }
+            Incoming::Request {
+                protocol,
+                id,
+                invocation: peer,
+                method: capability,
+                params,
+            } => {
+                validate_invocation(protocol, &peer, invocation)?;
+                if method != InputMethod::Resolve
+                    || capability != "stashd:plugin/logging-host.log"
+                    || id.is_empty()
+                    || id == request_id
+                    || callbacks.len() >= MAX_DIAGNOSTICS
+                    || !callbacks.insert(id.clone())
+                {
+                    return Err(Error::msg("Unexpected or excessive RPC capability call"));
+                }
+                if !record(&params, &["message"])?["message"].is_string() {
+                    return Err(Error::msg("Invalid RPC diagnostic"));
+                }
+                tracing::info!(invocation, "External Input reported a diagnostic");
+                write_frame(
+                    &mut send,
+                    limit,
+                    json!({
+                        "protocol": 1, "kind": "response", "id": id,
+                        "invocation": invocation, "result": null
+                    }),
+                )
+                .await?;
+            }
+        }
+    }
+}
+
+fn validate_invocation(protocol: u32, peer: &str, invocation: &str) -> Result<()> {
+    if protocol != 1 || peer != invocation {
+        return Err(Error::msg("Unexpected RPC invocation"));
+    }
+    Ok(())
+}
+
+fn validate_result(method: InputMethod, result: &Value) -> Result<()> {
+    if method == InputMethod::CanResolve {
+        return if result.is_boolean() {
+            Ok(())
+        } else {
+            Err(Error::msg("Invalid Input probe result"))
+        };
+    }
+    if result.get("error").is_some() {
+        let error = &record(result, &["error"])?["error"];
+        let variant = record(error, &["tag", "value"])?;
+        let detail = record(&variant["value"], &["message", "retryable"])?;
+        if !matches!(
+            variant["tag"].as_str(),
+            Some(
+                "unsupported"
+                    | "not-found"
+                    | "credential-denied"
+                    | "credential-unavailable"
+                    | "authentication"
+                    | "rate-limited"
+                    | "unavailable"
+                    | "invalid-data"
+                    | "failed"
+            )
+        ) || !detail["message"].is_string()
+            || !detail["retryable"].is_boolean()
+        {
+            return Err(Error::msg("Invalid Input resolution error"));
+        }
+        return Ok(());
+    }
+    let input = record(
+        &record(result, &["ok"])?["ok"],
+        &[
+            "id",
+            "canonical-reference",
+            "estimated-item-count",
+            "size-bytes",
+            "size-estimated",
+            "metadata",
+        ],
+    )?;
+    let count = &input["estimated-item-count"];
+    let size = &input["size-bytes"];
+    let estimated = &input["size-estimated"];
+    if !input["id"].is_string()
+        || !(input["canonical-reference"].is_null() || input["canonical-reference"].is_string())
+        || !(count.is_null()
+            || count
+                .as_u64()
+                .is_some_and(|value| u32::try_from(value).is_ok()))
+        || !estimated.is_boolean()
+        || !(size.as_str().is_some_and(canonical_u64)
+            || (size.is_null() && estimated.as_bool() == Some(false)))
+    {
+        return Err(Error::msg("Invalid resolved Input"));
+    }
+    let metadata = input["metadata"]
+        .as_array()
+        .ok_or_else(|| Error::msg("Invalid resolved Input metadata"))?;
+    for facet in metadata {
+        let facet = record(facet, &["schema", "json"])?;
+        if !facet["schema"]
+            .as_str()
+            .is_some_and(|schema| !schema.is_empty())
+        {
+            return Err(Error::msg("Invalid resolved Input metadata schema"));
+        }
+        let document = facet["json"]
+            .as_str()
+            .ok_or_else(|| Error::msg("Invalid resolved Input metadata document"))?;
+        if !strict_json::decode(document.as_bytes())?.is_object() {
+            return Err(Error::msg("Input metadata JSON must be an object"));
+        }
+    }
+    Ok(())
+}
+
+fn canonical_u64(value: &str) -> bool {
+    (value == "0"
+        || value
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| matches!(byte, b'1'..=b'9')))
+        && value.parse::<u64>().is_ok()
+}
+
+fn record<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .filter(|map| {
+            map.len() == fields.len() && fields.iter().all(|field| map.contains_key(*field))
+        })
+        .ok_or_else(|| Error::msg("Unexpected RPC record fields"))
+}
+
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin), limit: u32) -> Result<Value> {
+    let size = stream.read_u32().await?;
+    if size == 0 || size > limit {
+        return Err(Error::msg("RPC frame exceeds its limit or is empty"));
+    }
+    let mut bytes = vec![0; size as usize];
+    stream.read_exact(&mut bytes).await?;
+    let value = strict_json::decode(&bytes)?;
+    if !value.is_object() {
+        return Err(Error::msg("RPC frame must be a JSON object"));
+    }
+    Ok(value)
+}
+
+async fn write_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    limit: u32,
+    frame: Value,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(&frame)?;
+    let length = u32::try_from(bytes.len())?;
+    if length == 0 || length > limit {
+        return Err(Error::msg("RPC frame exceeds peer limit"));
+    }
+    stream.write_u32(length).await?;
+    stream.write_all(&bytes).await?;
+    Ok(())
+}

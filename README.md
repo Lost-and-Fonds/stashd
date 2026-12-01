@@ -45,3 +45,16 @@ Commands implemented so far:
 The [acceptance run](docs/verification.md) provisions its own PostgreSQL 18 and
 physical fixture directories. Do not point it at the development database or
 an existing Vault.
+
+For the external Input probe/resolve slice, create a private store and import
+an operator-prepared package:
+
+```sh
+mkdir -m 700 .local/plugins
+export STASHD_PLUGIN_ROOT="$PWD/.local/plugins"
+target/debug/stashd-core plugin:install /absolute/path/to/unpacked-package
+target/debug/stashd-core input:external minimal-input SHA256_REVISION input can-resolve fixture:binary
+```
+
+Use the exact `revision` in the install receipt. The host requires Bubblewrap;
+see the [published SDK acceptance checks](docs/verification.md#reproduce-the-plugin-checks).

@@ -87,7 +87,7 @@ validation and any future upstream atomic writer that meets the crash contract.
 
 ## 003: Plugin runtime evaluation
 
-**Decision to retain Bubblewrap; implementation pending at foundation.**
+**Accepted for unpacked native Input packages.**
 The released Laravel Rust process API provides fixed input, complete output
 and chunk callbacks; it does not expose interactive binary stdin plus an
 incremental reader able to check the size prefix before collecting output.
@@ -96,11 +96,31 @@ deadline. Bind only the installed revision and documented runtime paths;
 close inherited descriptors, clear environment, unshare PID and network,
 discard stderr, terminate the namespace/children on all exits. On this Linux
 host Bubblewrap 0.13.1 with unshared namespaces successfully ran system
-PHP 8.5.12. That is a prerequisite check, not an SDK interoperability proof.
-A PHP SDK process is a useful independent WIT/RPC oracle. `wit-bindgen` targets
+PHP 8.5.12 and the published SDK, independently built and pinned. `wit-bindgen` targets
 the Component Model; it does not encode this native JSON RPC transport. The
 published WIT/schema and RPC vectors govern validation. Keep manifest/schema
 checks versioned and run the original package without rewriting it.
+
+The bundled manifest is the byte-for-byte public generated schema (API
+`v0.19.1`, SHA-256 `c7c0e384c1c44190b4ada2ee83d4aedd82b2a329972885e600fab937759d7388`).
+`jsonschema` validation has no HTTP/file resolver features; duplicate-name
+rejection precedes schema or RPC interpretation. The operator provides a
+stable unpacked import directory. The installer copies bounded material into a
+private directory, confines component artifacts and contained symlinks, and
+publishes a digest-named revision by non-replacing rename. At launch it
+rechecks that digest. The versioned tree digest encodes relative entry names,
+kind, link targets, regular-file hashes and executable status unambiguously.
+It is local to Rust's operational store; existing PHP package-directory keys
+are not Rust keys. Re-import unpacked packages when migrating a deployment,
+retaining the mapping if migrating references. This is not a change to the
+manifest, wire or package artifact formats. No tag fallback is permitted.
+
+Use close-on-exec on inherited descriptors before `prlimit`/Bubblewrap,
+`kill_on_drop` for Tokio ownership and explicit supervisor cleanup for normal,
+timed-out, cancelled and failed exchanges. There is no OCI distribution path,
+aggregate per-plugin cgroup/process count, credential grant or external
+discovery/acquisition yet. Probe grants no callbacks; resolve grants at most
+100 diagnostic callbacks and logs only host-owned correlation fields.
 
 Use the framework's logging for safe metadata and typed event dispatch when
 Event Management has emitted facts. Do not equate an app dispatch, queue or

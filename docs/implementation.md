@@ -66,7 +66,7 @@ specifications distinguishable from verified behaviour.
    18, Vault identity/open, root sidecar reader, bounded CLI fixity worker.
    Verify these through real processes, independent database observations and
    historical Vault bytes before adding preservation effects.
-2. **Protocol and isolation.** Import and validate canonical manifests and
+2. **Protocol and isolation — probe/resolve slice verified.** Import and validate canonical manifests and
    immutable package revisions. Exercise real Bubblewrap processes, published
    PHP SDK, bounded duplex RPC, teardown and negative controls. Use #100's
    transaction/ack scenarios as the successor when wiring discovery.
