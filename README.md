@@ -50,6 +50,7 @@ Commands implemented so far:
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
 - `input:acquire <run-id>` refills at most 100 outstanding per-file Assignments; `input:admission <run-id>` reads settlement counts.
 - `stash:create`, `stash:input:attach` and `stash:items` manage and page through discovered membership.
+- `broadcast:create filesystem <absolute-root>` configures a destination. `stash:broadcast:select <stash> <broadcast>` freezes preserved Item versions. `broadcast:build` admits the selection and `broadcast:publication` shows completed reports.
 
 The [acceptance run](docs/verification.md) provisions its own PostgreSQL 18 and
 physical fixture directories. Do not point it at the development database or

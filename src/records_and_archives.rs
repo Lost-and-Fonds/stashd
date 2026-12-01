@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub(crate) use ocfl::boundary as publication_boundary;
 pub use ocfl::{Evidence, Inspection, Version};
 pub use projection::rebuild_projection;
 pub use records::{AssetRecord, ItemRecord, Pin, asset_id};

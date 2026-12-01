@@ -254,7 +254,7 @@ fn replace(directory: &Path, name: &str, bytes: &[u8], staged_boundary: &str) ->
 }
 
 #[cfg(feature = "publication-fault-injection")]
-pub(in crate::records_and_archives) fn boundary(point: &str) {
+pub(crate) fn boundary(point: &str) {
     if std::env::var("STASHD_PUBLICATION_PAUSE").as_deref() == Ok(point) {
         // SAFETY: SIGSTOP is a process signal to our own process.
         unsafe { libc::raise(libc::SIGSTOP) };
@@ -262,4 +262,4 @@ pub(in crate::records_and_archives) fn boundary(point: &str) {
 }
 
 #[cfg(not(feature = "publication-fault-injection"))]
-pub(in crate::records_and_archives) fn boundary(_: &str) {}
+pub(crate) fn boundary(_: &str) {}

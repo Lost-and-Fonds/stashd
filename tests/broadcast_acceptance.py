@@ -1,0 +1,117 @@
+"""Verify frozen historical Broadcast, lost report recovery, and no overwrite."""
+
+import json
+from pathlib import Path
+import shutil
+import tempfile
+
+from acceptance import PROJECT, application, await_state, child, cli, database, reply, snapshot
+from discovery_acceptance import pages
+
+
+def drain(env):
+    cli(env, "operations:work", "--once")
+
+
+def preserve(env, input_id):
+    run = reply(env, "input:discover", input_id)["run_id"]
+    drain(env)
+    while True:
+        reply(env, "input:acquire", run)
+        drain(env)
+        status = reply(env, "input:admission", run)
+        assert status["failed"] == 0, status
+        if status["status"] == "complete":
+            return run
+
+
+def contract(workspace, url, sql):
+    vault, source, output = [workspace / name for name in ("vault", "source", "output")]
+    vault.mkdir()
+    source.mkdir()
+    env = application(vault, url)
+    cli(env, "migrate", "--force")
+    reply(env, "vault:init")
+    (source / "nested").mkdir()
+    files = {"zero": b"", "binary space": b"\x00\xff", "nested/λ": b"original"}
+    for path, data in files.items():
+        (source / path).write_bytes(data)
+    input_id = reply(env, "input:create", "filesystem", str(source))["id"]
+    broadcast = reply(env, "broadcast:create", "filesystem", str(output))["id"]
+    assert not output.exists()
+    assert cli(env, "broadcast:create", "filesystem", str(source / "nested"), check=False).returncode != 0
+    stash = reply(env, "stash:create", "Broadcast fixture")["id"]
+    cli(env, "stash:input:attach", stash, input_id)
+    preserve(env, input_id)
+    selection = reply(env, "stash:broadcast:select", stash, broadcast)["id"]
+    (source / "nested/λ").write_bytes(b"later")
+    preserve(env, input_id)
+    shutil.rmtree(source)
+    archive = snapshot(vault)
+    build = reply(env, "broadcast:build", selection)["assignment_id"]
+    sql("""
+        CREATE FUNCTION hold_broadcast_report() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$;
+        CREATE TRIGGER hold_broadcast_report BEFORE UPDATE OF report ON broadcast_entries
+        FOR EACH ROW WHEN (NEW.report IS NOT NULL) EXECUTE FUNCTION hold_broadcast_report();
+    """)
+    with child(env, "operations:work") as worker:
+        def blocked():
+            if worker.poll() is not None:
+                raise AssertionError((worker.communicate(), reply(env, "operations:status", build)))
+            return sql("SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep' AND query LIKE 'UPDATE broadcast_entries SET report=%'")
+        backend = await_state(blocked)
+        completed_paths = [path for path in output.rglob("*") if path.is_file()]
+        assert len(completed_paths) == 1
+        first = completed_paths[0]
+        assert first.read_bytes() == files[str(first.relative_to(output))]
+        first_inode = first.stat().st_ino
+        assert reply(env, "broadcast:publication", selection)["items"] == []
+        worker.kill()
+        assert worker.wait(timeout=5) == -9
+        assert sql(f"SELECT pg_cancel_backend({int(backend)})") == "t"
+        await_state(lambda: sql(f"SELECT NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid={int(backend)})") == "t")
+    sql("DROP TRIGGER hold_broadcast_report ON broadcast_entries")
+    sql(f"""
+        UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second'
+        WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{build}')
+    """)
+    drain(env)
+    reports = pages(env, "broadcast:publication", selection)
+    status = reply(env, "broadcast:publication", selection)["status"]
+    assert status == "complete" and {record["path"] for record in reports} == set(files)
+    assert first.stat().st_ino == first_inode
+    assert {str(p.relative_to(output)): p.read_bytes() for p in output.rglob("*") if p.is_file()} == files
+    assert snapshot(vault) == archive
+    assert reply(env, "broadcast:build", selection)["assignment_id"] == build
+    assert cli(env, "operations:work").stdout.strip() == ""
+
+    # A later selection names different canonical bytes. It cannot overwrite
+    # the existing historical output, nor expose its provisional reports.
+    current = reply(env, "stash:broadcast:select", stash, broadcast)["id"]
+    denied = reply(env, "broadcast:build", current)["assignment_id"]
+    drain(env)
+    assert reply(env, "broadcast:publication", current)["items"] == []
+    assert "cannot replace differing bytes" in reply(env, "operations:status", denied)["demands"][0]["error"]
+    assert (output / "nested/λ").read_bytes() == b"original"
+    outside = workspace / "outside"
+    outside.write_bytes(b"unchanged")
+    (output / "zero").unlink()
+    (output / "zero").symlink_to(outside)
+    denied = reply(env, "broadcast:build", current)["assignment_id"]
+    drain(env)
+    assert reply(env, "operations:status", denied)["state"] == "failed"
+    assert (output / "zero").is_symlink() and outside.read_bytes() == b"unchanged"
+    print("Vault-only frozen historical Broadcast, post-link worker kill, exact bytes, inode retention and confinement: passed", flush=True)
+
+
+def main():
+    local = PROJECT / ".local"
+    local.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="broadcast-", dir=local) as folder:
+        with database() as (url, sql):
+            contract(Path(folder), url, sql)
+
+
+if __name__ == "__main__":
+    main()

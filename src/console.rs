@@ -331,6 +331,9 @@ async fn work(
             crate::integration::ACQUISITION => {
                 crate::integration::acquire(&attempt, root.clone()).await
             }
+            crate::integration::BROADCAST => {
+                crate::integration::build(&attempt, root.clone()).await
+            }
             _ => Err(Error::msg("No executor installed for the Job type")),
         };
         let outcome = match result {
@@ -450,6 +453,82 @@ async fn acquire_input(
 #[command("input:admission")]
 async fn acquisition_status(run: Uuid, console: &mut Console) -> Result<()> {
     console.line(crate::integration::acquisition_status(&run.to_string()).await?);
+    Ok(())
+}
+
+/// Configure a disjoint local Filesystem destination.
+#[command("broadcast:create")]
+async fn create_broadcast(
+    component: String,
+    root: PathBuf,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    if component != "filesystem" {
+        return Err(Error::msg(
+            "The configured Broadcast must use the Filesystem component",
+        ));
+    }
+    console.line(
+        crate::integration::create_broadcast(root, config.root()?)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Freeze exact Item revisions for the preserved members of a Stash.
+#[command("stash:broadcast:select")]
+async fn select_broadcast(
+    stash: Uuid,
+    broadcast: Uuid,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::select_stash(
+            &stash.to_string(),
+            &broadcast.to_string(),
+            config.root()?,
+        )
+        .await?
+        .to_string(),
+    );
+    Ok(())
+}
+
+/// Admit or replay a frozen Broadcast selection.
+#[command("broadcast:build")]
+async fn build_broadcast(
+    selection: Uuid,
+    #[arg(long)] interactive: bool,
+    console: &mut Console,
+) -> Result<()> {
+    let priority = if interactive {
+        Priority::Interactive
+    } else {
+        Priority::Routine
+    };
+    console.line(
+        crate::integration::admit_broadcast(&selection.to_string(), priority)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Read one bounded page of reports after Broadcast completion.
+#[command("broadcast:publication")]
+async fn publication_status(
+    selection: Uuid,
+    #[arg(default_value = "")] after: String,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::broadcast_status(&selection.to_string(), &after)
+            .await?
+            .to_string(),
+    );
     Ok(())
 }
 

@@ -1,7 +1,11 @@
 mod acquisition;
+mod broadcast;
 mod filesystem;
 
 pub use acquisition::{ACQUISITION, acquire, acquisition_status, admit_acquisition};
+pub use broadcast::{
+    BROADCAST, admit_broadcast, broadcast_status, build, create_broadcast, select_stash,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -28,10 +32,10 @@ pub async fn create_filesystem_input(root: PathBuf, vault: PathBuf) -> Result<Va
         .to_str()
         .ok_or_else(|| Error::msg("Input root must have a UTF-8 name"))?;
     let id = db::transaction(async |tx| {
-        query!(tx, "LOCK TABLE inputs IN SHARE ROW EXCLUSIVE MODE")
+        query!(tx, "LOCK TABLE inputs, broadcasts IN SHARE ROW EXCLUSIVE MODE")
             .statement()
             .await?;
-        for other in query!(tx, "SELECT root FROM inputs WHERE root <> {root_text}")
+        for other in query!(tx, "SELECT root FROM inputs WHERE root <> {root_text} UNION ALL SELECT root FROM broadcasts")
             .select_as::<String>()
             .await?
         {

@@ -170,3 +170,24 @@ Stash membership in this slice derives from existing Input attachments and
 stable source associations; it does not need a duplicate membership write for
 each discovery callback. Editorial membership, external discovery and Vault
 reassociation after total operational database loss require further work.
+
+## 005: Filesystem Broadcast stages anonymous destination inodes
+
+Frozen selection rows retain exact Item versions from accepted acquisition
+results and never grant access to the producer's source path. The bounded
+plan validates archived provenance and pins and indexes folded file/directory
+prefixes in PostgreSQL before writing output. Validated Vault file descriptors
+supply the bytes. A destination-directory `flock` prevents overlapping builds
+by cooperating local workers. Existing paths are checked for case aliases,
+symlinks, type, and matching byte evidence.
+
+Copy to an `O_TMPFILE` inode in the final parent filesystem; verify it, then
+publish with a non-replacing `linkat` from its process descriptor. This links
+a **new copy**, never a canonical Vault inode. Process death closes the
+anonymous staging file automatically and cannot leave a stale named
+workspace. Do not substitute an unproven fallback if the destination lacks
+`O_TMPFILE`. The short, fenced local link/report boundary needs descriptor
+operations beyond Laravel Storage. Final files can outlive a lost SQL report;
+fresh Attempts verify and reuse equal outputs. Provisional reports are visible
+only after Operations result acceptance. This does not provide filesystem
+rollback, hostile writers, remote storage or distributed destination locks.

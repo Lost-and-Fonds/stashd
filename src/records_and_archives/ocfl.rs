@@ -192,7 +192,8 @@ impl Vault {
     }
 }
 
-pub(super) use publication::{Payload, Publication, boundary};
+pub(crate) use publication::boundary;
+pub(super) use publication::{Payload, Publication};
 
 pub(super) struct Snapshot {
     directory: File,
