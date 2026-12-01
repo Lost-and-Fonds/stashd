@@ -5,6 +5,8 @@ use laravel::db::{self, AnyTransaction, query};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+pub(crate) const ATTEMPT_LEASE: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy, Debug)]
 pub enum Priority {
     Routine = 0,
@@ -68,6 +70,7 @@ pub struct Attempt {
     assignment: String,
     demand: String,
     id: String,
+    job_type: String,
     input: String,
 }
 
@@ -79,22 +82,26 @@ impl Attempt {
     pub fn assignment(&self) -> &str {
         &self.assignment
     }
+
+    pub fn job_type(&self) -> &str {
+        &self.job_type
+    }
 }
 
-pub async fn claim(job_type: &str, lease: Duration) -> laravel::Result<Option<Attempt>> {
+pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
     let millis = lease_millis(lease)?;
     db::transaction(async |tx| {
         // The oldest unfinished Demand stays first, including during retry or recovery.
-        let Some((assignment, demand, input)) = query!(
+        let Some((assignment, demand, job_type, input)) = query!(
             tx,
-            "SELECT a.id::text, d.id::text, d.input::text
+            "SELECT a.id::text, d.id::text, a.job_type, d.input::text
              FROM assignments a
              CROSS JOIN LATERAL (
                  SELECT id, available_at, input FROM demands
                  WHERE assignment_id = a.id AND finished_at IS NULL
                  ORDER BY id LIMIT 1
              ) d
-             WHERE a.job_type = {job_type} AND a.ended_at IS NULL
+             WHERE a.ended_at IS NULL
                AND d.available_at <= clock_timestamp()
                AND NOT EXISTS (
                    SELECT 1 FROM attempts t WHERE t.demand_id = d.id
@@ -103,7 +110,7 @@ pub async fn claim(job_type: &str, lease: Duration) -> laravel::Result<Option<At
              ORDER BY a.priority DESC, a.id
              LIMIT 1 FOR UPDATE OF a SKIP LOCKED"
         )
-        .select_one_as::<(String, String, String)>()
+        .select_one_as::<(String, String, String, String)>()
         .await?
         else {
             return Ok(None);
@@ -136,8 +143,23 @@ pub async fn claim(job_type: &str, lease: Duration) -> laravel::Result<Option<At
             assignment,
             demand,
             id,
+            job_type,
             input,
         }))
+    })
+    .await
+}
+
+/// Commit a bounded departmental checkpoint under the Attempt's PostgreSQL fence.
+pub(crate) async fn checkpoint<T>(
+    attempt: &Attempt,
+    change: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<T> {
+    db::transaction(async |tx| {
+        lock_authority(tx, attempt).await?;
+        let result = change(tx).await?;
+        check_authority(tx, attempt).await?;
+        Ok(result)
     })
     .await
 }

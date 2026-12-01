@@ -68,6 +68,13 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   resumed after SIGKILL between unlinking two copies, with journal/history
   unchanged on repeat. Corrupt custody, lost immutable plans and a stale
   Item predecessor could not authorize publication or cleanup.
+- 2026-12-02: Filesystem discovery now uses production Operations admission,
+  bounded descriptor-relative scanning, fenced transactional checkpoints and
+  Catalogue/Stash membership. A real PostgreSQL COMMIT trigger held the second
+  batch, the worker was killed, and a successor resumed the first committed
+  position. Coverage and all 120 paths/identities were observed independently;
+  changed rescan preserved existing memberships without altering the Vault.
+  Reproduce with `cargo build --locked && python3 -B tests/discovery_acceptance.py`.
 
 ## Reproduce the preservation checks
 

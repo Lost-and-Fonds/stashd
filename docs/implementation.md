@@ -76,8 +76,9 @@ specifications distinguishable from verified behaviour.
    local fixture reads and replay are verified. Still extend first-version
    faults, damaged-journal enumeration, complete independent contract mapping
    and storage/repair coverage.
-4. **One end-to-end slice.** Catalogue and Stash/source linkage, restart-safe
-   Filesystem discovery and reconciliation, acquisition, preserved Asset custody,
+4. **One end-to-end slice — Catalogue and discovery verified.** Catalogue and
+   Stash/source linkage and restart-safe Filesystem discovery are implemented.
+   Continue with reconciliation, per-file acquisition and preserved Asset custody,
    then exact-version Broadcast from the Vault after deleting the disposable
    original input. Use a repeatable language-independent driver. No equivalence
    claims on incomplete Operations or archival contracts.

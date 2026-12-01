@@ -153,3 +153,20 @@ discovery/acquisition yet. Probe grants no callbacks; resolve grants at most
 Use the framework's logging for safe metadata and typed event dispatch when
 Event Management has emitted facts. Do not equate an app dispatch, queue or
 WebSocket delivery with a durable fact or PREMIS record.
+
+## 004: Discovery's continuation is department state
+
+The Filesystem adapter retains at most 100 observations and the active
+directory stack. Resume uses the stored stack positions and rejects a replaced
+root inode. Native directory iteration does not provide an immutable namespace
+snapshot; rescans of a changing tree can see different entries. The PostgreSQL
+transaction commits the continuation, observation rows and Catalogue source
+identities together; both initial and final checks use the same Attempt
+publication authority as Operations. A terminal discovery outcome stays
+authoritative through a worker crash ahead of Assignment completion. A
+deficiency does not delete earlier observations or preserved Items.
+
+Stash membership in this slice derives from existing Input attachments and
+stable source associations; it does not need a duplicate membership write for
+each discovery callback. Editorial membership, external discovery and Vault
+reassociation after total operational database loss require further work.

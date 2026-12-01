@@ -45,8 +45,10 @@ Commands implemented so far:
 - `vault:recover-transaction <id>` commits or resumes a sealed delta from the Vault journal.
 - `vault:release-custody <id>` verifies completion and releases redundant private copies.
 - `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
-- `operations:work [--limit <attempts>]` drains eligible fixity work; run it again to pick up new work or expired Attempts.
+- `operations:work [--once] [--limit <attempts>]` runs eligible fixity and discovery work.
 - `operations:status <assignment-uuid>` reads operational results.
+- `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
+- `stash:create`, `stash:input:attach` and `stash:items` manage and page through discovered membership.
 
 The [acceptance run](docs/verification.md) provisions its own PostgreSQL 18 and
 physical fixture directories. Do not point it at the development database or

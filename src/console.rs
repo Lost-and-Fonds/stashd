@@ -9,7 +9,7 @@ use laravel::{Error, Result, db, task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::operations::{self, Outcome, Priority, WorkKey};
+use crate::operations::{self, ATTEMPT_LEASE as LEASE, Attempt, Outcome, Priority, WorkKey};
 use crate::plugins::{InputMethod, Packages, run_input};
 use crate::records_and_archives::{Evidence, Inspection, Pin, Vault, Version, rebuild_projection};
 
@@ -275,7 +275,6 @@ async fn release_custody(
 }
 
 const VERIFY_OBJECT: &str = "records.verify-object.v1";
-const LEASE: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize)]
 struct VerifyObject {
@@ -314,42 +313,139 @@ async fn request_inspection(
 /// Execute up to the requested number of eligible Operations Attempts.
 #[command("operations:work")]
 async fn work(
-    #[arg(long, default_value_t = 1)] limit: u32,
+    #[arg(long)] limit: Option<u32>,
+    #[arg(long)] once: bool,
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
     let root = config.root()?;
-    for _ in 0..limit {
-        let Some(attempt) = operations::claim(VERIFY_OBJECT, LEASE).await? else {
+    for _ in 0..limit.unwrap_or(if once { u32::MAX } else { 1 }) {
+        let Some(attempt) = operations::claim(LEASE).await? else {
             break;
         };
-        let job: VerifyObject = serde_json::from_str(attempt.input())?;
-        let path = root.clone();
-        let mut inspection = task::spawn_blocking(move || {
-            let vault = Vault::open(&path)?;
-            if vault.identity().urn() != job.vault {
-                return Err(Error::msg("Configured Vault changed since admission"));
-            }
-            vault.inspect_object(&job.object)
-        });
-        let outcome: Outcome<Inspection> = loop {
-            tokio::select! {
-                result = &mut inspection => break match result? {
-                    Ok(inspection) => Outcome::Succeeded(inspection),
-                    Err(error) => Outcome::Failed(error.to_string()),
-                },
-                _ = tokio::time::sleep(LEASE / 3) => {
-                    if let Err(error) = operations::renew(&attempt, LEASE).await {
-                        // Blocking local I/O cannot be aborted. Wait without publishing its result.
-                        let _ = inspection.await;
-                        return Err(error);
-                    }
-                }
-            }
+        let result = match attempt.job_type() {
+            VERIFY_OBJECT => verify_work(&attempt, root.clone())
+                .await
+                .and_then(|result| Ok(serde_json::to_value(result)?)),
+            crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
+            _ => Err(Error::msg("No executor installed for the Job type")),
+        };
+        let outcome = match result {
+            Ok(result) => Outcome::Succeeded(result),
+            Err(error) => Outcome::Failed(error.to_string()),
         };
         operations::finish(&attempt, outcome).await?;
         console.line(serde_json::json!({ "assignment_id": attempt.assignment() }).to_string());
     }
+    Ok(())
+}
+
+async fn verify_work(attempt: &Attempt, path: PathBuf) -> Result<Inspection> {
+    let job: VerifyObject = serde_json::from_str(attempt.input())?;
+    let mut inspection = task::spawn_blocking(move || {
+        let vault = Vault::open(&path)?;
+        if vault.identity().urn() != job.vault {
+            return Err(Error::msg("Configured Vault changed since admission"));
+        }
+        vault.inspect_object(&job.object)
+    });
+    loop {
+        tokio::select! {
+            result = &mut inspection => return result?,
+            _ = tokio::time::sleep(LEASE / 3) => {
+                if let Err(error) = operations::renew(attempt, LEASE).await {
+                    // Blocking local I/O cannot be aborted. Wait without publishing its result.
+                    let _ = inspection.await;
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// Configure a local Filesystem Input.
+#[command("input:create")]
+async fn create_input(
+    component: String,
+    root: PathBuf,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    if component != "filesystem" {
+        return Err(Error::msg(
+            "The configured Input must use the Filesystem component",
+        ));
+    }
+    let input = crate::integration::create_filesystem_input(root, config.root()?).await?;
+    console.line(input.to_string());
+    Ok(())
+}
+
+/// Admit or rejoin a complete discovery run.
+#[command("input:discover")]
+async fn discover_input(
+    input: Uuid,
+    #[arg(long)] interactive: bool,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let priority = if interactive {
+        Priority::Interactive
+    } else {
+        Priority::Routine
+    };
+    let result =
+        crate::integration::admit_discovery(&input.to_string(), config.root()?, priority).await?;
+    console.line(result.to_string());
+    Ok(())
+}
+
+/// Inspect progress and coverage for a persisted Discovery Run.
+#[command("input:discovery")]
+async fn discovery_status(run: Uuid, console: &mut Console) -> Result<()> {
+    console.line(crate::integration::discovery_status(&run.to_string()).await?);
+    Ok(())
+}
+
+/// Read a bounded page of observations accepted for a Discovery Run.
+#[command("input:discoveries")]
+async fn discoveries(
+    run: Uuid,
+    #[arg(default_value = "")] after: String,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::discoveries(&run.to_string(), &after)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Create a Stash for organizing Catalogue Items.
+#[command("stash:create")]
+async fn create_stash(name: String, console: &mut Console) -> Result<()> {
+    let id = crate::catalogue::create_stash(&name).await?;
+    console.line(serde_json::json!({ "id": id }).to_string());
+    Ok(())
+}
+
+/// Make the Input's discovered Items visible in the Stash.
+#[command("stash:input:attach")]
+async fn attach_stash_input(stash: Uuid, input: Uuid) -> Result<()> {
+    crate::catalogue::attach(&stash.to_string(), &input.to_string()).await
+}
+
+/// Read a bounded page of the Stash's members.
+#[command("stash:items")]
+async fn stash_items(
+    stash: Uuid,
+    #[arg(default_value = "")] after: String,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(serde_json::to_string(
+        &crate::catalogue::members(&stash.to_string(), &after).await?,
+    )?);
     Ok(())
 }
 

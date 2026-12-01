@@ -116,6 +116,10 @@ pub struct Inspection {
 
 impl Vault {
     pub(super) fn verified_head(&self, id: &str) -> Result<Option<Version>> {
+        self.object_head(id, true)
+    }
+
+    pub(super) fn object_head(&self, id: &str, verify_payloads: bool) -> Result<Option<Version>> {
         let directory = match self.object_directory(id) {
             Ok(directory) => directory,
             Err(error)
@@ -138,7 +142,9 @@ impl Vault {
         if !issues.is_empty() {
             return Err(Error::msg("Object publication requires reconciliation"));
         }
-        verify_manifest(&directory, &inventory)?;
+        if verify_payloads {
+            verify_manifest(&directory, &inventory)?;
+        }
         Ok(Some(inventory.head.parse()?))
     }
 

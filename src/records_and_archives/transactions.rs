@@ -260,7 +260,7 @@ impl Vault {
             }
             saved_digest
         } else {
-            if self.verified_head(&item)? != before {
+            if self.object_head(&item, false)? != before {
                 return Err(Error::msg(
                     "Item predecessor changed before transaction sealing",
                 ));
