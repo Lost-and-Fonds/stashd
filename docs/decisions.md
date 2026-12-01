@@ -97,6 +97,22 @@ the Vault remains the only source. Laravel owns the PostgreSQL transaction.
 The projection covers Item revision records and exact pins; it cannot yet
 prove a multi-Object preservation transaction is complete.
 
+**Local preservation transactions retain the PHP v1 journal format.**
+An immutable candidate seals accepted bytes. An immutable plan binds the
+predecessors and resulting deltas; each exact version supplies physical evidence
+before completion is saved. A missing plan cannot be inferred from an already
+published version naming that transaction. Replays do not read producer paths.
+Custody release requires verified completion, durable release authorization and
+unchanged copies; it touches only the candidate's named custody files.
+
+PHP v1 plan hashes require its JSON escaping and array shape, shortest finite
+double representation, and a distinction between `1` and `1.0`. These are
+archival serialization rules, not a PHP runtime dependency. Verified fixtures
+include Unicode/slash escapes, signed integers, decimal types, representative
+exponents and exact predecessor ordering. Broad numeric-encoding property tests
+and journal enumeration are still needed. Journals over 16 MiB are rejected;
+manifest/inventory and resource bounds still need the full contract review.
+
 ## 003: Plugin runtime evaluation
 
 **Accepted for unpacked native Input packages.**

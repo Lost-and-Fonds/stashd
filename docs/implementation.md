@@ -70,11 +70,12 @@ specifications distinguishable from verified behaviour.
    immutable package revisions. Exercise real Bubblewrap processes, published
    PHP SDK, bounded duplex RPC, teardown and negative controls. Use #100's
    transaction/ack scenarios as the successor when wiring discovery.
-3. **Preservation writer/transaction — single Objects and projection rebuild verified.** Match existing on-disk formats; implement
-   strict Item/Asset record readers, custody and exact pins first. Establish
-   Object publication fault boundaries and immutable plan/candidate/completion
-   bindings, then repair/quarantine behaviour and projection reconstruction from
-   independently observed archives. Verify both PHP→Rust and Rust→PHP physically.
+3. **Preservation — local writer, transaction and projection slices verified.**
+   Single Objects, exact pins, custody sealing, plan/ack replay, completion
+   and custody release use the PHP-compatible archival format. Bidirectional
+   local fixture reads and replay are verified. Still extend first-version
+   faults, damaged-journal enumeration, complete independent contract mapping
+   and storage/repair coverage.
 4. **One end-to-end slice.** Catalogue and Stash/source linkage, restart-safe
    Filesystem discovery and reconciliation, acquisition, preserved Asset custody,
    then exact-version Broadcast from the Vault after deleting the disposable

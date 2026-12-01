@@ -41,6 +41,9 @@ Commands implemented so far:
 - `asset:import <item-uri> <asset-key> <logical-path> <absolute-source>` appends a complete single-file Asset snapshot.
 - `asset:inspect`, `asset:export`, `item:commit`, and `item:inspect` read or write exact archived versions and pins.
 - `vault:rebuild-projection` replaces the configured Vault's disposable Item, pin and incident rows from verified history.
+- `vault:prepare-transaction <id> <item-uri> <asset-to-source-json>` seals a local preservation delta.
+- `vault:recover-transaction <id>` commits or resumes a sealed delta from the Vault journal.
+- `vault:release-custody <id>` verifies completion and releases redundant private copies.
 - `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
 - `operations:work [--limit <attempts>]` drains eligible fixity work; run it again to pick up new work or expired Attempts.
 - `operations:status <assignment-uuid>` reads operational results.

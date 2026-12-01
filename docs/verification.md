@@ -60,6 +60,14 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   A new PostgreSQL server rebuilt Item/Asset pins without the old DB, isolated
   a corrupt Asset dependency and unidentified root, and retained state when a
   real trigger rejected SQL publication.
+- 2026-12-02: added recoverable custody and transaction journals in the existing
+  format. A copied PHP crash-after-Asset journal was resumed in Rust, killed
+  again at three real milestones, and recovered with both Rust and the pinned
+  PHP runtime. Rust wrote a new plan containing numeric and Unicode metadata;
+  PHP independently verified its binding and exact history. Custody release
+  resumed after SIGKILL between unlinking two copies, with journal/history
+  unchanged on repeat. Corrupt custody, lost immutable plans and a stale
+  Item predecessor could not authorize publication or cleanup.
 
 ## Reproduce the preservation checks
 
@@ -80,6 +88,10 @@ cargo build --locked
 fixture=../core/docs/preservation/verification/integration-59ccd8d/fresh-physical-evidence.tar.gz
 python3 -B tests/publication_acceptance.py "$fixture" .local/php-reference .local/stashd-core-fault
 python3 -B tests/projection_acceptance.py "$fixture"
+git -C ../core show 4f8c835:tests/Support/RecordsAndArchives/transaction-adapter.php \
+  > .local/php-reference/transaction-adapter.php
+python3 -B tests/transaction_acceptance.py "$fixture" .local/php-reference \
+  .local/php-reference/transaction-adapter.php .local/stashd-core-fault
 ```
 
 The fault-feature binary stops itself at named physical boundaries; the

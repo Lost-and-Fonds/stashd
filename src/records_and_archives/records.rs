@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::ocfl::{Evidence, Payload, Snapshot, Version, safe_path};
+use super::ocfl::{Evidence, Payload, Publication, Snapshot, Version, safe_path};
 use super::{Vault, is_urn, item_id};
 
 const ITEM_RECORD: &str = "item.json";
@@ -22,23 +22,31 @@ pub fn asset_id(uri: &str, key: &str) -> Result<String> {
     }
     // The identity hashes the published v1 JSON preimage, including escaped
     // slashes and lowercase UTF-16 escapes inherited from its first producer.
-    let mut preimage = format!("stashd:asset:{ASSET_IDENTITY}:");
-    for ch in serde_json::to_string(&[item.as_str(), key])?.chars() {
-        match ch {
-            '/' => preimage.push_str("\\/"),
-            ch if ch.is_ascii() => preimage.push(ch),
-            ch => {
-                use std::fmt::Write;
-                for code in ch.encode_utf16(&mut [0; 2]) {
-                    write!(&mut preimage, "\\u{code:04x}")?;
-                }
-            }
-        }
-    }
+    let preimage = format!(
+        "stashd:asset:{ASSET_IDENTITY}:{}",
+        escaped_json(&[item.as_str(), key])?
+    );
     Ok(format!(
         "urn:stashd:asset:{}",
         Uuid::new_v5(&Uuid::NAMESPACE_URL, preimage.as_bytes())
     ))
+}
+
+pub(super) fn escaped_json(input: &impl Serialize) -> Result<String> {
+    let mut text = String::new();
+    for ch in serde_json::to_string(input)?.chars() {
+        match ch {
+            '/' => text.push_str("\\/"),
+            ch if ch.is_ascii() => text.push(ch),
+            ch => {
+                use std::fmt::Write;
+                for code in ch.encode_utf16(&mut [0; 2]) {
+                    write!(&mut text, "\\u{code:04x}")?;
+                }
+            }
+        }
+    }
+    Ok(text)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -53,10 +61,10 @@ pub struct AssetRecord {
     acquisition: String,
     pub files: BTreeMap<String, Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    transaction: Option<Value>,
+    pub(super) transaction: Option<TransactionBinding>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pin {
     pub object_id: String,
@@ -73,7 +81,15 @@ pub struct ItemRecord {
     pub metadata: Value,
     pub pins: Vec<Pin>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    transaction: Option<Value>,
+    pub(super) transaction: Option<TransactionBinding>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransactionBinding {
+    pub id: String,
+    pub candidate: String,
+    pub plan: String,
 }
 
 impl Vault {
@@ -85,7 +101,7 @@ impl Vault {
         key: String,
         sources: BTreeMap<String, PathBuf>,
     ) -> Result<(Version, AssetRecord)> {
-        let object_id = asset_id(&uri, &key)?;
+        asset_id(&uri, &key)?;
         if sources.is_empty() {
             return Err(Error::msg("An Asset must contain at least one file"));
         }
@@ -98,46 +114,12 @@ impl Vault {
                 return Err(Error::msg("Invalid or conflicting Asset logical path"));
             }
         }
-        let mut files = BTreeMap::new();
         let mut payloads = BTreeMap::new();
         for (logical, source) in sources {
             let payload = Payload::acquire(&source)?;
-            if let Payload::Acquired { evidence, .. } = &payload {
-                files.insert(logical.clone(), evidence.clone());
-            }
             payloads.insert(logical, payload);
         }
-        let record = AssetRecord {
-            format: "stashd-asset".into(),
-            schema_version: 1,
-            identity_policy: ASSET_IDENTITY.into(),
-            object_id,
-            item_object_id: item_id(&uri)?,
-            item_uri: uri,
-            asset_key: key,
-            acquisition: "local-copy".into(),
-            files,
-            transaction: None,
-        };
-        payloads.insert(
-            ASSET_RECORD.into(),
-            Payload::Record(serde_json::to_vec(&record)?),
-        );
-        let publication = self.publication()?;
-        let version = publication.write_snapshot(&record.object_id, payloads, |previous| {
-            if let Some(previous) = previous {
-                let archived = self.read_asset(&record.object_id, previous)?;
-                if archived.item_uri != record.item_uri || archived.asset_key != record.asset_key {
-                    return Err(Error::msg("Existing Asset belongs to a different identity"));
-                }
-            }
-            Ok(())
-        })?;
-        let receipt = self.read_asset(&record.object_id, version)?;
-        if receipt.files != record.files {
-            return Err(Error::msg("Archived Asset differs from acquired bytes"));
-        }
-        Ok((version, receipt))
+        self.publication()?.publish_asset(uri, key, payloads, None)
     }
 
     pub fn read_asset(&self, object_id: &str, version: Version) -> Result<AssetRecord> {
@@ -167,40 +149,7 @@ impl Vault {
         metadata: Value,
         pins: Vec<Pin>,
     ) -> Result<(Version, ItemRecord)> {
-        let record = ItemRecord {
-            format: "stashd-item".into(),
-            version: 1,
-            identity_policy: ITEM_IDENTITY.into(),
-            object_id: item_id(&uri)?,
-            uri,
-            metadata,
-            pins,
-            transaction: None,
-        };
-        validate_item(&record, &record.object_id)?;
-        let publication = self.publication()?;
-        for pin in &record.pins {
-            let asset = self.read_asset(&pin.object_id, pin.version)?;
-            if asset.item_object_id != record.object_id || asset.item_uri != record.uri {
-                return Err(Error::msg("Pinned Asset belongs to a different Item"));
-            }
-        }
-        let payloads = BTreeMap::from([(
-            ITEM_RECORD.into(),
-            Payload::Record(serde_json::to_vec(&record)?),
-        )]);
-        let version = publication.write_snapshot(&record.object_id, payloads, |previous| {
-            if let Some(previous) = previous {
-                let (_, archived) = self.read_item(&record.object_id, Some(previous))?;
-                if archived.uri != record.uri {
-                    return Err(Error::msg(
-                        "Existing Item belongs to a different canonical URI",
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        self.read_item(&record.object_id, Some(version))
+        self.publication()?.publish_item(uri, metadata, pins, None)
     }
 
     pub fn read_item(
@@ -217,6 +166,100 @@ impl Vault {
         record.metadata = metadata.ok_or_else(|| Error::msg("Missing Item metadata"))?;
         validate_item(&record, object_id)?;
         Ok((snapshot.version, record))
+    }
+}
+
+impl Publication<'_> {
+    pub(super) fn publish_asset(
+        &self,
+        uri: String,
+        key: String,
+        mut payloads: BTreeMap<String, Payload>,
+        transaction: Option<TransactionBinding>,
+    ) -> Result<(Version, AssetRecord)> {
+        let mut files = BTreeMap::new();
+        for (logical, payload) in &payloads {
+            match payload {
+                Payload::Acquired { evidence, .. } => {
+                    files.insert(logical.clone(), evidence.clone())
+                }
+                Payload::Record(_) => {
+                    return Err(Error::msg("Asset payload must carry acquisition evidence"));
+                }
+            };
+        }
+        let record = AssetRecord {
+            format: "stashd-asset".into(),
+            schema_version: 1,
+            identity_policy: ASSET_IDENTITY.into(),
+            object_id: asset_id(&uri, &key)?,
+            item_object_id: item_id(&uri)?,
+            item_uri: uri,
+            asset_key: key,
+            acquisition: "local-copy".into(),
+            files,
+            transaction,
+        };
+        payloads.insert(
+            ASSET_RECORD.into(),
+            Payload::Record(serde_json::to_vec(&record)?),
+        );
+        let version = self.write_snapshot(&record.object_id, payloads, |previous| {
+            if let Some(previous) = previous {
+                let archived = self.vault.read_asset(&record.object_id, previous)?;
+                if archived.item_uri != record.item_uri || archived.asset_key != record.asset_key {
+                    return Err(Error::msg("Existing Asset belongs to a different identity"));
+                }
+            }
+            Ok(())
+        })?;
+        let receipt = self.vault.read_asset(&record.object_id, version)?;
+        if receipt.files != record.files {
+            return Err(Error::msg("Archived Asset differs from acquired bytes"));
+        }
+        Ok((version, receipt))
+    }
+
+    pub(super) fn publish_item(
+        &self,
+        uri: String,
+        metadata: Value,
+        pins: Vec<Pin>,
+        transaction: Option<TransactionBinding>,
+    ) -> Result<(Version, ItemRecord)> {
+        let record = ItemRecord {
+            format: "stashd-item".into(),
+            version: 1,
+            identity_policy: ITEM_IDENTITY.into(),
+            object_id: item_id(&uri)?,
+            uri,
+            metadata,
+            pins,
+            transaction,
+        };
+        validate_item(&record, &record.object_id)?;
+        for pin in &record.pins {
+            let asset = self.vault.read_asset(&pin.object_id, pin.version)?;
+            if asset.item_object_id != record.object_id || asset.item_uri != record.uri {
+                return Err(Error::msg("Pinned Asset belongs to a different Item"));
+            }
+        }
+        let payloads = BTreeMap::from([(
+            ITEM_RECORD.into(),
+            Payload::Record(serde_json::to_vec(&record)?),
+        )]);
+        let version = self.write_snapshot(&record.object_id, payloads, |previous| {
+            if let Some(previous) = previous {
+                let (_, archived) = self.vault.read_item(&record.object_id, Some(previous))?;
+                if archived.uri != record.uri {
+                    return Err(Error::msg(
+                        "Existing Item belongs to a different canonical URI",
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        self.vault.read_item(&record.object_id, Some(version))
     }
 }
 

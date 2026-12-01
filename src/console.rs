@@ -222,6 +222,58 @@ async fn rebuild_archive_projection(
     Ok(())
 }
 
+/// Replay an exact preservation plan retained in the local Vault.
+#[command("vault:recover-transaction")]
+async fn recover_transaction(
+    id: String,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let completion =
+        task::spawn_blocking(move || Vault::open(&root)?.recover_transaction(&id)).await??;
+    console.line(serde_json::to_string(&completion)?);
+    Ok(())
+}
+
+/// Adopt private custody and seal an Item delta without publishing it.
+#[command("vault:prepare-transaction")]
+async fn prepare_transaction(
+    id: String,
+    uri: String,
+    sources: String,
+    #[arg(long, default_value = "{}")] metadata: String,
+    #[arg(long, default_value = "[]")] pins: String,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let sources = serde_json::from_value(crate::json::decode(sources.as_bytes())?)?;
+    let metadata = crate::json::decode(metadata.as_bytes())?;
+    let pins = serde_json::from_value(crate::json::decode(pins.as_bytes())?)?;
+    let root = config.root()?;
+    let seal = task::spawn_blocking(move || {
+        Vault::open(&root)?.prepare_transaction(id, uri, sources, metadata, pins)
+    })
+    .await??;
+    console.line(serde_json::to_string(&seal)?);
+    Ok(())
+}
+
+/// Release redundant private custody after independently verifying preservation.
+#[command("vault:release-custody")]
+async fn release_custody(
+    id: String,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let completion =
+        task::spawn_blocking(move || Vault::open(&root)?.release_transaction_custody(&id))
+            .await??;
+    console.line(serde_json::to_string(&completion)?);
+    Ok(())
+}
+
 const VERIFY_OBJECT: &str = "records.verify-object.v1";
 const LEASE: Duration = Duration::from_secs(30);
 

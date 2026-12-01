@@ -51,6 +51,15 @@ impl FromStr for Version {
     }
 }
 
+impl Version {
+    pub(super) fn successor(previous: Option<Self>) -> Result<Self> {
+        previous
+            .map_or(Some(1), |version| version.0.checked_add(1))
+            .map(Self)
+            .ok_or_else(|| Error::msg("OCFL version number exhausted"))
+    }
+}
+
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "v{}", self.0)
@@ -106,6 +115,33 @@ pub struct Inspection {
 }
 
 impl Vault {
+    pub(super) fn verified_head(&self, id: &str) -> Result<Option<Version>> {
+        let directory = match self.object_directory(id) {
+            Ok(directory) => directory,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let names = directory_names(&directory)?;
+        if names.is_empty()
+            || (names == [OBJECT_MARKER]
+                && read_small(&directory, OBJECT_MARKER, 30)? == b"ocfl_object_1.1\n")
+        {
+            return Ok(None);
+        }
+        let (inventory, issues) = acknowledged(id, &directory)?;
+        if !issues.is_empty() {
+            return Err(Error::msg("Object publication requires reconciliation"));
+        }
+        verify_manifest(&directory, &inventory)?;
+        Ok(Some(inventory.head.parse()?))
+    }
+
     /// Inspect the acknowledged OCFL snapshot and hash its archived payloads.
     pub fn inspect_object(&self, id: &str) -> Result<Inspection> {
         let directory = self.object_directory(id)?;
@@ -150,7 +186,7 @@ impl Vault {
     }
 }
 
-pub(super) use publication::Payload;
+pub(super) use publication::{Payload, Publication, boundary};
 
 pub(super) struct Snapshot {
     directory: File,

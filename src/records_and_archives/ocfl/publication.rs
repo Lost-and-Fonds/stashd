@@ -70,7 +70,7 @@ fn open_source(path: &Path) -> Result<File> {
 }
 
 pub(in crate::records_and_archives) struct Publication<'a> {
-    vault: &'a Vault,
+    pub vault: &'a Vault,
     _lock: File,
 }
 
@@ -83,8 +83,7 @@ impl Vault {
     }
 
     pub(in crate::records_and_archives) fn lock_publication(&self) -> Result<File> {
-        let extensions = directory(&self.root, "extensions")?;
-        let transactions = directory(&extensions, "stashd-transactions")?;
+        let transactions = self.transaction_directory()?;
         // The same stable inode is used by PHP Core's preservation transactions.
         let lock = File::from(openat2(
             &transactions,
@@ -98,6 +97,11 @@ impl Vault {
         }
         flock(&lock, FlockOperation::LockExclusive)?;
         Ok(lock)
+    }
+
+    pub(in crate::records_and_archives) fn transaction_directory(&self) -> Result<File> {
+        let extensions = directory(&self.root, "extensions")?;
+        directory(&extensions, "stashd-transactions")
     }
 }
 
@@ -145,13 +149,7 @@ impl Publication<'_> {
             validate_previous(Some(inventory.head.parse()?))?;
             inventory
         };
-        let number = inventory
-            .versions
-            .len()
-            .checked_add(1)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| Error::msg("OCFL version number exhausted"))?;
-        let version = Version(number);
+        let version = Version::successor(inventory.head.parse().ok())?;
         inventory.head = version.to_string();
 
         let root = descriptor_path(&directory_handle);
@@ -246,7 +244,7 @@ fn replace(directory: &Path, name: &str, bytes: &[u8], staged_boundary: &str) ->
 }
 
 #[cfg(feature = "publication-fault-injection")]
-fn boundary(point: &str) {
+pub(in crate::records_and_archives) fn boundary(point: &str) {
     if std::env::var("STASHD_PUBLICATION_PAUSE").as_deref() == Ok(point) {
         // SAFETY: SIGSTOP is a process signal to our own process.
         unsafe { libc::raise(libc::SIGSTOP) };
@@ -254,4 +252,4 @@ fn boundary(point: &str) {
 }
 
 #[cfg(not(feature = "publication-fault-injection"))]
-fn boundary(_: &str) {}
+pub(in crate::records_and_archives) fn boundary(_: &str) {}

@@ -95,9 +95,9 @@ def reply(env, *args):
     return json.loads(cli(env, *args).stdout)
 
 
-def extract_reference(archive, root):
+def extract_reference(archive, root, stage="lost-ack"):
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == PHP_EVIDENCE
-    prefix = "fresh-physical-evidence/stages/lost-ack/"
+    prefix = f"fresh-physical-evidence/stages/{stage}/"
     with tarfile.open(archive) as tar:
         tar.extractall(
             root,
