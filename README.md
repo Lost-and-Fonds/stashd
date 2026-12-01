@@ -1,0 +1,47 @@
+# Stashd Core (Rust)
+
+Independent Laravel Rust application for the Stashd vNext architecture. This is
+an in-progress reimplementation; it cannot yet replace PHP Core.
+
+Start with the [implementation brief](docs/implementation.md), then consult
+the [decisions](docs/decisions.md), [coverage matrix](docs/coverage.md), and
+[verification journal](docs/verification.md).
+
+## Isolated development
+
+Requires Linux with `openat2`, Rust (pinned by `rust-toolchain.toml`), Podman,
+and PostgreSQL 18. The example below sets up an explicitly named private
+development database container on a randomly allocated loopback port. It does
+not connect to, stop, or reconfigure another PostgreSQL server.
+
+```sh
+podman run --detach --pull=never --name stashd-core-rust-dev \
+  --publish 127.0.0.1::5432 --env POSTGRES_USER=stashd_rust \
+  --env POSTGRES_PASSWORD=stashd_rust_local --env POSTGRES_DB=stashd_rust_dev \
+  docker.io/library/postgres:18.7-alpine
+port=$(podman port stashd-core-rust-dev 5432 | cut -d: -f2)
+export DB_CONNECTION=postgres
+export DATABASE_URL="postgresql://stashd_rust:stashd_rust_local@127.0.0.1:$port/stashd_rust_dev"
+mkdir -p .local/vault
+export VAULT_ROOT="$PWD/.local/vault"
+cargo build --locked
+target/debug/stashd-core migrate
+target/debug/stashd-core vault:init
+```
+
+The container retains its database when stopped. The password above is for
+local development. `vault:init` requires an empty existing directory and
+refuses to replace an existing identity. `vault:identity` and direct archival
+inspection do not need a database.
+
+Commands implemented so far:
+
+- `vault:inspect-object <object-urn>` verifies acknowledged inventory history and payload hashes.
+- `vault:export-object-file <object-urn> <version> <logical-path> <new-destination>` copies a verified exact-version file.
+- `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
+- `operations:work [--limit <attempts>]` drains eligible fixity work; run it again to pick up new work or expired Attempts.
+- `operations:status <assignment-uuid>` reads operational results.
+
+The [acceptance run](docs/verification.md) provisions its own PostgreSQL 18 and
+physical fixture directories. Do not point it at the development database or
+an existing Vault.

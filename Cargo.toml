@@ -1,0 +1,27 @@
+[package]
+name = "stashd-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[lib]
+name = "app"
+
+[dependencies]
+laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-postgres"] }
+jiff = { version = "0.2", features = ["serde"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
+uriparse = "0.6"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

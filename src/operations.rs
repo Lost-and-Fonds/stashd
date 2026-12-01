@@ -1,0 +1,259 @@
+use std::time::Duration;
+
+use laravel::Error;
+use laravel::db::{self, AnyTransaction, query};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Priority {
+    Routine = 0,
+    Interactive = 1,
+}
+
+pub struct WorkKey(String);
+
+impl WorkKey {
+    pub fn new(value: String) -> laravel::Result<Self> {
+        if value.is_empty() || value.chars().count() > 1024 || value.contains('\0') {
+            return Err(Error::msg(
+                "Work key must have 1–1024 characters without NUL",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+/// Departments may save desired state and its execution intent in the same transaction.
+pub async fn admit(
+    tx: &mut AnyTransaction<'_>,
+    job_type: &str,
+    work_key: &WorkKey,
+    input: &impl Serialize,
+    priority: Priority,
+) -> laravel::Result<String> {
+    let input = serde_json::to_string(input)?;
+    let observation = format!("{:x}", Sha256::digest(input.as_bytes()));
+    let work_key = &work_key.0;
+    let priority = priority as i16;
+    let assignment = query!(
+        tx,
+        "INSERT INTO assignments (job_type, work_key, priority)
+         VALUES ({job_type}, {work_key}, {priority})
+         ON CONFLICT (job_type, work_key) WHERE ended_at IS NULL
+         DO UPDATE SET priority = greatest(assignments.priority, excluded.priority)
+         RETURNING id::text"
+    )
+    .scalar::<String>()
+    .await?
+    .ok_or_else(|| Error::msg("Admission did not return an Assignment"))?;
+    let demand = query!(
+        tx,
+        "INSERT INTO demands (assignment_id, observation, input)
+         VALUES ({assignment}::text::uuid, {observation}, {input}::text::json)
+         ON CONFLICT (assignment_id, observation) DO UPDATE SET observation = excluded.observation
+         WHERE demands.input::text = excluded.input::text
+         RETURNING id::text"
+    )
+    .scalar::<String>()
+    .await?;
+    if demand.is_none() {
+        return Err(Error::msg("Observation already identifies different input"));
+    }
+    Ok(assignment)
+}
+
+#[derive(Debug)]
+pub struct Attempt {
+    assignment: String,
+    demand: String,
+    id: String,
+    input: String,
+}
+
+impl Attempt {
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    pub fn assignment(&self) -> &str {
+        &self.assignment
+    }
+}
+
+pub async fn claim(job_type: &str, lease: Duration) -> laravel::Result<Option<Attempt>> {
+    let millis = lease_millis(lease)?;
+    db::transaction(async |tx| {
+        // The oldest unfinished Demand stays first, including during retry or recovery.
+        let Some((assignment, demand, input)) = query!(
+            tx,
+            "SELECT a.id::text, d.id::text, d.input::text
+             FROM assignments a
+             CROSS JOIN LATERAL (
+                 SELECT id, available_at, input FROM demands
+                 WHERE assignment_id = a.id AND finished_at IS NULL
+                 ORDER BY id LIMIT 1
+             ) d
+             WHERE a.job_type = {job_type} AND a.ended_at IS NULL
+               AND d.available_at <= clock_timestamp()
+               AND NOT EXISTS (
+                   SELECT 1 FROM attempts t WHERE t.demand_id = d.id
+                     AND t.ended_at IS NULL AND t.lease_until > clock_timestamp()
+               )
+             ORDER BY a.priority DESC, a.id
+             LIMIT 1 FOR UPDATE OF a SKIP LOCKED"
+        )
+        .select_one_as::<(String, String, String)>()
+        .await?
+        else {
+            return Ok(None);
+        };
+        // Separate statements use a fresh READ COMMITTED snapshot even if the
+        // selection snapshot started just before the previous claimant committed.
+        query!(
+            tx,
+            "UPDATE attempts SET ended_at = clock_timestamp(), outcome = 'interrupted'
+             WHERE demand_id = {demand}::text::uuid AND ended_at IS NULL
+               AND lease_until <= clock_timestamp()"
+        )
+        .update()
+        .await?;
+        let id = query!(
+            tx,
+            "INSERT INTO attempts (demand_id, lease_until)
+             SELECT d.id, clock_timestamp() + {millis} * interval '1 millisecond'
+             FROM demands d
+             WHERE d.id = {demand}::text::uuid AND d.finished_at IS NULL
+               AND d.available_at <= clock_timestamp()
+               AND NOT EXISTS (
+                   SELECT 1 FROM attempts t WHERE t.demand_id = d.id AND t.ended_at IS NULL
+               )
+             RETURNING id::text"
+        )
+        .scalar::<String>()
+        .await?;
+        Ok(id.map(|id| Attempt {
+            assignment,
+            demand,
+            id,
+            input,
+        }))
+    })
+    .await
+}
+
+/// Lock in the same order as claim and admission. Keep the transaction short.
+async fn lock_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<()> {
+    let assignment = &attempt.assignment;
+    query!(
+        tx,
+        "SELECT id::text FROM assignments WHERE id = {assignment}::text::uuid FOR UPDATE"
+    )
+    .scalar::<String>()
+    .await?;
+    check_authority(tx, attempt).await
+}
+
+async fn check_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<()> {
+    let id = &attempt.id;
+    let live = query!(
+        tx,
+        "SELECT EXISTS (
+            SELECT 1 FROM attempts WHERE id = {id}::text::uuid AND ended_at IS NULL
+              AND lease_until > clock_timestamp()
+         )"
+    )
+    .scalar::<bool>()
+    .await?;
+    if live != Some(true) {
+        return Err(Error::msg("Attempt no longer has publication authority"));
+    }
+    Ok(())
+}
+
+pub async fn renew(attempt: &Attempt, lease: Duration) -> laravel::Result<()> {
+    let millis = lease_millis(lease)?;
+    let id = &attempt.id;
+    db::transaction(async |tx| {
+        lock_authority(tx, attempt).await?;
+        let changed = query!(
+            tx,
+            "UPDATE attempts SET lease_until = clock_timestamp() + {millis} * interval '1 millisecond'
+             WHERE id = {id}::text::uuid AND lease_until > clock_timestamp()"
+        )
+        .update()
+        .await?;
+        if changed != 1 {
+            return Err(Error::msg("Attempt lease expired before renewal"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub enum Outcome<T> {
+    Succeeded(T),
+    Failed(String),
+    RetryAfter(Duration),
+}
+
+/// Publish the result and the closing fence together. An expired Attempt
+/// cannot mark even its own Demand failed, nor can it acknowledge a retry.
+pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> laravel::Result<()> {
+    let (state, result, error, delay) = match outcome {
+        Outcome::Succeeded(result) => ("succeeded", Some(serde_json::to_string(&result)?), None, 0),
+        Outcome::Failed(error) => ("failed", None, Some(error), 0),
+        Outcome::RetryAfter(delay) => ("failed", None, None, lease_millis(delay)?),
+    };
+    let demand = &attempt.demand;
+    let assignment = &attempt.assignment;
+    let id = &attempt.id;
+    db::transaction(async |tx| {
+        lock_authority(tx, attempt).await?;
+        if result.is_some() || error.is_some() {
+            query!(
+                tx,
+                "UPDATE demands SET finished_at = clock_timestamp(), result = {result}::text::json, error = {error}
+                 WHERE id = {demand}::text::uuid"
+            )
+            .update()
+            .await?;
+            query!(
+                tx,
+                "UPDATE assignments SET ended_at = clock_timestamp()
+                 WHERE id = {assignment}::text::uuid AND NOT EXISTS (
+                     SELECT 1 FROM demands WHERE assignment_id = assignments.id AND finished_at IS NULL
+                 )"
+            )
+            .update()
+            .await?;
+        } else {
+            query!(
+                tx,
+                "UPDATE demands SET available_at = clock_timestamp() + {delay} * interval '1 millisecond'
+                 WHERE id = {demand}::text::uuid"
+            )
+            .update()
+            .await?;
+        }
+        let changed = query!(
+            tx,
+            "UPDATE attempts SET ended_at = clock_timestamp(), outcome = {state}
+             WHERE id = {id}::text::uuid AND ended_at IS NULL AND lease_until > clock_timestamp()"
+        )
+        .update()
+        .await?;
+        if changed != 1 {
+            return Err(Error::msg("Attempt lost publication authority before closing"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn lease_millis(duration: Duration) -> laravel::Result<i64> {
+    i64::try_from(duration.as_millis())
+        .ok()
+        .filter(|millis| *millis > 0 && *millis <= 86_400_000)
+        .ok_or_else(|| Error::msg("Duration must be between 1 millisecond and 1 day"))
+}
