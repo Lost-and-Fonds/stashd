@@ -38,6 +38,9 @@ Commands implemented so far:
 
 - `vault:inspect-object <object-urn>` verifies acknowledged inventory history and payload hashes.
 - `vault:export-object-file <object-urn> <version> <logical-path> <new-destination>` copies a verified exact-version file.
+- `asset:import <item-uri> <asset-key> <logical-path> <absolute-source>` appends a complete single-file Asset snapshot.
+- `asset:inspect`, `asset:export`, `item:commit`, and `item:inspect` read or write exact archived versions and pins.
+- `vault:rebuild-projection` replaces the configured Vault's disposable Item, pin and incident rows from verified history.
 - `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
 - `operations:work [--limit <attempts>]` drains eligible fixity work; run it again to pick up new work or expired Attempts.
 - `operations:status <assignment-uuid>` reads operational results.

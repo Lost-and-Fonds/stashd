@@ -290,10 +290,10 @@ def operations_contract(root, objects, url, sql):
     # Process loss before publication leaves the real Attempt to be recovered.
     recover = request(third)
     independent = request(first)
-    sql("""
+    sql(f"""
         CREATE TRIGGER pause_publication BEFORE UPDATE OF result ON demands FOR EACH ROW
         WHEN (NEW.input->>'object' = '{third}') EXECUTE FUNCTION pause_for_kill();
-    """.replace("{third}", third))
+    """)
     with child(env, "operations:work") as worker:
         backend = await_state(lambda: sql(
             """SELECT pid FROM pg_stat_activity WHERE wait_event = 'PgSleep'

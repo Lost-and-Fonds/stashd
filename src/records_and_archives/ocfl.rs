@@ -1,3 +1,5 @@
+mod publication;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
@@ -7,7 +9,7 @@ use laravel::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha512};
 
-use super::{Vault, directory_names, open_regular, read_small};
+use super::{Vault, confined_open, descriptor_path, directory_names, open_regular, read_small};
 
 const OBJECT_MARKER: &str = "0=ocfl_object_1.1";
 const INVENTORY: &str = "inventory.json";
@@ -17,6 +19,23 @@ const INVENTORY_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Version(u32);
+
+impl Serialize for Version {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Version {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(decoder)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 impl FromStr for Version {
     type Err = Error;
@@ -38,7 +57,7 @@ impl std::fmt::Display for Version {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Inventory {
     id: String,
@@ -46,25 +65,36 @@ struct Inventory {
     spec: String,
     head: String,
     digest_algorithm: String,
-    #[serde(default = "default_content")]
+    #[serde(
+        default = "default_content",
+        skip_serializing_if = "is_default_content"
+    )]
     content_directory: String,
     #[serde(deserialize_with = "unique_map")]
     manifest: BTreeMap<String, Vec<String>>,
     #[serde(deserialize_with = "unique_map")]
     versions: BTreeMap<String, Revision>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Serialize)]
 struct Revision {
-    created: jiff::Timestamp,
+    created: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
     #[serde(deserialize_with = "unique_map")]
     state: BTreeMap<String, Vec<String>>,
-    message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<serde_json::Value>,
 }
 
 fn default_content() -> String {
     "content".into()
+}
+
+fn is_default_content(value: &str) -> bool {
+    value == "content"
 }
 
 #[derive(Serialize)]
@@ -80,11 +110,7 @@ impl Vault {
     pub fn inspect_object(&self, id: &str) -> Result<Inspection> {
         let directory = self.object_directory(id)?;
         let (inventory, issues) = acknowledged(id, &directory)?;
-        for (digest, paths) in &inventory.manifest {
-            for path in paths {
-                verify_file(&directory, path, digest)?;
-            }
-        }
+        verify_manifest(&directory, &inventory)?;
         let head: Version = inventory.head.parse()?;
         Ok(Inspection {
             object_id: id.into(),
@@ -96,25 +122,116 @@ impl Vault {
 
     /// Verify an exact historical logical file, then return that open stream.
     pub fn read_file(&self, id: &str, version: Version, logical_path: &str) -> Result<File> {
+        self.snapshot(id, Some(version))?
+            .read_file(logical_path)
+            .map(|(file, _)| file)
+    }
+
+    pub(super) fn snapshot(&self, id: &str, version: Option<Version>) -> Result<Snapshot> {
         let directory = self.object_directory(id)?;
         let (inventory, _) = acknowledged(id, &directory)?;
-        let revision = inventory
+        let version = version.unwrap_or(inventory.head.parse()?);
+        let state = inventory
             .versions
             .get(&version.to_string())
-            .ok_or_else(|| Error::msg("Requested version is not acknowledged"))?;
-        let (digest, _) = revision
+            .ok_or_else(|| Error::msg("Requested version is not acknowledged"))?
             .state
             .iter()
-            .find(|(_, paths)| paths.iter().any(|path| path == logical_path))
+            .flat_map(|(digest, paths)| {
+                paths.iter().map(move |path| (path.clone(), digest.clone()))
+            })
+            .collect();
+        Ok(Snapshot {
+            directory,
+            inventory,
+            version,
+            state,
+        })
+    }
+}
+
+pub(super) use publication::Payload;
+
+pub(super) struct Snapshot {
+    directory: File,
+    inventory: Inventory,
+    pub version: Version,
+    pub state: BTreeMap<String, String>,
+}
+
+impl Snapshot {
+    pub fn read_file(&self, logical_path: &str) -> Result<(File, Evidence)> {
+        let digest = self
+            .state
+            .get(logical_path)
             .ok_or_else(|| Error::msg("Logical path does not exist in the requested version"))?;
-        let candidate = inventory.manifest[digest]
+        let candidate = self.inventory.manifest[digest]
             .iter()
             .find(|path| {
-                physical_version(path, &inventory.content_directory).is_ok_and(|v| v <= version)
+                physical_version(path, &self.inventory.content_directory)
+                    .is_ok_and(|v| v <= self.version)
             })
             .ok_or_else(|| Error::msg("No physical content for the requested version"))?;
-        verify_file(&directory, candidate, digest)
+        verify_file(&self.directory, candidate, digest)
     }
+
+    pub fn read_json(&self, path: &str) -> Result<Vec<u8>> {
+        let (file, evidence) = self.read_file(path)?;
+        if evidence.size > INVENTORY_LIMIT {
+            return Err(Error::msg("Archival record exceeds supported size"));
+        }
+        let mut bytes = Vec::new();
+        file.take(INVENTORY_LIMIT + 1).read_to_end(&mut bytes)?;
+        if sha512(&bytes) != evidence.digest {
+            return Err(Error::msg("Archival record changed while reading"));
+        }
+        Ok(bytes)
+    }
+}
+
+fn verify_manifest(directory: &File, inventory: &Inventory) -> Result<()> {
+    use rustix::fs::OFlags;
+
+    let mut expected = BTreeSet::new();
+    for (digest, paths) in &inventory.manifest {
+        for path in paths {
+            verify_file(directory, path, digest)?;
+            expected.insert(path.as_str());
+        }
+    }
+    for version in inventory.versions.keys() {
+        let version_dir = confined_open(directory, version, OFlags::DIRECTORY)?;
+        let root = descriptor_path(&version_dir);
+        for entry in walkdir::WalkDir::new(&root).min_depth(1) {
+            let entry = entry?;
+            let relative = entry.path().strip_prefix(&root)?;
+            let path = relative
+                .to_str()
+                .ok_or_else(|| Error::msg("Non-UTF-8 OCFL entry"))?;
+            let physical = format!("{version}/{path}");
+            let kind = entry.file_type();
+            if kind.is_file()
+                && (matches!(path, INVENTORY | SIDECAR) || expected.contains(physical.as_str()))
+            {
+                continue;
+            }
+            if kind.is_dir()
+                && (path == inventory.content_directory || {
+                    let prefix = format!("{physical}/");
+                    expected
+                        .range(prefix.as_str()..)
+                        .next()
+                        .is_some_and(|candidate| candidate.starts_with(&prefix))
+                })
+            {
+                continue;
+            }
+            return Err(Error::msg(format!(
+                "Unexpected archived content entry: {physical}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn acknowledged(id: &str, directory: &File) -> Result<(Inventory, Vec<String>)> {
@@ -229,6 +346,7 @@ fn validate_inventory(id: &str, inventory: &Inventory) -> Result<Version> {
             .versions
             .get(&version.to_string())
             .ok_or_else(|| Error::msg("Missing historical inventory state"))?;
+        revision.created.parse::<jiff::Timestamp>()?;
         let mut logical_paths = BTreeSet::new();
         for (digest, paths) in &revision.state {
             if paths.is_empty()
@@ -268,8 +386,15 @@ fn physical_version(path: &str, content: &str) -> Result<Version> {
     }
 }
 
-fn safe_path(path: &str) -> bool {
-    !path.contains(['\\', '\0']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+pub(super) fn safe_path(path: &str) -> bool {
+    let drive = path
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':');
+    !drive
+        && !path.contains('\\')
+        && !path.bytes().any(|b| b.is_ascii_control())
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 fn is_digest(value: &str) -> bool {
@@ -291,30 +416,42 @@ fn sidecar(directory: &File, path: &str) -> Result<String> {
     }
 }
 
-fn sha512(bytes: &[u8]) -> String {
+pub(super) fn sha512(bytes: &[u8]) -> String {
     format!("{:x}", Sha512::digest(bytes))
 }
 
-fn verify_file(directory: &File, path: &str, expected: &str) -> Result<File> {
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    pub size: u64,
+    pub algorithm: String,
+    pub digest: String,
+}
+
+impl Evidence {
+    pub fn measure(mut reader: impl Read) -> Result<Self> {
+        let mut hash = Sha512::new();
+        let size = std::io::copy(&mut reader, &mut hash)?;
+        Ok(Self {
+            size,
+            algorithm: "sha512".into(),
+            digest: format!("{:x}", hash.finalize()),
+        })
+    }
+}
+
+fn verify_file(directory: &File, path: &str, expected: &str) -> Result<(File, Evidence)> {
     use std::io::Seek;
 
     let mut file = open_regular(directory, path)?;
-    let mut digest = Sha512::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let length = file.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        digest.update(&buffer[..length]);
-    }
-    if format!("{:x}", digest.finalize()) != expected {
+    let evidence = Evidence::measure(&mut file)?;
+    if evidence.digest != expected {
         return Err(Error::msg(format!(
             "OCFL payload checksum mismatch: {path}"
         )));
     }
     file.rewind()?;
-    Ok(file)
+    Ok((file, evidence))
 }
 
 fn unique_map<'de, D, T>(decoder: D) -> std::result::Result<BTreeMap<String, T>, D::Error>

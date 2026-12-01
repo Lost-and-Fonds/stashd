@@ -1,0 +1,293 @@
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
+use std::path::PathBuf;
+
+use laravel::db::{self, AnyTransaction, query};
+use laravel::{Error, Result, task};
+use rustix::fs::OFlags;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use super::{Pin, Vault, Version, confined_open, directory_names, is_urn, object_path, read_small};
+
+#[derive(Serialize)]
+pub struct Report {
+    vault_id: String,
+    items: u64,
+    incidents: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Item {
+    object_id: String,
+    version: Version,
+    uri: String,
+    metadata: Box<RawValue>,
+    pins: Vec<Pin>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Incident {
+    path: String,
+    object_id: Option<String>,
+    item_version: Option<Version>,
+    dependency_id: Option<String>,
+    dependency_version: Option<Version>,
+    reason: String,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Entry {
+    Item(Item),
+    Incident(Incident),
+}
+
+/// Replace one Vault's disposable SQL projection from verified filesystem evidence.
+pub async fn rebuild_projection(root: PathBuf) -> Result<Report> {
+    let (lock, report, spool) = task::spawn_blocking(move || {
+        let vault = Vault::open(&root)?;
+        let lock = vault.lock_publication()?;
+        let (report, spool) = scan(vault)?;
+        Ok::<_, Error>((lock, report, spool))
+    })
+    .await??;
+    let vault_id = &report.vault_id;
+    let (send, mut receive) = tokio::sync::mpsc::channel(2);
+    // The spool contains only verified rows. The channel bounds buffered entries.
+    let reader = task::spawn_blocking(move || -> Result<()> {
+        for line in BufReader::new(spool).lines() {
+            let line = line?;
+            if send
+                .blocking_send(serde_json::from_str::<Entry>(&line)?)
+                .is_err()
+            {
+                break;
+            }
+        }
+        Ok(())
+    });
+    let published = db::transaction(async |tx| {
+        query!(
+            tx,
+            "DELETE FROM archive_incidents WHERE vault_id = {vault_id}"
+        )
+        .delete()
+        .await?;
+        query!(tx, "DELETE FROM archive_items WHERE vault_id = {vault_id}")
+            .delete()
+            .await?;
+        while let Some(entry) = receive.recv().await {
+            write_projection(tx, vault_id, entry).await?;
+        }
+        // A local spool error or reader panic must abort the same transaction.
+        reader.await??;
+        Ok(())
+    })
+    .await;
+    drop(lock);
+    published?;
+    Ok(report)
+}
+
+async fn write_projection(tx: &mut AnyTransaction<'_>, vault_id: &str, entry: Entry) -> Result<()> {
+    match entry {
+        Entry::Item(item) => {
+            let version = item.version.to_string();
+            let metadata = item.metadata.get();
+            let pins = serde_json::to_string(&item.pins)?;
+            query!(tx,
+                "INSERT INTO archive_items (vault_id, object_id, version, uri, metadata)
+                 VALUES ({vault_id}, {item.object_id}, {version}, {item.uri}, {metadata}::text::json)"
+            ).insert().await?;
+            query!(tx,
+                "INSERT INTO archive_pins (vault_id, item_id, item_version, asset_id, asset_version)
+                 SELECT {vault_id}, {item.object_id}, {version}, p.object_id, p.version
+                 FROM json_to_recordset({pins}::text::json) AS p(object_id text, version text)"
+            )
+            .insert()
+            .await?;
+        }
+        Entry::Incident(incident) => {
+            let version = incident.item_version.map(|version| version.to_string());
+            let dependency = incident
+                .dependency_version
+                .map(|version| version.to_string());
+            query!(tx,
+                "INSERT INTO archive_incidents (vault_id, path, object_id, item_version, dependency_id, dependency_version, reason)
+                 VALUES ({vault_id}, {incident.path}, {incident.object_id}, {version}, {incident.dependency_id}, {dependency}, {incident.reason})"
+            ).insert().await?;
+        }
+    }
+    Ok(())
+}
+
+fn scan(vault: Vault) -> Result<(Report, File)> {
+    let mut report = Report {
+        vault_id: vault.identity().urn().into(),
+        items: 0,
+        incidents: 0,
+    };
+    let mut spool = BufWriter::new(tempfile::tempfile()?);
+    let mut directories = walkdir::WalkDir::new(super::descriptor_path(&vault.root))
+        .min_depth(1)
+        .into_iter();
+    while let Some(entry) = directories.next() {
+        let entry = entry?;
+        if entry.depth() == 1 && entry.file_name() == "extensions" {
+            directories.skip_current_dir();
+            continue;
+        }
+        if !entry.file_type().is_dir() {
+            if entry.file_type().is_symlink() {
+                return Err(Error::msg("Unexpected symlink during Vault scan"));
+            }
+            continue;
+        }
+        let path = entry
+            .path()
+            .strip_prefix(super::descriptor_path(&vault.root))?
+            .to_str()
+            .ok_or_else(|| Error::msg("Non-UTF-8 Vault directory name"))?;
+        let directory = confined_open(&vault.root, path, OFlags::DIRECTORY)?;
+        let names = directory_names(&directory)?;
+        if !names
+            .iter()
+            .any(|name| matches!(name.as_str(), "0=ocfl_object_1.1" | "inventory.json"))
+        {
+            continue;
+        }
+        directories.skip_current_dir();
+        let object_id = identify(&directory, path, &names)?;
+        if object_id.as_ref().is_some_and(|id| !is_urn(id, "item")) {
+            continue;
+        }
+        let mut witness = Incident {
+            path: path.into(),
+            object_id,
+            ..Default::default()
+        };
+        let items = match witness.object_id.clone() {
+            Some(id) => item_history(&vault, &id, &mut witness),
+            None => Err(Error::msg("Cannot identify Object at its layout path")),
+        };
+        match items {
+            Ok(items) => {
+                for item in items {
+                    serde_json::to_writer(&mut spool, &Entry::Item(item))?;
+                    spool.write_all(b"\n")?;
+                    report.items += 1;
+                }
+            }
+            Err(error) => {
+                if unavailable(&error) {
+                    return Err(error);
+                }
+                witness.reason = error.to_string();
+                serde_json::to_writer(&mut spool, &Entry::Incident(witness))?;
+                spool.write_all(b"\n")?;
+                report.incidents += 1;
+            }
+        }
+    }
+    spool.flush()?;
+    let mut spool = spool.into_inner().map_err(|error| error.into_error())?;
+    spool.rewind()?;
+    Ok((report, spool))
+}
+
+fn identify(directory: &File, physical_path: &str, names: &[String]) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct IdentityHint {
+        id: String,
+    }
+    let root = names
+        .iter()
+        .any(|name| name == "inventory.json")
+        .then_some("inventory.json".to_owned());
+    let history = names
+        .iter()
+        .filter(|name| name.parse::<Version>().is_ok())
+        .map(|version| format!("{version}/inventory.json"));
+    for path in root.into_iter().chain(history) {
+        let exists = if path == "inventory.json" {
+            true
+        } else {
+            match rustix::fs::statat(
+                directory,
+                path.as_str(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(_) => true,
+                Err(rustix::io::Errno::NOENT) => false,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if !exists {
+            continue;
+        }
+        let bytes = match read_small(directory, &path, 64 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if let Ok(hint) = serde_json::from_slice::<IdentityHint>(&bytes)
+            && object_path(&hint.id).is_ok_and(|path| path == physical_path)
+        {
+            return Ok(Some(hint.id));
+        }
+    }
+    Ok(None)
+}
+
+fn item_history(vault: &Vault, id: &str, witness: &mut Incident) -> Result<Vec<Item>> {
+    let inspection = vault.inspect_object(id)?;
+    if !inspection.issues.is_empty() {
+        return Err(Error::msg("Cannot project unreconciled Item publication"));
+    }
+    let mut rows = Vec::new();
+    for version in inspection.versions {
+        let version: Version = version.parse()?;
+        witness.item_version = Some(version);
+        witness.dependency_id = None;
+        witness.dependency_version = None;
+        let (_, record) = vault.read_item(id, Some(version))?;
+        for pin in &record.pins {
+            witness.dependency_id = Some(pin.object_id.clone());
+            witness.dependency_version = Some(pin.version);
+            if !vault.inspect_object(&pin.object_id)?.issues.is_empty() {
+                return Err(Error::msg(
+                    "Pinned Asset has unreconciled publication evidence",
+                ));
+            }
+            let asset = vault.read_asset(&pin.object_id, pin.version)?;
+            if asset.item_uri != record.uri || asset.item_object_id != id {
+                return Err(Error::msg("Pinned Asset belongs to a different Item"));
+            }
+        }
+        rows.push(Item {
+            object_id: id.into(),
+            version,
+            uri: record.uri,
+            metadata: serde_json::value::to_raw_value(&record.metadata)?,
+            pins: record.pins,
+        });
+    }
+    Ok(rows)
+}
+
+fn unavailable(error: &Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData,
+        )
+    }) || error.downcast_ref::<walkdir::Error>().is_some()
+        || error
+            .downcast_ref::<rustix::io::Errno>()
+            .is_some_and(|error| {
+                !matches!(
+                    *error,
+                    rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP,
+                )
+            })
+}

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use super::json;
+use crate::json;
 
 const MANIFEST: &str = "stashd-plugin.json";
 const CONTRACT: &str = "stashd:plugin@0.19.0";

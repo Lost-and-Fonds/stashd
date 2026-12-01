@@ -1,5 +1,6 @@
-use std::io;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::{self, Seek};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use laravel::config::Section;
@@ -10,7 +11,7 @@ use uuid::Uuid;
 
 use crate::operations::{self, Outcome, Priority, WorkKey};
 use crate::plugins::{InputMethod, Packages, run_input};
-use crate::records_and_archives::{Inspection, Vault, Version};
+use crate::records_and_archives::{Evidence, Inspection, Pin, Vault, Version, rebuild_projection};
 
 #[derive(Clone, Section)]
 struct ArchiveConfig {
@@ -70,30 +71,155 @@ async fn export_object_file(
 ) -> Result<()> {
     let root = config.root()?;
     task::spawn_blocking(move || {
-        if !destination.is_absolute() || destination.starts_with(&root) {
-            return Err(Error::msg(
-                "Export requires an absolute destination outside the Vault",
-            ));
-        }
-        let parent = destination
-            .parent()
-            .ok_or_else(|| Error::msg("Export destination must name a file"))?
-            .canonicalize()?;
-        if parent.starts_with(root.canonicalize()?) {
-            return Err(Error::msg("Export cannot write inside the Vault"));
-        }
-        let destination = parent.join(
-            destination
-                .file_name()
-                .ok_or_else(|| Error::msg("Export destination must name a file"))?,
-        );
         let mut source = Vault::open(&root)?.read_file(&object, version, &logical_path)?;
-        let mut tempfile = tempfile::NamedTempFile::new_in(parent)?;
-        io::copy(&mut source, &mut tempfile)?;
-        tempfile.persist_noclobber(destination)?;
+        let (mut output, destination) = new_export(&root, &destination)?;
+        io::copy(&mut source, &mut output)?;
+        output.persist_noclobber(destination)?;
         Ok::<_, Error>(())
     })
     .await?
+}
+
+fn new_export(root: &Path, destination: &Path) -> Result<(tempfile::NamedTempFile, PathBuf)> {
+    if !destination.is_absolute() {
+        return Err(Error::msg("Export destination requires an absolute path"));
+    }
+    let filename = destination
+        .file_name()
+        .ok_or_else(|| Error::msg("Export destination must name a file"))?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| Error::msg("Export destination must have a parent"))?
+        .canonicalize()?;
+    if parent.starts_with(root.canonicalize()?) {
+        return Err(Error::msg("Export cannot write inside the Vault"));
+    }
+    Ok((
+        tempfile::NamedTempFile::new_in(&parent)?,
+        parent.join(filename),
+    ))
+}
+
+/// Preserve one local file as the next complete Asset version.
+#[command("asset:import")]
+async fn import_asset(
+    item_uri: String,
+    asset_key: String,
+    logical_path: String,
+    source: PathBuf,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let (version, record) = task::spawn_blocking(move || {
+        Vault::open(&root)?.preserve_asset(
+            item_uri,
+            asset_key,
+            BTreeMap::from([(logical_path, source)]),
+        )
+    })
+    .await??;
+    let mut reply = serde_json::to_value(record)?;
+    reply["version"] = serde_json::to_value(version)?;
+    console.line(reply.to_string());
+    Ok(())
+}
+
+/// Read a verified exact Asset version and its file evidence.
+#[command("asset:inspect")]
+async fn inspect_asset(
+    object: String,
+    version: Version,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let record =
+        task::spawn_blocking(move || Vault::open(&root)?.read_asset(&object, version)).await??;
+    let mut reply = serde_json::to_value(record)?;
+    reply["version"] = serde_json::to_value(version)?;
+    console.line(reply.to_string());
+    Ok(())
+}
+
+/// Export an exact Asset file to a new destination with copy fixity checked.
+#[command("asset:export")]
+async fn export_asset(
+    object: String,
+    version: Version,
+    logical_path: String,
+    destination: PathBuf,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let (destination, evidence) = task::spawn_blocking(move || {
+        let (mut source, evidence) =
+            Vault::open(&root)?.read_asset_file(&object, version, &logical_path)?;
+        let (mut output, destination) = new_export(&root, &destination)?;
+        io::copy(&mut source, &mut output)?;
+        output.rewind()?;
+        if Evidence::measure(&mut output)? != evidence {
+            return Err(Error::msg(
+                "Export bytes differ from accepted Asset evidence",
+            ));
+        }
+        output.persist_noclobber(&destination)?;
+        Ok((destination, evidence))
+    })
+    .await??;
+    let mut reply = serde_json::to_value(evidence)?;
+    reply["destination"] = serde_json::to_value(destination)?;
+    console.line(reply.to_string());
+    Ok(())
+}
+
+/// Commit a complete Item metadata snapshot with exact Asset pins.
+#[command("item:commit")]
+async fn commit_item(
+    uri: String,
+    #[arg(default_value = "{}")] metadata: String,
+    #[arg(default_value = "[]")] pins: String,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let metadata = crate::json::decode(metadata.as_bytes())?;
+    let pins: Vec<Pin> = serde_json::from_value(crate::json::decode(pins.as_bytes())?)?;
+    let root = config.root()?;
+    let (version, record) =
+        task::spawn_blocking(move || Vault::open(&root)?.commit_item(uri, metadata, pins))
+            .await??;
+    console
+        .line(serde_json::json!({"object_id": record.object_id, "version": version}).to_string());
+    Ok(())
+}
+
+/// Read an acknowledged Item record and its exact historical Asset pins.
+#[command("item:inspect")]
+async fn inspect_item(
+    object: String,
+    version: Option<Version>,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let (version, record) =
+        task::spawn_blocking(move || Vault::open(&root)?.read_item(&object, version)).await??;
+    let mut reply = serde_json::to_value(record)?;
+    reply["ocfl_version"] = serde_json::to_value(version)?;
+    console.line(reply.to_string());
+    Ok(())
+}
+
+/// Rebuild disposable Item and pin projections from verified local Vault histories.
+#[command("vault:rebuild-projection")]
+async fn rebuild_archive_projection(
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let report = rebuild_projection(config.root()?).await?;
+    console.line(serde_json::to_string(&report)?);
+    Ok(())
 }
 
 const VERIFY_OBJECT: &str = "records.verify-object.v1";

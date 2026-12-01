@@ -76,14 +76,26 @@ descriptors or `openat2`, and local storage writes do not supply a non-clobber
 commit or the sidecar acknowledgement sequence. Use its facilities for
 ordinary storage where this precision is not required.
 
-The current reader accepts the specific v1.1/SHA-512 Stashd layout. Inspection
-returns errors on corrupt acknowledged content; it does not rebuild indexes,
-classify all provider failures, or recover damaged records. The historical
-reader should be paired with independent standard validation and archival
-record/custody checks before reuse for projection authority. No Vault writes
-other than initialization are currently authorized by it. No power-loss or
-distributed-writer guarantee is asserted. Revisit rocfl for independent
-validation and any future upstream atomic writer that meets the crash contract.
+The local writer shares PHP's Vault authority inode. It uses close-on-drop
+file handles, private acquisition copies, bounded inventories, staging next to
+the destination, non-replacing version rename and root sidecar rename as the
+acknowledgement point. It verifies payloads before and after publication and
+refuses to append past unreconciled material. PHP round-trip testing showed that
+PHP reserializes historical `created` values at UTC seconds precision on its
+next append; use that exact wire format for new Rust versions so this leaves
+the historical inventory blocks unchanged. Keep the v1 UUID preimages as
+public format, including existing JSON escaping rules for Asset identity keys.
+No power-loss or distributed-writer guarantee is asserted. Revisit rocfl for
+independent standard validation and an upstream atomic writer that meets the
+crash contract.
+
+`vault:rebuild-projection` holds the same publication lock from physical
+scan through SQL replacement. Per-Item failures discard that Item's
+entire row group, while unsafe/incomplete root discovery and SQL failures
+leave the existing projection intact. The spool is private and temporary;
+the Vault remains the only source. Laravel owns the PostgreSQL transaction.
+The projection covers Item revision records and exact pins; it cannot yet
+prove a multi-Object preservation transaction is complete.
 
 ## 003: Plugin runtime evaluation
 

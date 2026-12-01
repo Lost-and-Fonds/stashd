@@ -13,8 +13,8 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
-use super::json as strict_json;
 use super::packages::{Input, Packages};
+use crate::json as strict_json;
 
 const HELLO_LIMIT: u32 = 4096;
 const RECEIVE_LIMIT: u32 = 1_048_576;

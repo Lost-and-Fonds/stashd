@@ -70,7 +70,7 @@ specifications distinguishable from verified behaviour.
    immutable package revisions. Exercise real Bubblewrap processes, published
    PHP SDK, bounded duplex RPC, teardown and negative controls. Use #100's
    transaction/ack scenarios as the successor when wiring discovery.
-3. **Preservation writer/transaction.** Match existing on-disk formats; implement
+3. **Preservation writer/transaction — single Objects and projection rebuild verified.** Match existing on-disk formats; implement
    strict Item/Asset record readers, custody and exact pins first. Establish
    Object publication fault boundaries and immutable plan/candidate/completion
    bindings, then repair/quarantine behaviour and projection reconstruction from

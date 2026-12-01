@@ -1,8 +1,11 @@
 mod ocfl;
+mod projection;
+mod records;
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use laravel::{Error, Result};
@@ -11,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use ocfl::{Inspection, Version};
+pub use ocfl::{Evidence, Inspection, Version};
+pub use projection::rebuild_projection;
+pub use records::{AssetRecord, ItemRecord, Pin, asset_id};
 
 const ROOT_MARKER: &str = "0=ocfl_1.1";
 const ROOT_DECLARATION: &[u8] = b"ocfl_1.1\n";
@@ -96,6 +101,7 @@ impl Vault {
             created_at: Timestamp::now(),
         };
         // Publish identity last. A partial initialization must never be opened as a Vault.
+        let directory = descriptor_path(&root);
         for (name, bytes) in [
             (ROOT_MARKER, ROOT_DECLARATION.to_vec()),
             (
@@ -104,9 +110,9 @@ impl Vault {
             ),
             ("identity.json", serde_json::to_vec(&identity)?),
         ] {
-            let mut staging = tempfile::NamedTempFile::new_in(path)?;
+            let mut staging = tempfile::NamedTempFile::new_in(&directory)?;
             staging.write_all(&bytes)?;
-            staging.persist_noclobber(path.join(name))?;
+            staging.persist_noclobber(directory.join(name))?;
         }
         Self::open(path)
     }
@@ -116,13 +122,21 @@ impl Vault {
     }
 
     fn object_directory(&self, id: &str) -> Result<File> {
-        if !is_urn(id, "item") && !is_urn(id, "asset") {
-            return Err(Error::msg("Expected a canonical Stashd Item or Asset URN"));
-        }
-        let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
-        let path = format!("{}/{}/{hash}", &hash[..2], &hash[2..4]);
+        let path = object_path(id)?;
         confined_open(&self.root, &path, OFlags::DIRECTORY).map_err(Into::into)
     }
+}
+
+fn object_path(id: &str) -> Result<String> {
+    if !is_urn(id, "item") && !is_urn(id, "asset") {
+        return Err(Error::msg("Expected a canonical Stashd Item or Asset URN"));
+    }
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    Ok(format!("{}/{}/{hash}", &hash[..2], &hash[2..4]))
+}
+
+fn descriptor_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 pub fn item_id(uri: &str) -> Result<String> {

@@ -53,6 +53,39 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   The independent PHP peer passed runtime isolation, descriptor closure,
   loopback denial, typed and malformed frames, timeout and SIGTERM descendant
   cleanup. Re-ran PostgreSQL and Vault foundation checks successfully.
+- 2026-12-02: added Item/Asset snapshot publication and projection recovery.
+  PHP `4f8c835` and Rust independently produced and read disposable copies in
+  both directions. Ran 14 SIGKILL update cases at seven actual publication
+  boundaries; physical SHA-512, immutable versions and acknowledgement agreed.
+  A new PostgreSQL server rebuilt Item/Asset pins without the old DB, isolated
+  a corrupt Asset dependency and unidentified root, and retained state when a
+  real trigger rejected SQL publication.
+
+## Reproduce the preservation checks
+
+The same PHP evidence archive from the foundation check is used. Prepare a
+disposable **copy** of the PHP source with the exact Composer lock; PHP uses
+it only as an independent application reader/writer. It never runs in the
+reference checkout or connects to a configured working database.
+
+```sh
+mkdir -p .local/php-reference
+git -C ../core archive 4f8c835 app config composer.json composer.lock tempest \
+  | tar -x -C .local/php-reference
+COMPOSER_HOME="$PWD/.local/php-composer" /usr/bin/php -d extension=iconv /usr/bin/composer \
+  --working-dir="$PWD/.local/php-reference" install --no-dev --no-scripts --no-plugins --no-interaction
+cargo build --locked --features publication-fault-injection
+cp target/debug/stashd-core .local/stashd-core-fault
+cargo build --locked
+fixture=../core/docs/preservation/verification/integration-59ccd8d/fresh-physical-evidence.tar.gz
+python3 -B tests/publication_acceptance.py "$fixture" .local/php-reference .local/stashd-core-fault
+python3 -B tests/projection_acceptance.py "$fixture"
+```
+
+The fault-feature binary stops itself at named physical boundaries; the
+observer sees it stopped and sends SIGKILL. The normal binary inspects the
+result in a fresh process. The hook is absent in default builds. This run
+covers completed I/O operations, not partial in-kernel writes or power cuts.
 
 ## Reproduce the plugin checks
 
