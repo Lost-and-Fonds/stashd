@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod authority;
 mod persistence;
 
 use laravel::db;
@@ -11,7 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::operations::{self, Attempt, Outcome, Priority, WorkKey};
 use crate::plugins::{Packages, invoke_acquire};
-use crate::records_and_archives::{FilesystemPreparation, PreparedCustody, Vault};
+use crate::records_and_archives::custody::{Binding, Capture, Component as AssetComponent};
+use crate::records_and_archives::{PreparedCustody, Vault, publication_boundary};
 
 use super::{external, filesystem, separate};
 use persistence::{Component, RunId, SourceId, TransactionId};
@@ -20,6 +22,7 @@ use uuid::Uuid;
 pub const ACQUISITION: &str = "acquisition.filesystem-file.v1";
 pub const EXTERNAL_ACQUISITION: &str = "acquisition.external.v1";
 const MAX_OUTSTANDING: i64 = 100;
+pub(crate) use authority::kind as custody_failure_kind;
 
 #[derive(Deserialize, Serialize)]
 struct Acquisition {
@@ -56,52 +59,124 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
 
 pub async fn acquire(attempt: &Attempt, vault: PathBuf) -> Result<Value> {
     let job: Acquisition = serde_json::from_str(attempt.input())?;
-    let persistence::Filesystem {
-        input_id,
-        root,
-        item_uri: uri,
-        relative_path: path,
-    } = persistence::filesystem(&job, attempt.assignment()).await?;
+    let source = persistence::filesystem(&job, attempt.assignment()).await?;
+    let binding = filesystem_binding(&job, &source)?;
+    if let Some(historical) = historical_filesystem(vault.clone(), &job, &source).await? {
+        return Ok(historical);
+    }
+    let authority = authority::Authority::open(&vault, &job).await?;
+    let facts = authority.inspect().await?;
+    authority::check_binding(facts.as_ref(), &binding)?;
+    if facts.as_ref().is_some_and(|facts| facts.captured) {
+        return authority::published_json(authority.publish().await?);
+    }
+    let grant = authority
+        .start(attempt, binding, facts.map_or(0, |facts| facts.epoch))
+        .await?;
+    let result = async {
+        let root_path = filesystem::root_path(PathBuf::from(&source.root), false)?;
+        separate(&root_path, &vault)?;
+        let prepared = authority
+            .prepare(
+                grant,
+                AssetComponent {
+                    asset: "original".into(),
+                    component: "data.bin".into(),
+                },
+                root_path.join(&source.relative_path),
+            )
+            .await?;
+        authority
+            .adopt(
+                grant,
+                prepared,
+                Capture::Filesystem {
+                    input_id: source.input_id.0,
+                    root: source.root,
+                    path: source.relative_path,
+                },
+            )
+            .await?;
+        publication_boundary("acquisition-custody-accepted");
+        authority::published_json(authority.publish().await?)
+    }
+    .await;
+    if let Err(error) = &result {
+        authority.revoke_on_failure(grant, error).await;
+    }
+    result
+}
+
+fn filesystem_binding(job: &Acquisition, source: &persistence::Filesystem) -> Result<Binding> {
+    let path = &source.relative_path;
     if format!("{:x}", Sha256::digest(path.as_bytes())) != job.source.0
-        || !filesystem::valid_relative(&path)
+        || !filesystem::valid_relative(path)
     {
         return Err(Error::msg(
             "Saved Filesystem locator does not match the discovered path",
         ));
     }
-    operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
-    let (archive, prepared, id) = operations::blocking(attempt, move || {
-        let root_path = PathBuf::from(&root);
-        let vault_path = filesystem::root_path(vault, false)?;
-        separate(&root_path, &vault_path)?;
-        let archive = Arc::new(Vault::open(&vault_path)?);
-        if archive.identity().urn() != job.vault {
+    Ok(Binding {
+        item: source.item_uri.clone(),
+        producer: format!("filesystem/{}", source.input_id),
+        source: job.source.0.clone(),
+    })
+}
+
+async fn historical_filesystem(
+    root: PathBuf,
+    job: &Acquisition,
+    source: &persistence::Filesystem,
+) -> Result<Option<Value>> {
+    let transaction = job.transaction.to_string();
+    let uri = source.item_uri.clone();
+    let expected = job.vault.clone();
+    let provenance = json!({"version":1,"input_id":source.input_id,"path":source.relative_path,
+        "root":source.root,"outcome":"complete"});
+    task::spawn_blocking(move || {
+        let archive = Vault::open(&root)?;
+        if archive.identity().urn() != expected {
             return Err(Error::msg(
                 "Configured Vault changed since acquisition admission",
             ));
         }
-        let provenance =
-            json!({"version":1,"input_id":input_id,"path":path,"root":root,"outcome":"complete"});
-        let transaction = job.transaction.to_string();
-        let prepared = archive.prepare_filesystem(
-            &transaction,
-            uri,
-            || {
-                let root = filesystem::root_path(root_path, false)?;
-                Ok(root.join(path))
-            },
-            provenance,
-        )?;
-        Ok((archive, prepared, transaction))
+        archive.historical_filesystem(&transaction, &uri, &provenance)
     })
-    .await?;
-    match prepared {
-        FilesystemPreparation::Settled(result) => Ok(result),
-        FilesystemPreparation::Custody(custody) => {
-            accept_custody(attempt, archive.clone(), custody).await?;
-            operations::blocking(attempt, move || archive.finalize_filesystem(&id)).await
+    .await?
+}
+
+pub(crate) async fn reconcile_filesystem(
+    assignment: operations::AssignmentId,
+    root: PathBuf,
+    cancel: bool,
+) -> Result<bool> {
+    let Some(job) = persistence::for_assignment(assignment, ACQUISITION).await? else {
+        return Ok(false);
+    };
+    let source = persistence::filesystem(&job, assignment).await?;
+    let binding = filesystem_binding(&job, &source)?;
+    if let Some(historical) = historical_filesystem(root.clone(), &job, &source).await? {
+        operations::reconcile_publication(assignment, &historical).await?;
+        return Ok(true);
+    }
+    if cancel {
+        operations::request_custody_stop(assignment).await?;
+    }
+    let authority = authority::Authority::open(&root, &job).await?;
+    let facts = if operations::custody_stop_requested(assignment).await? {
+        Some(authority.stop(binding.clone()).await?)
+    } else {
+        authority.inspect().await?
+    };
+    authority::check_binding(facts.as_ref(), &binding)?;
+    if let Some(facts) = facts {
+        if facts.captured {
+            operations::reconcile_publication(assignment, &authority.publish().await?).await?;
+        } else if facts.stopped {
+            operations::record_custody_stop(assignment).await?;
         }
     }
+    Ok(true)
 }
 
 pub async fn acquire_external(

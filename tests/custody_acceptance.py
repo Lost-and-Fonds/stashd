@@ -441,9 +441,9 @@ def without_sql(folder, binary):
 def aggregate_limits(vault, byte_limit=False):
     scope = str(uuid4())
     if byte_limit:
-        vault.env["STASHD_CUSTODY_TEST_BYTES"] = str(2 * (131072 + len(PAYLOAD)))
+        vault.env["STASHD_CUSTODY_MAX_BYTES"] = str(2 * (131072 + len(PAYLOAD)))
     else:
-        vault.env["STASHD_CUSTODY_TEST_ENTRIES"] = "2"
+        vault.env["STASHD_CUSTODY_MAX_ENTRIES"] = "2"
     with vault.authority():
         grant = vault.submit("activate", **vault.activation(scope))
         with ThreadPoolExecutor(max_workers=6) as pool:

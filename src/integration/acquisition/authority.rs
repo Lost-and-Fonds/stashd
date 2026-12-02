@@ -1,0 +1,165 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use laravel::{Error, Result, task};
+use serde_json::Value;
+
+use super::Acquisition;
+use crate::operations::{self, Attempt};
+use crate::records_and_archives::custody::{
+    Binding, Capture, Client, Component, Failure, FailureKind, Grant, MAXIMUM_CAPTURE_BYTES,
+    Preparation, PreparationId, Published, Receipt, Request, ScopeFacts, ScopeId,
+};
+
+const LEASE_MS: u64 = 30_000;
+
+pub(super) struct Authority {
+    pub scope: ScopeId,
+    client: Arc<Client>,
+}
+
+impl Authority {
+    pub(super) async fn open(root: &Path, job: &Acquisition) -> Result<Self> {
+        let root = root.to_owned();
+        let vault = job.vault.clone();
+        let client = task::spawn_blocking(move || {
+            let client = Client::open(&root, Some(&vault))?;
+            client.require_deployment()?;
+            Ok::<_, Error>(client)
+        })
+        .await??;
+        Ok(Self {
+            scope: ScopeId(job.transaction.0),
+            client: Arc::new(client),
+        })
+    }
+
+    pub(super) async fn inspect(&self) -> Result<Option<ScopeFacts>> {
+        match self.request(Request::Inspect { scope: self.scope }).await {
+            Ok(facts) => Ok(Some(facts)),
+            Err(error) if kind(&error) == Some(FailureKind::UnknownScope) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn start(
+        &self,
+        attempt: &Attempt,
+        binding: Binding,
+        epoch: u64,
+    ) -> Result<Grant> {
+        let attempt = operations::custody_offer(attempt).await?;
+        self.request(Request::Activate {
+            scope: self.scope,
+            binding,
+            attempt,
+            expected_epoch: epoch,
+            lease_ms: LEASE_MS,
+            maximum_bytes: MAXIMUM_CAPTURE_BYTES,
+        })
+        .await
+    }
+
+    pub(super) async fn prepare(
+        &self,
+        grant: Grant,
+        key: Component,
+        source: std::path::PathBuf,
+    ) -> Result<PreparationId> {
+        let request = Preparation {
+            scope: self.scope,
+            grant,
+            key,
+        };
+        let client = self.client.clone();
+        let mut work = task::spawn_blocking(move || client.prepare(request, &source));
+        loop {
+            tokio::select! {
+                result = &mut work => return Ok(result??.id),
+                _ = tokio::time::sleep(Duration::from_millis(LEASE_MS / 3)) => {
+                    if let Err(error) = self.renew(grant).await {
+                        let _ = work.await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn renew(&self, grant: Grant) -> Result<()> {
+        self.request(Request::Renew {
+            scope: self.scope,
+            grant,
+            lease_ms: LEASE_MS,
+        })
+        .await
+    }
+
+    pub(super) async fn revoke_on_failure(&self, grant: Grant, error: &Error) {
+        if kind(error) != Some(FailureKind::Uncertain) {
+            let _ = self
+                .request::<()>(Request::Revoke {
+                    scope: self.scope,
+                    grant,
+                })
+                .await;
+        }
+    }
+
+    pub(super) async fn adopt(
+        &self,
+        grant: Grant,
+        prepared: PreparationId,
+        capture: Capture,
+    ) -> Result<()> {
+        self.request::<Receipt>(Request::Adopt {
+            scope: self.scope,
+            grant,
+            prepared,
+            capture,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn publish(&self) -> Result<Published> {
+        self.request(Request::Publish { scope: self.scope }).await
+    }
+
+    pub(super) async fn stop(&self, binding: Binding) -> Result<ScopeFacts> {
+        self.request(Request::Stop {
+            scope: self.scope,
+            binding,
+        })
+        .await
+    }
+
+    async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        request: Request,
+    ) -> Result<T> {
+        let client = self.client.clone();
+        task::spawn_blocking(move || client.call(request)).await?
+    }
+}
+
+pub(crate) fn kind(error: &Error) -> Option<FailureKind> {
+    error.downcast_ref::<Failure>().map(|failure| failure.kind)
+}
+
+pub(super) fn check_binding(facts: Option<&ScopeFacts>, binding: &Binding) -> Result<()> {
+    if facts
+        .and_then(|facts| facts.binding.as_ref())
+        .is_some_and(|prior| prior != binding)
+    {
+        return Err(Error::msg(
+            "Saved acquisition disagrees with the Vault custody scope",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn published_json(published: Published) -> Result<Value> {
+    Ok(serde_json::to_value(published)?)
+}

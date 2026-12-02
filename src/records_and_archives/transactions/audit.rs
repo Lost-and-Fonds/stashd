@@ -35,6 +35,7 @@ impl Vault {
             let label = String::from_utf8_lossy(name);
             let row = match label.as_ref() {
                 "." | ".." | "authority.lock" => continue,
+                "retained-legacy" => json!({"directory":label,"state":"retained_legacy"}),
                 "first-publication" => {
                     let result = (|| {
                         let scratch = confined_open(&journals, label.as_ref(), OFlags::DIRECTORY)?;

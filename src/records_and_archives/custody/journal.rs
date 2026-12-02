@@ -9,9 +9,9 @@ use uuid::Uuid;
 
 use super::storage::{Install, Storage, boottime, directory, entries, install, names, read_record};
 use super::{
-    Accepted, AttemptKey, Binding, Component, Continuation, Failure, FailureKind, Grant,
-    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, PreparationId, ReceiptId, ScopeFacts, ScopeId,
-    Settlement, deadline, failure, publication_boundary,
+    Accepted, AttemptKey, Binding, Capture, Component, Continuation, Failure, FailureKind, Grant,
+    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, Outcome, PreparationId, Published, Receipt,
+    ReceiptId, ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
 };
 
 const FORMAT: u8 = 1;
@@ -43,10 +43,15 @@ pub(super) enum Event {
     },
     Accept {
         accepted: Box<Accepted>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<Box<Capture>>,
     },
     Settle {
         grant: Grant,
         settlement: Settlement,
+    },
+    Release {
+        published: Box<Published>,
     },
 }
 
@@ -69,8 +74,8 @@ impl Event {
             | Self::Renew { grant, .. }
             | Self::Revoke { grant }
             | Self::Settle { grant, .. } => Some(*grant),
-            Self::Accept { accepted } => Some(accepted.prepared.request.grant),
-            Self::Cancel { .. } | Self::Stop { .. } => None,
+            Self::Accept { accepted, .. } => Some(accepted.prepared.request.grant),
+            Self::Cancel { .. } | Self::Stop { .. } | Self::Release { .. } => None,
         }
     }
 }
@@ -111,6 +116,8 @@ pub(super) struct Scope {
     watermark: u64,
     continuation: Option<String>,
     pub(super) settlement: Option<(Grant, Settlement)>,
+    capture: Option<Capture>,
+    released: Option<Published>,
 }
 
 impl Scope {
@@ -134,6 +141,8 @@ impl Scope {
             watermark: 0,
             continuation: None,
             settlement: None,
+            capture: None,
+            released: None,
         }
     }
 
@@ -184,6 +193,39 @@ impl Scope {
             watermark: self.watermark,
             continuation: self.continuation.clone(),
             settlement: self.settlement.as_ref().map(|(_, outcome)| outcome.clone()),
+            captured: self.capture.is_some(),
+        }
+    }
+
+    pub(super) fn capture_replay(
+        &self,
+        grant: Grant,
+        id: PreparationId,
+        capture: &Capture,
+    ) -> Option<&Receipt> {
+        self.accepted
+            .values()
+            .next()
+            .filter(|accepted| {
+                self.capture.as_ref() == Some(capture)
+                    && accepted.prepared.request.grant == grant
+                    && accepted.prepared.id == id
+            })
+            .map(|accepted| &accepted.receipt)
+    }
+
+    pub(super) fn captured(&self) -> Result<(Binding, Capture, Accepted, Option<Published>)> {
+        match (&self.binding, &self.capture, self.accepted.values().next()) {
+            (Some(binding), Some(capture), Some(accepted)) => Ok((
+                binding.clone(),
+                capture.clone(),
+                accepted.clone(),
+                self.released.clone(),
+            )),
+            _ => Err(failure(
+                FailureKind::Conflict,
+                "No complete capture to publish",
+            )),
         }
     }
 
@@ -195,6 +237,16 @@ impl Scope {
     }
 
     fn apply(&mut self, event: &Event, sequence: u64) -> Result<()> {
+        if let Event::Release { published } = event {
+            if self.capture.is_none() || self.released.is_some() {
+                return Err(failure(
+                    FailureKind::Integrity,
+                    "Unexpected custody release",
+                ));
+            }
+            self.released = Some((**published).clone());
+            return Ok(());
+        }
         self.require_open()?;
         match event {
             Event::Activate {
@@ -262,7 +314,7 @@ impl Scope {
                 self.cancelled = true;
                 self.active = None;
             }
-            Event::Accept { accepted } => {
+            Event::Accept { accepted, capture } => {
                 let request = &accepted.prepared.request;
                 self.require_recorded_grant(request.grant)?;
                 request.validate()?;
@@ -277,6 +329,24 @@ impl Scope {
                     || self.accepted.contains_key(&request.key)
                 {
                     return Err(Error::msg("Contradictory custody acceptance"));
+                }
+                if let Some(capture) = capture {
+                    capture.check(self.binding.as_ref(), &request.key, &receipt.evidence)?;
+                    if !self.accepted.is_empty() {
+                        return Err(failure(
+                            FailureKind::Integrity,
+                            "Capture contradicts earlier accepted components",
+                        ));
+                    }
+                    self.capture = Some((**capture).clone());
+                    self.settlement = Some((
+                        request.grant,
+                        Settlement {
+                            watermark: sequence,
+                            outcome: Outcome::Complete,
+                        },
+                    ));
+                    self.active = None;
                 }
                 self.accepted
                     .insert(request.key.clone(), (**accepted).clone());
@@ -300,11 +370,18 @@ impl Scope {
                 self.continuation = None;
                 self.active = None;
             }
+            Event::Release { .. } => unreachable!(),
         }
         Ok(())
     }
 
-    fn recover(storage: &Storage, id: ScopeId, directory: File, has_head: bool) -> Result<Self> {
+    fn recover(
+        storage: &Storage,
+        vault: &Vault,
+        id: ScopeId,
+        directory: File,
+        has_head: bool,
+    ) -> Result<Self> {
         let mut scope = Self::empty(id, directory);
         let entries = names(&scope.directory, MAX_RECORDS as usize + 64)?;
         let saved_head: Option<Head> = if has_head {
@@ -345,13 +422,6 @@ impl Scope {
             {
                 return Err(Error::msg("Custody journal record binding differs"));
             }
-            if let Event::Accept { accepted } = &record.event
-                && storage.verify_prepared(accepted.prepared.id)? != accepted.prepared
-            {
-                return Err(Error::msg(
-                    "Custody receipt does not match retained preparation",
-                ));
-            }
             scope.apply(&record.event, sequence)?;
             scope.sequence = sequence;
             if sequence == acknowledged {
@@ -363,6 +433,19 @@ impl Scope {
             return Err(Error::msg(
                 "Custody acknowledgement head is missing or contradictory",
             ));
+        }
+        if let Some(released) = &scope.released {
+            let (binding, capture, accepted, _) = scope.captured()?;
+            released.verify(vault, id, &binding, &capture, &accepted)?;
+        } else {
+            for accepted in scope.accepted.values() {
+                if storage.verify_prepared(accepted.prepared.id)? != accepted.prepared {
+                    return Err(failure(
+                        FailureKind::Integrity,
+                        "Custody receipt does not match retained preparation",
+                    ));
+                }
+            }
         }
         // Complete a surviving decision's durability before permitting any later effect.
         scope.directory.sync_all()?;
@@ -436,7 +519,7 @@ impl Journal {
         }
     }
 
-    pub(super) fn recover(storage: &Storage, capability: &str) -> Result<Self> {
+    pub(super) fn recover(storage: &Storage, vault: &Vault, capability: &str) -> Result<Self> {
         let entries = names(&storage.scopes, 2 * MAX_SCOPES + 64)?;
         if names(&storage.root, 64)?
             .iter()
@@ -477,7 +560,7 @@ impl Journal {
         }
         for (id, has_head) in scopes {
             match directory(&storage.scopes, &id.to_string(), false, true)
-                .and_then(|dir| Scope::recover(storage, id, dir, has_head))
+                .and_then(|dir| Scope::recover(storage, vault, id, dir, has_head))
             {
                 Ok(scope) => {
                     journal.scopes.insert(id, scope);

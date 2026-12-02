@@ -260,6 +260,25 @@ pub(super) async fn first(tx: &mut AnyTransaction<'_>, run: RunId) -> Result<Opt
     pg::compile(&query)?.on(tx)?.scalar().await
 }
 
+pub(super) async fn for_assignment(
+    assignment: AssignmentId,
+    kind: &str,
+) -> Result<Option<super::Acquisition>> {
+    let row = AcquisitionRow::query()
+        .join(
+            "assignments",
+            Assignment::id.eq(AcquisitionRow::assignment_id),
+        )
+        .join("demands", Demand::assignment_id.eq(Assignment::id))
+        .filter(AcquisitionRow::assignment_id.eq(assignment))
+        .filter(Assignment::job_type.eq(crate::operations::models::JobType(kind.into())))
+        .select_column(Demand::input)
+        .value::<Document>(Demand::input)
+        .await?;
+    row.map(|doc| serde_json::from_str(doc.0.get()).map_err(Into::into))
+        .transpose()
+}
+
 fn saved(job: &super::Acquisition, assignment: AssignmentId) -> db::Builder<DiscoveryItem> {
     with_catalogue(
         DiscoveryItem::query()

@@ -17,6 +17,7 @@ pub use admission::admit;
 pub(crate) use admission::{admit_ordered, admit_saved, promote};
 pub use execution::{Attempt, Outcome, finish, renew};
 pub(crate) use execution::{blocking, checkpoint, claim, wait_for_revocation};
+pub(crate) use execution::{custody_offer, finish_published};
 pub(crate) use models::WorkerId;
 use models::{Assignment, AttemptRecord, Demand, JobType, Pause};
 pub use models::{AssignmentId, Priority};
@@ -223,6 +224,61 @@ async fn settle_cancellation(assignment: AssignmentId) -> Result<()> {
         .update_values(values! { ended_at: pg::statement_clock(), cancelled_at: pg::statement_clock(), follow_up: pg::null() })
         .await?;
     Ok(())
+}
+
+pub(crate) async fn request_custody_stop(assignment: AssignmentId) -> Result<()> {
+    db::transaction(async |tx| {
+        lock_assignment(tx, assignment).await?;
+        Assignment::query()
+            .filter(Assignment::id.eq(assignment))
+            .filter(Assignment::ended_at.is_null())
+            .filter(Assignment::cancel_requested_at.is_null())
+            .update_values(
+                values! { cancel_requested_at: pg::clock(), pause: Option::<Pause>::None },
+            )
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn custody_stop_requested(assignment: AssignmentId) -> Result<bool> {
+    Assignment::query()
+        .filter(Assignment::id.eq(assignment))
+        .filter(Assignment::cancel_requested_at.is_not_null())
+        .exists()
+        .await
+}
+
+pub(crate) async fn record_custody_stop(assignment: AssignmentId) -> Result<()> {
+    db::transaction(async |tx| {
+        lock_assignment(tx, assignment).await?;
+        if Assignment::query()
+            .filter(Assignment::id.eq(assignment))
+            .filter(Assignment::cancelled_at.is_not_null())
+            .exists()
+            .await?
+        {
+            return Ok(());
+        }
+        // Stop is authoritative; any still-running Attempt closes separately.
+        settle_cancellation(assignment).await
+    })
+    .await?;
+    custody::observe_teardown(assignment, true).await
+}
+
+pub(crate) async fn reconcile_publication(
+    assignment: AssignmentId,
+    result: &impl Serialize,
+) -> Result<()> {
+    let result = serde_json::to_string(result)?;
+    db::transaction(async |tx| {
+        lock_assignment(tx, assignment).await?;
+        execution::save_publication(assignment, &result).await
+    })
+    .await?;
+    custody::observe_teardown(assignment, false).await
 }
 
 pub(crate) async fn retry(assignment: AssignmentId) -> Result<()> {

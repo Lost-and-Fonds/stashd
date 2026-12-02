@@ -1,5 +1,5 @@
 use std::fs::{File, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,6 +37,7 @@ pub(super) struct Profile {
     host: String,
     mount: String,
     filesystem: String,
+    limits: PreparationLimits,
 }
 
 #[derive(Deserialize)]
@@ -49,30 +50,45 @@ struct Qualification {
     power_loss: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct PreparationLimits {
     entries: usize,
     charged_bytes: u64,
     minimum_free_bytes: u64,
+    pub(super) verifications: usize,
 }
 
 impl PreparationLimits {
-    fn local() -> Self {
-        Self {
-            entries: test_limit("STASHD_CUSTODY_TEST_ENTRIES", PREPARATION_ENTRIES as u64) as usize,
-            charged_bytes: test_limit("STASHD_CUSTODY_TEST_BYTES", PREPARATION_BYTES),
+    fn local() -> Result<Self> {
+        Ok(Self {
+            entries: setting(
+                "STASHD_CUSTODY_MAX_ENTRIES",
+                PREPARATION_ENTRIES as u64,
+                1,
+                8192,
+            )? as usize,
+            charged_bytes: setting(
+                "STASHD_CUSTODY_MAX_BYTES",
+                PREPARATION_BYTES,
+                PREPARATION_METADATA,
+                256 * 1024 * 1024 * 1024,
+            )?,
             minimum_free_bytes: FREE_HEADROOM,
-        }
+            verifications: setting("STASHD_CUSTODY_VERIFICATIONS", 2, 1, 8)? as usize,
+        })
     }
 }
 
-fn test_limit(name: &str, maximum: u64) -> u64 {
-    if cfg!(feature = "custody-fault-injection")
-        && let Ok(value) = std::env::var(name)
-    {
-        return value.parse::<u64>().unwrap_or(0).min(maximum);
+fn setting(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(|| Error::msg(format!("{name} must be in {min}..={max}"))),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error.into()),
     }
-    maximum
 }
 
 pub(super) struct Storage {
@@ -164,12 +180,13 @@ impl Storage {
         let profile = profile(vault)?;
         let scopes = directory(&root, "scopes", create, true)?;
         let prepared = directory(&root, "prepared", create, true)?;
+        let limits = profile.limits;
         Ok(Self {
             root,
             scopes,
             prepared,
             profile,
-            limits: PreparationLimits::local(),
+            limits,
         })
     }
 
@@ -206,12 +223,17 @@ impl Storage {
         )
     }
 
-    fn reserve_preparation(&self, name: &str, bytes: u64) -> Result<File> {
+    fn reserve_preparation(
+        &self,
+        name: &str,
+        bytes: u64,
+        limits: PreparationLimits,
+    ) -> Result<File> {
         let _budget = self.budget_lock()?;
         let mut charged = bytes.saturating_add(PREPARATION_METADATA);
         let mut pending = charged;
         for (index, entry) in entries(&self.prepared)?.enumerate() {
-            if index + 1 >= self.limits.entries {
+            if index + 1 >= limits.entries {
                 return Err(failure(
                     FailureKind::Capacity,
                     "Custody preparation entry limit reached",
@@ -237,7 +259,7 @@ impl Storage {
                 pending = pending.saturating_add(charge);
             }
         }
-        if self.limits.entries == 0 || charged > self.limits.charged_bytes {
+        if charged > limits.charged_bytes {
             return Err(failure(
                 FailureKind::Capacity,
                 "Custody preparation byte limit reached",
@@ -245,7 +267,7 @@ impl Storage {
         }
         let space = fs::fstatvfs(&self.prepared)?;
         if space.f_bavail.saturating_mul(space.f_frsize)
-            < pending.saturating_add(self.limits.minimum_free_bytes)
+            < pending.saturating_add(limits.minimum_free_bytes)
         {
             return Err(failure(
                 FailureKind::Capacity,
@@ -259,21 +281,37 @@ impl Storage {
         Ok(directory)
     }
 
-    pub(super) fn prepare(&self, request: Preparation, source_path: &Path) -> Result<Prepared> {
+    pub(super) fn prepare(
+        &self,
+        request: Preparation,
+        source_path: &Path,
+        limits: PreparationLimits,
+    ) -> Result<Prepared> {
+        self.prepare_file(request, source(source_path)?, Some(source_path), limits)
+    }
+
+    pub(super) fn prepare_file(
+        &self,
+        request: Preparation,
+        mut source: File,
+        source_path: Option<&Path>,
+        limits: PreparationLimits,
+    ) -> Result<Prepared> {
         request.validate()?;
-        let mut source = source(source_path)?;
+        source.rewind()?;
+        let before = source.metadata()?;
         let _lock = self.preparation_lock(false)?;
         let allocated = source.metadata()?.len().min(request.grant.maximum_bytes);
         let id = PreparationId(Uuid::new_v4());
         let scratch = format!(".partial-{id}");
-        let directory = self.reserve_preparation(&scratch, allocated)?;
+        let directory = self.reserve_preparation(&scratch, allocated, limits)?;
         publication_boundary("custody-preparing");
         let mut output = create_file(&directory, "payload")?;
         io::copy(&mut Read::by_ref(&mut source).take(allocated), &mut output)?;
         match source.read_exact(&mut [0]) {
             Ok(()) => {
                 return Err(failure(
-                    FailureKind::Capacity,
+                    FailureKind::Conflict,
                     "Preparation exceeds its byte allowance or grew after admission",
                 ));
             }
@@ -284,6 +322,28 @@ impl Storage {
         sync(&output, "payload-sync")?;
         drop(output);
         let evidence = Evidence::measure(read_immutable(&directory, "payload")?)?;
+        source.rewind()?;
+        let verified = Evidence::measure((&source).take(allocated + 1))?;
+        let after = source.metadata()?;
+        let current = source_path
+            .map(|path| Ok::<_, Error>(self::source(path)?.metadata()?))
+            .transpose()?;
+        if evidence != verified
+            || evidence.size != before.len()
+            || current.is_some_and(|current| {
+                before.dev() != current.dev() || before.ino() != current.ino()
+            })
+            || before.len() != after.len()
+            || before.mtime() != after.mtime()
+            || before.mtime_nsec() != after.mtime_nsec()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err(failure(
+                FailureKind::Conflict,
+                "Acquisition source changed while copying",
+            ));
+        }
         let prepared = Prepared {
             id,
             request,
@@ -330,6 +390,39 @@ impl Storage {
         Ok(prepared)
     }
 
+    pub(super) fn verified_payload(&self, exact: &Prepared) -> Result<File> {
+        if self.verify_prepared(exact.id)? != *exact {
+            return Err(failure(
+                FailureKind::Integrity,
+                "Accepted preparation contradicts custody",
+            ));
+        }
+        let (directory, _) = self.prepared_record(exact.id)?;
+        read_immutable(&directory, "payload")
+    }
+
+    pub(super) fn release_payload(&self, exact: &Prepared) -> Result<()> {
+        let id = exact.id;
+        let name = id.to_string();
+        let discard = format!(".discard-{id}");
+        match directory(&self.prepared, &name, false, true) {
+            Ok(_) => {
+                self.verified_payload(exact)?;
+            }
+            Err(error) if is_missing(&error) => {}
+            Err(error) => return Err(error),
+        }
+        let _budget = self.budget_lock()?;
+        for name in [&name, &discard] {
+            match directory(&self.prepared, name, false, true) {
+                Ok(_) => self.remove_preparation(name)?,
+                Err(error) if is_missing(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn remove_preparation(&self, name: &str) -> Result<()> {
         let discard;
         let name = if !name.starts_with('.') {
@@ -361,6 +454,7 @@ impl Storage {
         }
         for file in names {
             fs::unlinkat(&directory, file, AtFlags::empty())?;
+            publication_boundary("custody-release-unlinked");
         }
         fs::unlinkat(&self.prepared, name, AtFlags::REMOVEDIR)?;
         self.prepared.sync_all()?;
@@ -421,11 +515,12 @@ pub(super) fn profile(vault: &Vault) -> Result<Profile> {
     }
     let device = local_block_stack(superblock[1], superblock[0])?;
     Ok(Profile {
-        format: 2,
+        format: 3,
         vault: vault.identity().urn().into(),
         host: digest(machine.trim().as_bytes()),
         mount: digest(format!("{} {right} {device}", columns[3..6].join(" ")).as_bytes()),
         filesystem: superblock[0].into(),
+        limits: PreparationLimits::local()?,
     })
 }
 

@@ -1,3 +1,4 @@
+mod capture;
 mod journal;
 mod storage;
 
@@ -17,13 +18,15 @@ use tokio::task::{self, JoinSet};
 use uuid::Uuid;
 
 use super::{Evidence, Vault, publication_boundary};
+pub(super) use capture::LINK as CAPTURE_LINK;
+pub(crate) use capture::{Capture, Published};
 use journal::{Event, Journal};
 use storage::{RECORD_LIMIT, Storage};
 
 const MAXIMUM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub(crate) const MAXIMUM_CAPTURE_BYTES: u64 = MAXIMUM_BYTES;
 const MAXIMUM_LEASE_MS: u64 = 300_000;
 const CONNECTIONS: usize = 8;
-const DATA_CONNECTIONS: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 macro_rules! custody_id {
@@ -239,6 +242,7 @@ pub(crate) struct ScopeFacts {
     pub watermark: u64,
     continuation: Option<String>,
     pub settlement: Option<Settlement>,
+    pub captured: bool,
 }
 
 fn text(value: &str, maximum: usize) -> Result<()> {
@@ -293,6 +297,15 @@ pub(crate) enum Request {
         prepared: PreparationId,
         continuation: Continuation,
     },
+    Adopt {
+        scope: ScopeId,
+        grant: Grant,
+        prepared: PreparationId,
+        capture: Capture,
+    },
+    Publish {
+        scope: ScopeId,
+    },
     Prepare {
         preparation: Preparation,
     },
@@ -307,13 +320,17 @@ pub(crate) enum Request {
 
 impl Request {
     fn data(&self) -> bool {
-        matches!(self, Self::Accept { .. } | Self::Collect)
+        matches!(
+            self,
+            Self::Accept { .. } | Self::Adopt { .. } | Self::Publish { .. } | Self::Collect
+        )
     }
 }
 
 struct Service {
     _leader: File,
     storage: Storage,
+    vault: Vault,
     journal: Mutex<Journal>,
     capability: &'static str,
     recovery: journal::Recovery,
@@ -339,7 +356,20 @@ impl Service {
             continuation,
         } = request
         {
-            return self.accept(scope, grant, prepared, continuation);
+            return self.accept(scope, grant, prepared, continuation, None);
+        }
+        if let Request::Adopt {
+            scope,
+            grant,
+            prepared,
+            capture,
+        } = request
+        {
+            capture.validate()?;
+            return self.accept(scope, grant, prepared, Continuation::Keep, Some(capture));
+        }
+        if let Request::Publish { scope } = request {
+            return self.publish(scope).map(|result| json!(result));
         }
         let mut journal = self.journal()?;
         if matches!(request, Request::Status) {
@@ -369,7 +399,7 @@ impl Service {
                 journal
                     .scope(preparation.scope)?
                     .require_live(incarnation, preparation.grant)?;
-                Value::Null
+                json!(self.storage.limits)
             }
             Request::Activate {
                 scope,
@@ -517,7 +547,11 @@ impl Service {
                 )?;
                 json!(settlement)
             }
-            Request::Status | Request::Accept { .. } | Request::Collect => unreachable!(),
+            Request::Status
+            | Request::Accept { .. }
+            | Request::Adopt { .. }
+            | Request::Publish { .. }
+            | Request::Collect => unreachable!(),
         };
         Ok(result)
     }
@@ -528,14 +562,19 @@ impl Service {
         grant: Grant,
         id: PreparationId,
         continuation: Continuation,
+        capture: Option<Capture>,
     ) -> Result<Value> {
         continuation.validate()?;
         {
             let journal = self.journal()?;
             journal.require_healthy()?;
-            journal
-                .scope(scope)?
-                .require_live(journal.incarnation, grant)?;
+            let current = journal.scope(scope)?;
+            if let Some(capture) = &capture
+                && let Some(saved) = current.capture_replay(grant, id, capture)
+            {
+                return Ok(json!(saved));
+            }
+            current.require_live(journal.incarnation, grant)?;
         }
         let _keep_prepared = self.storage.read_preparations()?;
         let (_, header) = self
@@ -563,8 +602,22 @@ impl Service {
         let mut journal = self.journal()?;
         journal.require_healthy()?;
         let current = journal.scope(scope)?;
+        if let Some(capture) = &capture
+            && let Some(saved) = current.capture_replay(grant, id, capture)
+        {
+            return Ok(json!(saved));
+        }
         current.require_live(journal.incarnation, grant)?;
         let key = &prepared.request.key;
+        if let Some(capture) = &capture {
+            capture.check(current.binding.as_ref(), key, &prepared.evidence)?;
+            if !current.accepted.is_empty() {
+                return Err(failure(
+                    FailureKind::Conflict,
+                    "Capture requires an empty acceptance scope",
+                ));
+            }
+        }
         if let Some(saved) = current.accepted.get(key) {
             if saved.prepared == prepared && saved.continuation == continuation {
                 return Ok(json!(saved.receipt));
@@ -584,6 +637,7 @@ impl Service {
             &self.storage,
             scope,
             Event::Accept {
+                capture: capture.map(Box::new),
                 accepted: Box::new(Accepted {
                     receipt: receipt.clone(),
                     prepared,
@@ -594,6 +648,46 @@ impl Service {
         drop(journal);
         publication_boundary("custody-before-reply");
         Ok(json!(receipt))
+    }
+
+    fn publish(&self, scope: ScopeId) -> Result<Published> {
+        // Neither byte verification nor OCFL I/O holds the custody decision mutex.
+        let _payloads = self.storage.read_preparations()?;
+        let publication = self.vault.durable_publication()?;
+        let (binding, capture, accepted, released) = {
+            let journal = self.journal()?;
+            journal.require_healthy()?;
+            journal.scope(scope)?.captured()?
+        };
+        let result = if let Some(released) = released {
+            released.verify(&self.vault, scope, &binding, &capture, &accepted)?;
+            released
+        } else {
+            let payload = self.storage.verified_payload(&accepted.prepared)?;
+            let released = capture.publish(&publication, scope, &binding, &accepted, payload)?;
+            released.verify(&self.vault, scope, &binding, &capture, &accepted)?;
+            publication.sync()?;
+            publication_boundary("custody-before-release-authorization");
+            let mut journal = self.journal()?;
+            journal.require_healthy()?;
+            journal.commit(
+                &self.storage,
+                scope,
+                Event::Release {
+                    published: Box::new(released.clone()),
+                },
+            )?;
+            drop(journal);
+            publication_boundary("custody-release-authorized");
+            released
+        };
+        if result.has_candidate() {
+            self.vault
+                .release_captured(&publication, &scope.to_string())?;
+        }
+        self.storage.release_payload(&accepted.prepared)?;
+        publication_boundary("custody-after-release");
+        Ok(result)
     }
 }
 
@@ -645,6 +739,18 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    pub(crate) fn require_deployment(&self) -> Result<()> {
+        let reply = send(&self.storage, false, r#"{"op":"status"}"#)?;
+        match reply.get("durability").and_then(Value::as_str) {
+            Some("attested-abrupt-host-restart" | "attested-power-loss") => Ok(()),
+            Some("process-crash-proof") if cfg!(feature = "custody-fault-injection") => Ok(()),
+            _ => Err(failure(
+                FailureKind::Unavailable,
+                "Acquisition requires a qualified custody authority",
+            )),
+        }
+    }
+
     pub(crate) fn open(root: &Path, expected_vault: Option<&str>) -> Result<Self> {
         let vault = Vault::open(root)?;
         if expected_vault.is_some_and(|expected| expected != vault.identity().urn()) {
@@ -680,10 +786,10 @@ impl Client {
     }
 
     pub(crate) fn prepare(&self, request: Preparation, source: &Path) -> Result<Prepared> {
-        self.call::<()>(Request::Prepare {
+        let limits = self.call(Request::Prepare {
             preparation: request.clone(),
         })?;
-        self.storage.prepare(request, source)
+        self.storage.prepare(request, source, limits)
     }
 }
 
@@ -693,7 +799,11 @@ fn send(storage: &Storage, data: bool, command: &str) -> Result<Value> {
     }
     let mut stream = UnixStream::connect(storage.socket(data))
         .map_err(|e| failure(FailureKind::Unavailable, e.to_string()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let timeout = if data {
+        Duration::from_secs(1800)
+    } else {
+        Duration::from_secs(60)
+    };
     stream.set_write_timeout(Some(TIMEOUT))?;
     let received = || {
         failure(
@@ -702,8 +812,7 @@ fn send(storage: &Storage, data: bool, command: &str) -> Result<Value> {
         )
     };
     writeln!(stream, "{command}").map_err(|_| received())?;
-    storage::decode(&read_line(&stream, Duration::from_secs(60)).map_err(|_| received())?)
-        .map_err(|_| received())
+    storage::decode(&read_line(&stream, timeout).map_err(|_| received())?).map_err(|_| received())
 }
 
 pub(crate) async fn serve(
@@ -722,13 +831,14 @@ pub(crate) async fn serve(
         storage::sync_vault(&vault, &root)?;
         storage.probe()?;
         let start = Instant::now();
-        let journal = Journal::recover(&storage, capability)?;
+        let journal = Journal::recover(&storage, &vault, capability)?;
         let recovery = journal.recovery(start.elapsed());
         let control = bind_socket(&storage.socket(false))?;
         let data = bind_socket(&storage.socket(true))?;
         let service = Service {
             _leader: leader,
             storage,
+            vault,
             journal: Mutex::new(journal),
             capability,
             recovery,
@@ -752,7 +862,7 @@ pub(crate) async fn serve(
             incoming = control.accept(), if requests.len() < CONNECTIONS => {
                 start_connection(&mut requests, &service, incoming?.0, false)?;
             }
-            incoming = data.accept(), if payloads.len() < DATA_CONNECTIONS => {
+            incoming = data.accept(), if payloads.len() < service.storage.limits.verifications => {
                 start_connection(&mut payloads, &service, incoming?.0, true)?;
             }
         }
