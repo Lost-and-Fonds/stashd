@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,7 +74,29 @@ impl Authority {
             key,
         };
         let client = self.client.clone();
-        let mut work = task::spawn_blocking(move || client.prepare(request, &source));
+        let work = task::spawn_blocking(move || client.prepare(request, &source));
+        self.while_preparing(grant, work).await
+    }
+
+    pub(super) async fn prepare_bundle(&self, grant: Grant, file: File) -> Result<PreparationId> {
+        let request = Preparation {
+            scope: self.scope,
+            grant,
+            key: Component {
+                asset: "legacy-result".into(),
+                component: "bundle".into(),
+            },
+        };
+        let client = self.client.clone();
+        let work = task::spawn_blocking(move || client.prepare_bundle(request, file));
+        self.while_preparing(grant, work).await
+    }
+
+    async fn while_preparing(
+        &self,
+        grant: Grant,
+        mut work: tokio::task::JoinHandle<Result<crate::records_and_archives::custody::Prepared>>,
+    ) -> Result<PreparationId> {
         loop {
             tokio::select! {
                 result = &mut work => return Ok(result??.id),
@@ -84,6 +107,13 @@ impl Authority {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) async fn maintain_grant(&self, grant: Grant) -> Result<()> {
+        loop {
+            tokio::time::sleep(Duration::from_millis(LEASE_MS / 3)).await;
+            self.renew(grant).await?;
         }
     }
 
@@ -98,13 +128,17 @@ impl Authority {
 
     pub(super) async fn revoke_on_failure(&self, grant: Grant, error: &Error) {
         if kind(error) != Some(FailureKind::Uncertain) {
-            let _ = self
-                .request::<()>(Request::Revoke {
-                    scope: self.scope,
-                    grant,
-                })
-                .await;
+            self.revoke(grant).await;
         }
+    }
+
+    pub(super) async fn revoke(&self, grant: Grant) {
+        let _ = self
+            .request::<()>(Request::Revoke {
+                scope: self.scope,
+                grant,
+            })
+            .await;
     }
 
     pub(super) async fn adopt(
@@ -113,13 +147,19 @@ impl Authority {
         prepared: PreparationId,
         capture: Capture,
     ) -> Result<()> {
-        self.request::<Receipt>(Request::Adopt {
+        let request = self.request::<Receipt>(Request::Adopt {
             scope: self.scope,
             grant,
             prepared,
             capture,
-        })
-        .await?;
+        });
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => { result?; }
+            // A renewal can lose to a settled capture; the adoption reply
+            // determines the outcome.
+            _ = self.maintain_grant(grant) => { request.await?; }
+        }
         Ok(())
     }
 

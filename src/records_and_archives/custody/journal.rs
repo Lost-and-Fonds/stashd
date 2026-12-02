@@ -10,13 +10,12 @@ use uuid::Uuid;
 use super::storage::{Install, Storage, boottime, directory, entries, install, names, read_record};
 use super::{
     Accepted, AttemptKey, Binding, Capture, Component, Continuation, Failure, FailureKind, Grant,
-    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, Outcome, PreparationId, Published, Receipt,
-    ReceiptId, ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
+    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, PreparationId, Published, Receipt, ReceiptId,
+    ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
 };
 
 const FORMAT: u8 = 1;
 // shortcut: bounded eager replay; measure before increasing these limits.
-const MAX_SCOPES: usize = 512;
 const MAX_RECORDS: u64 = 4096;
 const COLLECTION_BATCH: usize = 128;
 
@@ -331,7 +330,7 @@ impl Scope {
                     return Err(Error::msg("Contradictory custody acceptance"));
                 }
                 if let Some(capture) = capture {
-                    capture.check(self.binding.as_ref(), &request.key, &receipt.evidence)?;
+                    capture.check(self.binding.as_ref(), &request.key)?;
                     if !self.accepted.is_empty() {
                         return Err(failure(
                             FailureKind::Integrity,
@@ -343,7 +342,7 @@ impl Scope {
                         request.grant,
                         Settlement {
                             watermark: sequence,
-                            outcome: Outcome::Complete,
+                            outcome: capture.outcome(&receipt.evidence),
                         },
                     ));
                     self.active = None;
@@ -505,6 +504,24 @@ pub(super) struct Recovery {
 }
 
 impl Journal {
+    pub(super) fn filesystem_captures(
+        &self,
+        input: Uuid,
+        after: Option<ScopeId>,
+    ) -> Result<Vec<ScopeId>> {
+        if !self.quarantined.is_empty() {
+            return Err(failure(
+                FailureKind::Integrity,
+                "Unresolved custody scope may own Filesystem source claims",
+            ));
+        }
+        use std::ops::Bound::{Excluded, Unbounded};
+        Ok(self.scopes.range((after.map_or(Unbounded, Excluded), Unbounded)).filter_map(|(scope, state)| {
+            matches!(&state.capture, Some(Capture::Filesystem { input_id, .. }) if *input_id == input)
+                .then_some(*scope)
+        }).take(128).collect())
+    }
+
     pub(super) fn recovery(&self, elapsed: Duration) -> Recovery {
         Recovery {
             scopes: self.scopes.len(),
@@ -520,7 +537,10 @@ impl Journal {
     }
 
     pub(super) fn recover(storage: &Storage, vault: &Vault, capability: &str) -> Result<Self> {
-        let entries = names(&storage.scopes, 2 * MAX_SCOPES + 64)?;
+        let entries = names(
+            &storage.scopes,
+            2 * super::storage::MAX_RETAINED_SCOPES + 64,
+        )?;
         if names(&storage.root, 64)?
             .iter()
             .any(|name| name == "incarnation.json")
@@ -555,7 +575,7 @@ impl Journal {
                 scopes.entry(ScopeId(canonical_id(&name)?)).or_insert(false);
             }
         }
-        if scopes.len() > MAX_SCOPES {
+        if scopes.len() > super::storage::MAX_RETAINED_SCOPES {
             return Err(Error::msg("Custody scope limit exceeded"));
         }
         for (id, has_head) in scopes {
@@ -629,7 +649,7 @@ impl Journal {
     pub(super) fn open_scope(&mut self, storage: &Storage, id: ScopeId) -> Result<&Scope> {
         self.check_scope(id)?;
         if !self.scopes.contains_key(&id) {
-            if self.scopes.len() + self.quarantined.len() >= MAX_SCOPES {
+            if self.scopes.len() + self.quarantined.len() >= storage.limits.retained_scopes {
                 return Err(failure(
                     FailureKind::Capacity,
                     "Custody scope limit exceeded",

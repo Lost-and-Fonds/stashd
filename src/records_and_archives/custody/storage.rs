@@ -15,6 +15,7 @@ use super::{FailureKind, Preparation, PreparationId, Prepared, failure};
 use crate::records_and_archives::{Evidence, Vault, descriptor_path, publication_boundary};
 
 pub(super) const RECORD_LIMIT: usize = 64 * 1024;
+pub(super) const MAX_RETAINED_SCOPES: usize = 32_768;
 const PREPARATION_ENTRIES: usize = 2048;
 const PREPARATION_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const PREPARATION_METADATA: u64 = 2 * RECORD_LIMIT as u64;
@@ -23,6 +24,14 @@ const PRIVATE: &str = "stashd-custody";
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
+
+pub(super) fn exists(vault: &Vault) -> Result<bool> {
+    match Storage::root(vault, false) {
+        Ok(_) => Ok(true),
+        Err(error) if is_missing(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 pub(super) fn boottime() -> Duration {
     let elapsed = clock_gettime(ClockId::Boottime);
@@ -56,6 +65,7 @@ pub(super) struct PreparationLimits {
     charged_bytes: u64,
     minimum_free_bytes: u64,
     pub(super) verifications: usize,
+    pub(super) retained_scopes: usize,
 }
 
 impl PreparationLimits {
@@ -75,6 +85,12 @@ impl PreparationLimits {
             )?,
             minimum_free_bytes: FREE_HEADROOM,
             verifications: setting("STASHD_CUSTODY_VERIFICATIONS", 2, 1, 8)? as usize,
+            retained_scopes: setting(
+                "STASHD_CUSTODY_MAX_SCOPES",
+                512,
+                1,
+                MAX_RETAINED_SCOPES as u64,
+            )? as usize,
         })
     }
 }

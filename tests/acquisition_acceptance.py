@@ -9,8 +9,10 @@ import signal
 import subprocess
 import tempfile
 
-from acceptance import PROJECT, application, await_state, child, cli, database, reply, snapshot
+import acceptance
+from acceptance import PROJECT, await_state, child, cli, database, reply, run as invoke, snapshot
 from broadcast_acceptance import drain
+from custody_acceptance import Vault, envelope
 from discovery_acceptance import pages
 from publication_acceptance import object_path, physical
 from transaction_acceptance import journal
@@ -31,14 +33,12 @@ def abort_uncommitted_seal(sql, worker):
     assert worker.wait(timeout=5) == -signal.SIGKILL
 
 
-def contract(workspace, fault_binary, url, sql):
-    vault = workspace / "vault"
+def contract(workspace, authority, sql):
+    vault, fault_binary = authority.root, authority.binary
     source = workspace / "source"
-    vault.mkdir()
     source.mkdir()
-    env = application(vault, url)
+    env = authority.env
     cli(env, "migrate", "--force")
-    reply(env, "vault:init")
     files = {f"note-{i:03d}": str(i).encode() for i in range(101)}
     for path, data in files.items():
         (source / path).write_bytes(data)
@@ -59,7 +59,7 @@ def contract(workspace, fault_binary, url, sql):
 
     with subprocess.Popen(
         [str(fault_binary), "operations:work"], cwd=PROJECT, text=True,
-        env={**env, "STASHD_PUBLICATION_PAUSE": "transaction-candidate-sealed"},
+        env={**env, "STASHD_PUBLICATION_PAUSE": "acquisition-custody-accepted"},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as process:
         try:
@@ -74,13 +74,15 @@ def contract(workspace, fault_binary, url, sql):
                   JOIN demands d ON d.assignment_id=c.assignment_id
                   JOIN attempts t ON t.demand_id=d.id WHERE t.ended_at IS NULL
             """).split("|")
-            sealed = journal(vault, transaction)
-            assert (sealed / "custody-0").read_bytes() == files[path]
-            assert (sealed / "candidate.sha512").read_text() == hashlib.sha512((sealed / "candidate.json").read_bytes()).hexdigest()
-            assert not (sealed / "plan.json").exists()
-            before_rollback = snapshot(vault)
-            abort_uncommitted_seal(sql, process)
-            assert snapshot(vault) == before_rollback
+            records = sorted((authority.journal / "scopes" / transaction).glob("[0-9]*.json"))
+            accepted = envelope(records[-1])[0]["event"]["accepted"]
+            prepared = authority.journal / "prepared" / accepted["prepared"]["id"] / "payload"
+            assert prepared.read_bytes() == files[path]
+            assert accepted["receipt"]["evidence"]["digest"] == hashlib.sha512(files[path]).hexdigest()
+            assert not journal(vault, transaction).exists()
+            assert sql("SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction'") == "0"
+            process.kill()
+            assert process.wait(timeout=5) == -signal.SIGKILL
             assert reply(env, "input:admission", run)["settled"] == 0
         finally:
             if process.poll() is None:
@@ -97,7 +99,7 @@ def contract(workspace, fault_binary, url, sql):
     assert not (journal(vault, transaction) / "custody-0").exists()
     missing.rename(source / path)
 
-    cli(env, "operations:work", "--limit", "100")
+    invoke(str(fault_binary), "operations:work", "--limit", "100", env=env, timeout=180)
     status = reply(env, "input:admission", run)
     assert status["settled"] == 100 and status["outstanding"] == 0, status
     assert reply(env, "input:acquire", run)["new_sources"] == 1
@@ -121,10 +123,10 @@ def contract(workspace, fault_binary, url, sql):
         verified[path] = data
     assert verified == files
 
-    before = snapshot(vault)
+    before = {key: value for key, value in snapshot(vault).items() if "stashd-custody" not in str(key)}
     rescan = discover()
     reply(env, "input:acquire", rescan)
-    cli(env, "operations:work", "--limit", "100")
+    invoke(str(fault_binary), "operations:work", "--limit", "100", env=env, timeout=180)
     reply(env, "input:acquire", rescan)
     cli(env, "operations:work", "--once")
     assert reply(env, "input:admission", rescan)["status"] == "complete"
@@ -132,8 +134,8 @@ def contract(workspace, fault_binary, url, sql):
         SELECT count(*) FROM acquisitions c JOIN demands d ON d.assignment_id=c.assignment_id
         WHERE c.run_id='{rescan}' AND d.result->>'status'='unchanged'
     """) == "101"
-    assert snapshot(vault) == before
-    print("Filesystem seal retained after aborting open SQL checkpoint; 101 acquisitions, exact offline replay and unchanged rescan: passed", flush=True)
+    assert {key: value for key, value in snapshot(vault).items() if "stashd-custody" not in str(key)} == before
+    print("101 Filesystem acquisitions, source-offline recovery after worker death and unchanged rescan: passed", flush=True)
 
     one = workspace / "single"
     one.mkdir()
@@ -149,6 +151,8 @@ def contract(workspace, fault_binary, url, sql):
     [receipt] = pages(env, "input:acquisitions", run)
     transaction = receipt["id"]
     assert receipt["status"] == "pending"
+    [member] = pages(env, "stash:items", stash)
+    assert member["availability"] == {"state": "unpublished"}
     sql("""
         CREATE FUNCTION hold_acquisition_result() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$;
@@ -160,9 +164,10 @@ def contract(workspace, fault_binary, url, sql):
             if worker.poll() is not None:
                 raise AssertionError((worker.communicate(), reply(env, "operations:status", assignment)))
             return sql("""SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep'
-                          AND query ~* '^update "?demands"? set "?finished_at"?'""")
+                          AND query ~* '^update "?demands"? '""")
         backend = await_state(blocked)
         [item] = pages(env, "stash:items", stash)
+        assert item["availability"] == {"state": "available", "version": "v1"}
         physical(vault, item["object_id"], "v1")
         [pin] = reply(env, "item:inspect", item["object_id"], "v1")["pins"]
         physical(vault, pin["object_id"], "v1")
@@ -215,11 +220,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fault_binary", type=Path)
     args = parser.parse_args()
+    acceptance.BIN = args.fault_binary.resolve()
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="acquisition-", dir=local) as folder:
         with database() as (url, sql):
-            contract(Path(folder), args.fault_binary.resolve(), url, sql)
+            authority = Vault(Path(folder) / "vault", acceptance.BIN, url)
+            with authority.authority():
+                contract(Path(folder), authority, sql)
 
 
 if __name__ == "__main__":

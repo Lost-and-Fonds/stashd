@@ -1,5 +1,6 @@
 mod capture;
 mod journal;
+mod legacy;
 mod storage;
 
 use std::fmt;
@@ -21,6 +22,7 @@ use super::{Evidence, Vault, publication_boundary};
 pub(super) use capture::LINK as CAPTURE_LINK;
 pub(crate) use capture::{Capture, Published};
 use journal::{Event, Journal};
+pub(crate) use legacy::{legacy_binding, pack_legacy};
 use storage::{RECORD_LIMIT, Storage};
 
 const MAXIMUM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -306,6 +308,10 @@ pub(crate) enum Request {
     Publish {
         scope: ScopeId,
     },
+    FilesystemCaptures {
+        input_id: Uuid,
+        after: Option<ScopeId>,
+    },
     Prepare {
         preparation: Preparation,
     },
@@ -383,6 +389,9 @@ impl Service {
         journal.require_healthy()?;
         let incarnation = journal.incarnation;
         let result = match request {
+            Request::FilesystemCaptures { input_id, after } => {
+                json!(journal.filesystem_captures(input_id, after)?)
+            }
             Request::Inspect { scope } => json!(journal.scope(scope)?.inspect(incarnation)),
             Request::Receipt { scope, key } => {
                 key.validate()?;
@@ -565,7 +574,7 @@ impl Service {
         capture: Option<Capture>,
     ) -> Result<Value> {
         continuation.validate()?;
-        {
+        let binding = {
             let journal = self.journal()?;
             journal.require_healthy()?;
             let current = journal.scope(scope)?;
@@ -575,7 +584,8 @@ impl Service {
                 return Ok(json!(saved));
             }
             current.require_live(journal.incarnation, grant)?;
-        }
+            current.binding.clone()
+        };
         let _keep_prepared = self.storage.read_preparations()?;
         let (_, header) = self
             .storage
@@ -597,6 +607,11 @@ impl Service {
                 "Prepared payload changed during verification",
             ));
         }
+        if let Some(capture) = &capture {
+            capture.check(binding.as_ref(), &prepared.request.key)?;
+            let mut file = self.storage.verified_payload(&prepared)?;
+            capture.verify_payload(&mut file, scope, binding.as_ref().expect("checked binding"))?;
+        }
         #[cfg(feature = "custody-fault-injection")]
         verification_gate()?;
         let mut journal = self.journal()?;
@@ -610,7 +625,7 @@ impl Service {
         current.require_live(journal.incarnation, grant)?;
         let key = &prepared.request.key;
         if let Some(capture) = &capture {
-            capture.check(current.binding.as_ref(), key, &prepared.evidence)?;
+            capture.check(current.binding.as_ref(), key)?;
             if !current.accepted.is_empty() {
                 return Err(failure(
                     FailureKind::Conflict,
@@ -666,6 +681,14 @@ impl Service {
             let payload = self.storage.verified_payload(&accepted.prepared)?;
             let released = capture.publish(&publication, scope, &binding, &accepted, payload)?;
             released.verify(&self.vault, scope, &binding, &capture, &accepted)?;
+            #[cfg(feature = "custody-fault-injection")]
+            if std::env::var("STASHD_CUSTODY_FAIL").as_deref() == Ok("archive-sync-before-release")
+            {
+                return Err(failure(
+                    FailureKind::Unavailable,
+                    "Injected archive sync failure before custody release",
+                ));
+            }
             publication.sync()?;
             publication_boundary("custody-before-release-authorization");
             let mut journal = self.journal()?;
@@ -739,6 +762,28 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    pub(crate) fn finish_filesystem_captures(vault: &Vault, input_id: Uuid) -> Result<()> {
+        if !storage::exists(vault)? {
+            return Ok(());
+        }
+        let client = Self {
+            storage: Storage::open(vault)?,
+        };
+        client.require_deployment()?;
+        let mut after = None;
+        loop {
+            let scopes: Vec<ScopeId> =
+                client.call(Request::FilesystemCaptures { input_id, after })?;
+            let Some(last) = scopes.last().copied() else {
+                return Ok(());
+            };
+            for scope in scopes {
+                client.call::<Published>(Request::Publish { scope })?;
+            }
+            after = Some(last);
+        }
+    }
+
     pub(crate) fn require_deployment(&self) -> Result<()> {
         let reply = send(&self.storage, false, r#"{"op":"status"}"#)?;
         match reply.get("durability").and_then(Value::as_str) {
@@ -790,6 +835,13 @@ impl Client {
             preparation: request.clone(),
         })?;
         self.storage.prepare(request, source, limits)
+    }
+
+    pub(crate) fn prepare_bundle(&self, request: Preparation, file: File) -> Result<Prepared> {
+        let limits = self.call(Request::Prepare {
+            preparation: request.clone(),
+        })?;
+        self.storage.prepare_file(request, file, None, limits)
     }
 }
 

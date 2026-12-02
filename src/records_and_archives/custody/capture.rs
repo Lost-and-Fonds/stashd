@@ -4,8 +4,11 @@ use std::fs::File;
 use laravel::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use super::{Accepted, Binding, Component, FailureKind, ScopeId, failure, text};
+use super::{
+    Accepted, Binding, Component, FailureKind, Outcome, ScopeId, failure, legacy::Legacy, text,
+};
 use crate::records_and_archives::ocfl::{Payload, Publication};
 use crate::records_and_archives::{Evidence, Pin, Vault, asset_id, item_id};
 
@@ -19,6 +22,9 @@ pub(crate) enum Capture {
         input_id: uuid::Uuid,
         root: String,
         path: String,
+    },
+    LegacyV019 {
+        partial: bool,
     },
 }
 
@@ -43,26 +49,56 @@ impl Capture {
                     ));
                 }
             }
+            Self::LegacyV019 { .. } => {}
         }
         Ok(())
     }
 
-    pub(super) fn check(
-        &self,
-        binding: Option<&Binding>,
-        component: &Component,
-        _: &Evidence,
-    ) -> Result<()> {
+    pub(super) fn check(&self, binding: Option<&Binding>, component: &Component) -> Result<()> {
         self.validate()?;
-        let Self::Filesystem { input_id, .. } = self;
-        if binding.is_none_or(|binding| binding.producer != format!("filesystem/{input_id}"))
-            || component.asset != "original"
-            || component.component != "data.bin"
+        let (producer, asset, name) = match self {
+            Self::Filesystem { input_id, .. } => {
+                (format!("filesystem/{input_id}"), "original", "data.bin")
+            }
+            Self::LegacyV019 { .. } => ("external/v0.19".to_owned(), "legacy-result", "bundle"),
+        };
+        if binding.is_none_or(|binding| binding.producer != producer)
+            || component.asset != asset
+            || component.component != name
         {
             return Err(failure(
                 FailureKind::Conflict,
-                "Capture does not match the authorised Filesystem component",
+                "Capture does not match the authorised component",
             ));
+        }
+        if let Self::Filesystem { path, .. } = self
+            && binding.is_none_or(|binding| {
+                binding.source != format!("{:x}", Sha256::digest(path.as_bytes()))
+            })
+        {
+            return Err(failure(
+                FailureKind::Conflict,
+                "Capture locator differs from the authorised source",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn outcome(&self, evidence: &Evidence) -> Outcome {
+        match self {
+            Self::LegacyV019 { partial: true } => Outcome::Partial(evidence.digest.clone()),
+            _ => Outcome::Complete,
+        }
+    }
+
+    pub(super) fn verify_payload(
+        &self,
+        file: &mut File,
+        scope: ScopeId,
+        binding: &Binding,
+    ) -> Result<()> {
+        if let Self::LegacyV019 { partial } = self {
+            Legacy::read(file, scope, binding, *partial)?;
         }
         Ok(())
     }
@@ -76,6 +112,7 @@ impl Capture {
             } => json!({
                 "version":1,"input_id":input_id,"path":path,"root":root,"outcome":"complete",
             }),
+            Self::LegacyV019 { .. } => unreachable!(),
         }
     }
 
@@ -85,7 +122,7 @@ impl Capture {
         scope: ScopeId,
         binding: &Binding,
         accepted: &Accepted,
-        file: File,
+        mut file: File,
     ) -> Result<Published> {
         let vault = publication.vault;
         let uri = &binding.item;
@@ -94,6 +131,26 @@ impl Capture {
         let evidence = &accepted.receipt.evidence;
         let transaction = scope.to_string();
         let marker = link(accepted);
+        if let Self::LegacyV019 { partial } = self {
+            let manifest = Legacy::read(&mut file, scope, binding, *partial)?;
+            let completion = vault.publish_captured(
+                publication,
+                &transaction,
+                uri,
+                manifest.files(file)?,
+                manifest.metadata(marker),
+            )?;
+            return Ok(Published {
+                status: if *partial {
+                    Status::Partial
+                } else {
+                    Status::Preserved
+                },
+                transaction_id: scope,
+                item: completion.item,
+                pin: None,
+            });
+        }
         let provenance = self.provenance();
         if !vault.has_transaction(&transaction)?
             && let Some(head) = vault.verified_head(&id)?
@@ -147,6 +204,7 @@ fn link(accepted: &Accepted) -> Value {
 #[serde(rename_all = "lowercase")]
 enum Status {
     Preserved,
+    Partial,
     Unchanged,
 }
 
@@ -179,6 +237,38 @@ impl Published {
             return Err(invalid());
         }
         let (_, item) = vault.read_item(&self.item.object_id, Some(self.item.version))?;
+        for pin in &item.pins {
+            super::super::transactions::verify_pin(vault, &binding.item, pin)?;
+        }
+        if self.has_candidate()
+            && (self.pin.is_some()
+                || item.metadata.get(LINK) != Some(&link(accepted))
+                || item
+                    .transaction
+                    .as_ref()
+                    .is_none_or(|record| record.id != scope.to_string()))
+        {
+            return Err(invalid());
+        }
+        if let Capture::LegacyV019 { partial } = capture {
+            if self.status
+                != (if *partial {
+                    Status::Partial
+                } else {
+                    Status::Preserved
+                })
+            {
+                return Err(invalid());
+            }
+            return Legacy::archived(
+                vault,
+                &item,
+                scope,
+                binding,
+                *partial,
+                &accepted.receipt.evidence,
+            );
+        }
         if item.metadata.get(FILESYSTEM) != Some(&capture.provenance()) {
             return Err(invalid());
         }
@@ -189,19 +279,9 @@ impl Published {
             .find(|pin| pin.object_id == original)
             .ok_or_else(invalid)?;
         match self.status {
-            Status::Preserved => {
-                if self.pin.is_some()
-                    || item.metadata.get(LINK) != Some(&link(accepted))
-                    || item
-                        .transaction
-                        .as_ref()
-                        .is_none_or(|record| record.id != scope.to_string())
-                {
-                    return Err(invalid());
-                }
-            }
+            Status::Partial => return Err(invalid()),
             Status::Unchanged if self.pin.as_ref() != Some(pin) => return Err(invalid()),
-            Status::Unchanged => {}
+            Status::Preserved | Status::Unchanged => {}
         }
         let asset = vault.read_asset(&pin.object_id, pin.version)?;
         if asset.item_uri != binding.item
@@ -213,6 +293,6 @@ impl Published {
     }
 
     pub(super) fn has_candidate(&self) -> bool {
-        self.status == Status::Preserved
+        self.status != Status::Unchanged
     }
 }

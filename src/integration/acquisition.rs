@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
 mod authority;
 mod persistence;
@@ -12,8 +11,10 @@ use sha2::{Digest, Sha256};
 
 use crate::operations::{self, Attempt, Outcome, Priority, WorkKey};
 use crate::plugins::{Packages, invoke_acquire};
-use crate::records_and_archives::custody::{Binding, Capture, Component as AssetComponent};
-use crate::records_and_archives::{PreparedCustody, Vault, publication_boundary};
+use crate::records_and_archives::custody::{
+    Binding, Capture, Component as AssetComponent, legacy_binding, pack_legacy,
+};
+use crate::records_and_archives::{Vault, publication_boundary};
 
 use super::{external, filesystem, separate};
 use persistence::{Component, RunId, SourceId, TransactionId};
@@ -21,6 +22,9 @@ use uuid::Uuid;
 
 pub const ACQUISITION: &str = "acquisition.filesystem-file.v1";
 pub const EXTERNAL_ACQUISITION: &str = "acquisition.external.v1";
+pub(crate) fn custody_backed(job_type: &str) -> bool {
+    matches!(job_type, ACQUISITION | EXTERNAL_ACQUISITION)
+}
 const MAX_OUTSTANDING: i64 = 100;
 pub(crate) use authority::kind as custody_failure_kind;
 
@@ -59,6 +63,7 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
 
 pub async fn acquire(attempt: &Attempt, vault: PathBuf) -> Result<Value> {
     let job: Acquisition = serde_json::from_str(attempt.input())?;
+    let vault = filesystem::root_path(vault, false)?;
     let source = persistence::filesystem(&job, attempt.assignment()).await?;
     let binding = filesystem_binding(&job, &source)?;
     if let Some(historical) = historical_filesystem(vault.clone(), &job, &source).await? {
@@ -145,17 +150,27 @@ async fn historical_filesystem(
     .await?
 }
 
-pub(crate) async fn reconcile_filesystem(
+pub(crate) async fn reconcile_acquisition(
     assignment: operations::AssignmentId,
     root: PathBuf,
     cancel: bool,
 ) -> Result<bool> {
-    let Some(job) = persistence::for_assignment(assignment, ACQUISITION).await? else {
+    let (job, binding, historical) = if let Some(job) =
+        persistence::for_assignment(assignment, ACQUISITION).await?
+    {
+        let source = persistence::filesystem(&job, assignment).await?;
+        let binding = filesystem_binding(&job, &source)?;
+        let historical = historical_filesystem(root.clone(), &job, &source).await?;
+        (job, binding, historical)
+    } else if let Some(job) = persistence::for_assignment(assignment, EXTERNAL_ACQUISITION).await? {
+        let source = external_source(&job, assignment).await?;
+        let binding = legacy_binding(source.uri.clone(), &source.provenance)?;
+        let historical = historical_external(root.clone(), &job, &source).await?;
+        (job, binding, historical)
+    } else {
         return Ok(false);
     };
-    let source = persistence::filesystem(&job, assignment).await?;
-    let binding = filesystem_binding(&job, &source)?;
-    if let Some(historical) = historical_filesystem(root.clone(), &job, &source).await? {
+    if let Some(historical) = historical {
         operations::reconcile_publication(assignment, &historical).await?;
         return Ok(true);
     }
@@ -185,11 +200,79 @@ pub async fn acquire_external(
     store: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Outcome<Value>> {
     let job: Acquisition = serde_json::from_str(attempt.input())?;
+    let source = external_source(&job, attempt.assignment()).await?;
+    if let Some(result) = historical_external(root.clone(), &job, &source).await? {
+        return Ok(Outcome::Succeeded(result));
+    }
+    let binding = legacy_binding(source.uri, &source.provenance)?;
+    let authority = authority::Authority::open(&root, &job).await?;
+    let facts = authority.inspect().await?;
+    authority::check_binding(facts.as_ref(), &binding)?;
+    if facts.as_ref().is_some_and(|facts| facts.captured) {
+        return Ok(Outcome::Succeeded(authority::published_json(
+            authority.publish().await?,
+        )?));
+    }
+    let grant = authority
+        .start(attempt, binding, facts.map_or(0, |facts| facts.epoch))
+        .await?;
+    let result = async {
+        let discovered = source.discovered;
+        let (reply, artifacts) = invoke_acquire(
+            Packages::open(&store()?)?,
+            (discovered.plugin, discovered.revision, discovered.component),
+            source.item,
+            external::DEADLINE,
+            authority.maintain_grant(grant),
+        )
+        .await?;
+        if let Some(failure) = external::invocation_failure(&reply, "acquisition") {
+            authority.revoke(grant).await;
+            return Ok(failure);
+        }
+        let outcome = reply["result"]["ok"]["outcome"].clone();
+        let partial = outcome.as_str() != Some("complete");
+        let scope = authority.scope;
+        let bundle = task::spawn_blocking(move || {
+            let files = artifacts
+                .into_iter()
+                .map(|artifact| (artifact.file, artifact.details))
+                .collect();
+            pack_legacy(scope, source.provenance, outcome, files)
+        })
+        .await??;
+        let prepared = authority.prepare_bundle(grant, bundle).await?;
+        authority
+            .adopt(grant, prepared, Capture::LegacyV019 { partial })
+            .await?;
+        publication_boundary("acquisition-custody-accepted");
+        Ok(Outcome::Succeeded(authority::published_json(
+            authority.publish().await?,
+        )?))
+    }
+    .await;
+    if let Err(error) = &result {
+        authority.revoke_on_failure(grant, error).await;
+    }
+    result
+}
+
+struct ExternalSource {
+    uri: String,
+    discovered: external::Job,
+    item: Value,
+    provenance: Value,
+}
+
+async fn external_source(
+    job: &Acquisition,
+    assignment: operations::AssignmentId,
+) -> Result<ExternalSource> {
     let persistence::External {
         discovery,
         observation,
         item_uri: uri,
-    } = persistence::external(&job, attempt.assignment()).await?;
+    } = persistence::external(job, assignment).await?;
     let discovered: external::Job = serde_json::from_str(discovery.0.get())?;
     let observation = observation.0.get();
     let item: Value = crate::json::decode(observation.as_bytes())?;
@@ -203,88 +286,38 @@ pub async fn acquire_external(
             "External acquisition does not match the discovery observation",
         ));
     }
-    let binding = json!({
+    let provenance = json!({
         "input_id": discovered.input, "run_id":job.run, "source_id":source,
         "observation_sha256":format!("{:x}", Sha256::digest(observation.as_bytes())),
         "plugin":discovered.plugin,"revision":discovered.revision,"component":discovered.component,
     });
+    Ok(ExternalSource {
+        uri,
+        discovered,
+        item,
+        provenance,
+    })
+}
+
+async fn historical_external(
+    root: PathBuf,
+    job: &Acquisition,
+    source: &ExternalSource,
+) -> Result<Option<Value>> {
     let transaction = job.transaction.to_string();
-    let vault = operations::blocking(attempt, move || {
+    let expected = job.vault.clone();
+    let uri = source.uri.clone();
+    let provenance = source.provenance.clone();
+    task::spawn_blocking(move || {
         let vault = Vault::open(&root)?;
-        if vault.identity().urn() != job.vault {
+        if vault.identity().urn() != expected {
             return Err(Error::msg(
                 "Configured Vault changed since acquisition admission",
             ));
         }
-        Ok(Arc::new(vault))
+        vault.historical_external(&transaction, &uri, &provenance)
     })
-    .await?;
-    if let Some(result) = recover_external(attempt, &vault, &transaction, &uri, &binding).await? {
-        return Ok(Outcome::Succeeded(result));
-    }
-    operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
-    let (reply, artifacts) = invoke_acquire(
-        Packages::open(&store()?)?,
-        (discovered.plugin, discovered.revision, discovered.component),
-        item,
-        external::DEADLINE,
-        operations::wait_for_revocation(attempt),
-    )
-    .await?;
-    if let Some(failure) = external::invocation_failure(&reply, "acquisition") {
-        return Ok(failure);
-    }
-    operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
-    let (archive, id, owner, provenance) = (
-        vault.clone(),
-        transaction.clone(),
-        uri.clone(),
-        binding.clone(),
-    );
-    let outcome = reply["result"]["ok"]["outcome"].clone();
-    let custody = operations::blocking(attempt, move || {
-        let files = artifacts
-            .into_iter()
-            .map(|artifact| (artifact.file, artifact.details))
-            .collect();
-        archive.stage_external_custody(id, owner, provenance, outcome, files)
-    })
-    .await?;
-    accept_custody(attempt, vault.clone(), custody).await?;
-    let result = recover_external(attempt, &vault, &transaction, &uri, &binding)
-        .await?
-        .ok_or_else(|| Error::msg("Accepted external custody could not be found"))?;
-    Ok(Outcome::Succeeded(result))
-}
-
-async fn accept_custody(
-    attempt: &Attempt,
-    archive: Arc<Vault>,
-    custody: PreparedCustody,
-) -> Result<()> {
-    operations::checkpoint(attempt, async |_tx| {
-        task::spawn_blocking(move || archive.accept_custody(custody)).await?
-    })
-    .await
-}
-
-async fn recover_external(
-    attempt: &Attempt,
-    vault: &Arc<Vault>,
-    id: &str,
-    uri: &str,
-    binding: &Value,
-) -> Result<Option<Value>> {
-    let (vault, id, uri, binding) = (
-        vault.clone(),
-        id.to_owned(),
-        uri.to_owned(),
-        binding.clone(),
-    );
-    operations::blocking(attempt, move || {
-        vault.recover_external_acquisition(&id, &uri, &binding)
-    })
-    .await
+    .await?
 }
 
 pub async fn acquisition_status(run: &str) -> Result<String> {

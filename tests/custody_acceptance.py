@@ -54,6 +54,38 @@ def reap(process, sig):
     assert process.returncode == (-sig if sig == signal.SIGKILL else 0), (process.args, out, err)
 
 
+@contextmanager
+def fault_process(binary, env, *args, pause=None, fail=None):
+    env = env.copy()
+    if pause:
+        env["STASHD_PUBLICATION_PAUSE"] = pause
+    if fail:
+        env["STASHD_CUSTODY_FAIL"] = fail
+    with subprocess.Popen(
+        [str(binary), *args], cwd=PROJECT, env=env, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=10)
+
+
+@contextmanager
+def proof_authority(binary, env, *, pause=None, fail=None, starting=False):
+    with fault_process(binary, env, "custody:serve", "--proof", pause=pause, fail=fail) as process:
+        if not starting:
+            assert select.select([process.stdout], [], [], 10)[0], process.args
+            line = process.stdout.readline()
+            assert line, process.stderr.read()
+            assert json.loads(line) == {"ready": True, "durability": PROOF}
+        yield process
+        if process.poll() is None:
+            reap(process, signal.SIGTERM)
+
+
 class Vault:
     def __init__(self, folder, binary, url=None):
         self.root = folder
@@ -68,35 +100,11 @@ class Vault:
     def cli(self, *args, check=True, extra=None):
         return run(str(self.binary), *args, env={**self.env, **(extra or {})}, check=check)
 
-    @contextmanager
     def process(self, *args, pause=None, fail=None):
-        env = self.env.copy()
-        if pause:
-            env["STASHD_PUBLICATION_PAUSE"] = pause
-        if fail:
-            env["STASHD_CUSTODY_FAIL"] = fail
-        with subprocess.Popen(
-            [str(self.binary), *args], cwd=PROJECT, env=env, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as process:
-            try:
-                yield process
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                process.communicate(timeout=10)
+        return fault_process(self.binary, self.env, *args, pause=pause, fail=fail)
 
-    @contextmanager
     def authority(self, *, pause=None, fail=None, starting=False):
-        with self.process("custody:serve", "--proof", pause=pause, fail=fail) as process:
-            if not starting:
-                assert select.select([process.stdout], [], [], 10)[0], process.args
-                line = process.stdout.readline()
-                assert line, process.stderr.read()
-                assert json.loads(line) == {"ready": True, "durability": PROOF}
-            yield process
-            if process.poll() is None:
-                reap(process, signal.SIGTERM)
+        return proof_authority(self.binary, self.env, pause=pause, fail=fail, starting=starting)
 
     def submit(self, op, *, error=None, kind=None, **params):
         result = self.cli("custody:request", encoded({"op": op, **params}))
@@ -532,6 +540,9 @@ def main():
             "custody:serve", "--qualification", str(qualification), check=False,
         ).stderr
         assert not vault.journal.exists()
+        refused = vault.cli("custody:serve", "--proof", check=False, extra={"STASHD_CUSTODY_VERIFICATIONS": "0"})
+        assert refused.returncode != 0 and "STASHD_CUSTODY_VERIFICATIONS" in refused.stderr
+        assert not vault.journal.exists()
         with tempfile.TemporaryDirectory(prefix="custody-unsupported-", dir="/dev/shm") as volatile:
             unsupported = Vault(Path(volatile) / "vault", binary)
             error = unsupported.cli("custody:serve", "--proof", check=False)
@@ -545,6 +556,17 @@ def main():
                     env=vault.env, check=False)
         assert error.returncode != 0 and "durability profile differs" in error.stderr
         stale_and_cleanup(Vault(root / "stale", binary))
+        limited = Vault(root / "scope-limit", binary)
+        limited.env["STASHD_CUSTODY_MAX_SCOPES"] = "2"
+        scopes = [str(uuid4()), str(uuid4())]
+        with limited.authority():
+            for scope in scopes:
+                limited.submit("activate", **limited.activation(scope))
+            limited.submit("activate", **limited.activation(str(uuid4())), error="scope limit", kind="capacity")
+        limited.env["STASHD_CUSTODY_MAX_SCOPES"] = "1"
+        with limited.authority():
+            for scope in scopes:
+                assert limited.submit("inspect", scope=scope)["epoch"] == 1
         aggregate_limits(Vault(root / "entry-limit", binary))
         aggregate_limits(Vault(root / "byte-limit", binary), byte_limit=True)
         control_under_saturation(Vault(root / "saturated", binary))

@@ -7,7 +7,9 @@ import signal
 import subprocess
 import tempfile
 
-from acceptance import PROJECT, application, await_state, child, cli, database, reply, snapshot
+import acceptance
+from acceptance import PROJECT, await_state, child, cli, database, reply, snapshot
+from custody_acceptance import Vault
 from discovery_acceptance import pages
 
 
@@ -27,13 +29,12 @@ def preserve(env, input_id):
             return run
 
 
-def contract(workspace, url, sql, fault_binary):
-    vault, source, output = [workspace / name for name in ("vault", "source", "output")]
-    vault.mkdir()
+def contract(workspace, sql, authority, fault_binary):
+    vault = authority.root
+    source, output = workspace / "source", workspace / "output"
     source.mkdir()
-    env = application(vault, url)
+    env = authority.env
     cli(env, "migrate", "--force")
-    reply(env, "vault:init")
     (source / "nested").mkdir()
     files = {"zero": b"", "binary space": b"\x00\xff", "nested/λ": b"original"}
     for path, data in files.items():
@@ -161,13 +162,15 @@ def stage_boundary(env, sql, stash, output, files, fault_binary, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fault-binary", type=Path)
+    parser.add_argument("--fault-binary", type=Path, required=True)
     args = parser.parse_args()
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="broadcast-", dir=local) as folder:
-        with database() as (url, sql):
-            contract(Path(folder), url, sql, args.fault_binary.resolve() if args.fault_binary else None)
+    acceptance.BIN = args.fault_binary.resolve()
+    with tempfile.TemporaryDirectory(prefix="broadcast-", dir=local) as folder, database() as (url, sql):
+        authority = Vault(Path(folder) / "vault", acceptance.BIN, url)
+        with authority.authority():
+            contract(Path(folder), sql, authority, acceptance.BIN)
 
 
 if __name__ == "__main__":

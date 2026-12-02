@@ -159,6 +159,17 @@ impl Vault {
     ) -> Result<(Version, ItemRecord)> {
         verified_item(object_id, self.snapshot(object_id, version)?)
     }
+
+    pub(crate) fn verified_item_head(&self, object_id: &str) -> Result<Option<Version>> {
+        let Some(head) = self.object_head(object_id, false)? else {
+            return Ok(None);
+        };
+        let (_, item) = self.read_item(object_id, Some(head))?;
+        for pin in &item.pins {
+            super::transactions::verify_pin(self, &item.uri, pin)?;
+        }
+        Ok(Some(head))
+    }
 }
 
 impl Publication<'_> {

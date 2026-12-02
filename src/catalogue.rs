@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use laravel::db::{self, AnyTransaction, query};
 use laravel::{Error, Result};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::records_and_archives::item_id;
+use crate::records_and_archives::{Vault, Version, item_id};
 
 pub async fn create_stash(name: &str) -> Result<String> {
     if name.trim().is_empty() {
@@ -82,9 +83,18 @@ pub struct Members {
 struct Member {
     uri: String,
     object_id: String,
+    availability: Availability,
 }
 
-pub async fn members(stash: &str, after: &str) -> Result<Members> {
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Availability {
+    Unpublished,
+    Available { version: Version },
+    Unverified,
+}
+
+pub async fn members(stash: &str, after: &str, root: Option<PathBuf>) -> Result<Members> {
     if query!("SELECT EXISTS (SELECT 1 FROM stashes WHERE id={stash}::text::uuid)")
         .scalar::<bool>()
         .await?
@@ -97,15 +107,28 @@ pub async fn members(stash: &str, after: &str) -> Result<Members> {
          WHERE a.stash_id={stash}::text::uuid AND s.item_uri > {after} ORDER BY s.item_uri LIMIT 101"
     ).select_as::<String>().await?;
     let next = (rows.len() > 100).then(|| rows[99].clone());
-    let items = rows
-        .into_iter()
-        .take(100)
-        .map(|uri| {
-            Ok(Member {
-                object_id: item_id(&uri)?,
-                uri,
+    let items = laravel::task::spawn_blocking(move || {
+        let vault = root.map(|root| Vault::open(&root)).transpose()?;
+        rows.into_iter()
+            .take(100)
+            .map(|uri| {
+                let object_id = item_id(&uri)?;
+                let availability = match vault
+                    .as_ref()
+                    .map(|vault| vault.verified_item_head(&object_id))
+                {
+                    Some(Ok(Some(version))) => Availability::Available { version },
+                    Some(Ok(None)) => Availability::Unpublished,
+                    _ => Availability::Unverified,
+                };
+                Ok(Member {
+                    uri,
+                    object_id,
+                    availability,
+                })
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+    })
+    .await??;
     Ok(Members { next, items })
 }

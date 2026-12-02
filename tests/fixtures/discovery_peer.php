@@ -122,7 +122,16 @@ if ($call['method'] === 'stashd:plugin/input-plugin.acquire') {
         }
     } while ($chunk !== null);
     need($read === $expected);
-    need($drop($range) === null && $drop($area) === null);
+    need($drop($range) === null);
+    if ($mode === 'acq-multiple') {
+        $second = $io('staging-area.create', [
+            'self' => $area, 'media-type' => null, 'metadata' => [],
+        ])['ok'];
+        need($io('staged-writer.write', ['self' => $second, 'bytes' => [2, 3]]) === ['ok' => null]);
+        $other = $io('staged-writer.finish', ['self' => $second])['ok'];
+        need($drop($second) === null);
+    }
+    need($drop($area) === null);
     $partial = $variant('partial', [['disposition' => 'unknown',
         'diagnostic' => ['message' => "Known gap\0", 'evidence' => $evidence]]]);
     $result = match ($mode) {
@@ -134,6 +143,7 @@ if ($call['method'] === 'stashd:plugin/input-plugin.acquire') {
         'acq-partial' => ['ok' => ['artifacts' => [$receipt], 'outcome' => $partial]],
         'acq-partial-empty' => ['ok' => ['artifacts' => [], 'outcome' => $partial]],
         'acq-complete-empty' => ['ok' => ['artifacts' => [], 'outcome' => 'complete']],
+        'acq-multiple' => ['ok' => ['artifacts' => [$receipt, $other], 'outcome' => 'complete']],
         default => ['ok' => ['artifacts' => [$receipt], 'outcome' => 'complete']],
     };
     $reply($result);

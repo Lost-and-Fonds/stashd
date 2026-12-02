@@ -182,6 +182,7 @@ pub(super) async fn admission(
         )
         .left_join("demands", Demand::assignment_id.eq(Assignment::id))
         .filter(Assignment::ended_at.is_not_null())
+        .filter(Assignment::cancel_requested_at.is_null())
         .filter(Demand::error.is_not_null())
         .project((
             CatalogueSource::source_id,

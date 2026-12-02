@@ -239,7 +239,7 @@ impl Publication<'_> {
         boundary("version-renamed");
         self.sync()?;
 
-        write_root_pair(&root, staging_root, &bytes, &sidecar)?;
+        self.write_root_pair(&root, staging_root, &bytes, &sidecar)?;
 
         let (published, issues) = acknowledged(id, &directory_handle)?;
         if published.head != version.to_string() || !issues.is_empty() {
@@ -274,7 +274,7 @@ impl Publication<'_> {
         }
         let scratch = self.scratch()?;
         let pending = descriptor_path(&scratch).join("pending");
-        write_root_pair(
+        self.write_root_pair(
             &descriptor_path(&directory),
             &pending,
             &bytes,
@@ -282,6 +282,44 @@ impl Publication<'_> {
         )?;
         fs::remove_dir_all(pending)?;
         self.sync()?;
+        Ok(())
+    }
+
+    fn write_root_pair(
+        &self,
+        root: &Path,
+        stage: &Path,
+        bytes: &[u8],
+        sidecar: &str,
+    ) -> Result<()> {
+        for (name, contents, staged, renamed) in [
+            (
+                INVENTORY,
+                bytes,
+                "root-inventory-staged",
+                "root-inventory-renamed",
+            ),
+            (
+                SIDECAR,
+                sidecar.as_bytes(),
+                "root-sidecar-staged",
+                "root-sidecar-renamed",
+            ),
+        ] {
+            let mut temporary = tempfile::Builder::new()
+                .prefix(&format!("{name}.tmp-"))
+                .tempfile_in(stage)?;
+            temporary.write_all(contents)?;
+            if self.durable {
+                temporary.as_file().sync_all()?;
+            }
+            boundary(staged);
+            temporary.persist(root.join(name))?;
+            if self.durable {
+                File::open(root)?.sync_all()?;
+            }
+            boundary(renamed);
+        }
         Ok(())
     }
 
@@ -306,36 +344,6 @@ fn directory(parent: &File, name: &str) -> Result<File> {
         }
         Err(error) => Err(error.into()),
     }
-}
-
-fn write_root_pair(root: &Path, stage: &Path, bytes: &[u8], sidecar: &str) -> Result<()> {
-    replace(root, stage, INVENTORY, bytes, "root-inventory-staged")?;
-    boundary("root-inventory-renamed");
-    replace(
-        root,
-        stage,
-        SIDECAR,
-        sidecar.as_bytes(),
-        "root-sidecar-staged",
-    )?;
-    boundary("root-sidecar-renamed");
-    Ok(())
-}
-
-fn replace(
-    directory: &Path,
-    stage: &Path,
-    name: &str,
-    bytes: &[u8],
-    staged_boundary: &str,
-) -> Result<()> {
-    let mut temporary = tempfile::Builder::new()
-        .prefix(&format!("{name}.tmp-"))
-        .tempfile_in(stage)?;
-    temporary.write_all(bytes)?;
-    boundary(staged_boundary);
-    temporary.persist(directory.join(name))?;
-    Ok(())
 }
 
 #[cfg(feature = "publication-fault-injection")]
