@@ -1,5 +1,9 @@
 # Vault-local acquisition custody: first Rust milestone
 
+This page describes the prepared-payload authority proof. See
+[Acquisition custody cutover](acquisition-cutover.md) for the acquisition
+adapters, publication and release, and the current qualification profile.
+
 Baselines: [workspace `16d5c8a`](https://github.com/Lost-and-Fonds/stashd-workspace/blob/16d5c8a43c7ddd21a63160a09100ee7ef1667ee8/docs/architecture/acquisition-custody.md),
 [Plugin API `5a70952`](https://github.com/Lost-and-Fonds/plugin-api/blob/5a70952986276fc5b00976b82c945807132b7e4f/protocol/input-acquisition.md),
 and [Rust plan `08b9b9d`](https://github.com/Lost-and-Fonds/stashd-core-rust/blob/08b9b9d0a83efd5043e1c53e762cd97cc8ad2bcc/docs/acquisition-custody-plan.md).

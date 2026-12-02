@@ -133,8 +133,11 @@ in this cutover. Plan the deployment's lifetime scope budget before
 enabling admission. The authority supplies
 limits to its cooperating preparers. These values are in the version-3
 qualification profile; get the profile with the intended configuration.
-A 16 GiB per-payload bound and the existing filesystem free-space
-headroom still apply. Logical allowance is not a disk reservation.
+A 16 GiB per-payload bound and the existing 128 MiB filesystem headroom
+still apply. The charged allowance covers prepared custody.
+Publication can temporarily need additional space for the transaction
+copy and OCFL staging; v0.19 also retains its separate private staging
+quota. Logical allowance is not a physical reservation.
 Verification and publication use the data lane; control has its own
 socket and slots. A hung filesystem can still delay serial decisions.
 
@@ -144,6 +147,27 @@ independent confirmation of their experiments. Local tests exercised
 capability probes, process death, injected failures, and real PostgreSQL
 outage. No abrupt host restart, physical I/O failure, or power cut was
 demonstrated by this work.
+
+## Process witnesses
+
+Build Core with `--features custody-fault-injection` and save a copy of
+the pre-cutover binary from #6 (`0d71d36`) with the same feature. Run the
+cutover tests against a disposable PostgreSQL 18 instance and Vault on
+a supported local mount:
+
+```sh
+python3 -B tests/filesystem_custody_cutover.py CUTOVER_BINARY LEGACY_BINARY
+python3 -B tests/external_acquisition_acceptance.py SDK_FIXTURE PHP_REFERENCE \
+  CUTOVER_BINARY LEGACY_BINARY
+python3 -B tests/filesystem_restore_acceptance.py CUTOVER_BINARY
+```
+
+These tests independently inspect the journal, private and retained
+bytes, archived versions and pins, and SQL receipts. They reproduce both
+legacy SQL rollbacks with the old binary and check containment and fresh
+custody with the replacements.
+
+## Before v0.20 runtime integration
 
 The external adapter retains the released v0.19 contract. v0.20 runtime
 integration still needs expectation and source-generation binding,
