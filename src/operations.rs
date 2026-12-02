@@ -131,6 +131,7 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
                  ORDER BY id LIMIT 1
              ) d
               WHERE a.ended_at IS NULL
+                AND a.pause IS NULL
                 AND d.available_at <= clock_timestamp()
                 AND d.retry_failures < {retry_limit}
                 AND NOT EXISTS (
@@ -162,8 +163,9 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
             tx,
             "INSERT INTO attempts (demand_id, lease_until)
              SELECT d.id, clock_timestamp() + {millis} * interval '1 millisecond'
-             FROM demands d
-             WHERE d.id = {demand}::text::uuid AND d.finished_at IS NULL
+              FROM demands d JOIN assignments a ON a.id = d.assignment_id
+              WHERE d.id = {demand}::text::uuid AND d.finished_at IS NULL
+                AND a.pause IS NULL
                 AND d.available_at <= clock_timestamp()
                 AND d.retry_failures < {retry_limit}
                AND NOT EXISTS (
@@ -276,6 +278,7 @@ pub enum Outcome<T> {
     Succeeded(T),
     Failed(String),
     Retryable(String),
+    Paused,
 }
 
 /// Publish the result and the closing fence together. An expired Attempt
@@ -290,13 +293,19 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
         ),
         Outcome::Failed(error) => ("failed", None, Some("permanent"), Some(error)),
         Outcome::Retryable(error) => ("failed", None, Some("retryable"), Some(error)),
+        Outcome::Paused => ("paused", None, None, None),
     };
     let demand = &attempt.demand;
     let assignment = &attempt.assignment;
     let id = &attempt.id;
     db::transaction(async |tx| {
         lock_authority(tx, attempt).await?;
-        if failure_kind == Some("retryable") {
+        if state == "paused" {
+            query!(
+                tx, "UPDATE assignments SET pause='paused'
+                     WHERE id={assignment}::text::uuid AND pause='requested'"
+            ).update().await?;
+        } else if failure_kind == Some("retryable") {
             query!(
                 tx,
                 "UPDATE demands SET retry_failures = retry_failures + 1,
@@ -316,10 +325,13 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
             .await?;
             query!(
                 tx,
-                "UPDATE assignments SET ended_at = clock_timestamp()
-                 WHERE id = {assignment}::text::uuid AND NOT EXISTS (
-                     SELECT 1 FROM demands WHERE assignment_id = assignments.id AND finished_at IS NULL
-                 )"
+                "WITH remaining AS (
+                    SELECT EXISTS (SELECT 1 FROM demands
+                        WHERE assignment_id={assignment}::text::uuid AND finished_at IS NULL) AS has_work
+                 )
+                 UPDATE assignments SET ended_at = CASE WHEN remaining.has_work THEN NULL ELSE clock_timestamp() END,
+                     pause = CASE WHEN remaining.has_work THEN 'paused' ELSE NULL END
+                 FROM remaining WHERE id={assignment}::text::uuid AND (pause='requested' OR NOT remaining.has_work)"
             )
             .update()
             .await?;
@@ -338,6 +350,63 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
         Ok(())
     })
     .await
+}
+
+pub(crate) async fn pause(
+    assignment: &str,
+    supports_active_pause: impl FnOnce(&str) -> bool,
+) -> laravel::Result<()> {
+    db::transaction(async |tx| {
+        lock_assignment(tx, assignment).await?;
+        let (kind, active_attempt) = query!(
+            tx,
+            "SELECT a.job_type, EXISTS(
+                SELECT 1 FROM demands d JOIN attempts t ON t.demand_id=d.id
+                WHERE d.assignment_id=a.id AND t.ended_at IS NULL
+             ) FROM assignments a WHERE a.id={assignment}::text::uuid AND a.ended_at IS NULL"
+        )
+        .select_one_as::<(String, bool)>()
+        .await?
+        .ok_or_else(|| Error::msg("Assignment has already ended"))?;
+        if active_attempt && !supports_active_pause(&kind) {
+            return Err(Error::msg(
+                "The active Attempt does not support a safe pause",
+            ));
+        }
+        let state = if active_attempt {
+            "requested"
+        } else {
+            "paused"
+        };
+        query!(
+            tx,
+            "UPDATE assignments SET pause={state} WHERE id={assignment}::text::uuid"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn pause_requested(attempt: &Attempt) -> laravel::Result<bool> {
+    let assignment = attempt.assignment();
+    Ok(query!(
+        "SELECT pause IS NOT DISTINCT FROM 'requested' FROM assignments WHERE id={assignment}::text::uuid"
+    ).scalar::<bool>().await? == Some(true))
+}
+
+pub(crate) async fn resume(assignment: &str) -> laravel::Result<()> {
+    let changed = query!(
+        "UPDATE assignments SET pause=NULL
+         WHERE id={assignment}::text::uuid AND ended_at IS NULL AND pause IS NOT NULL"
+    )
+    .update()
+    .await?;
+    if changed != 1 {
+        return Err(Error::msg("Assignment has no pending or achieved pause"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn retry(assignment: &str) -> laravel::Result<()> {

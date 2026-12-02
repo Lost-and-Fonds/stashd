@@ -119,16 +119,28 @@ pub(crate) async fn invoke(
     let selected = revision.clone();
     let input =
         task::spawn_blocking(move || packages.input(&plugin, &selected, &component)).await??;
-    let mut terminated = signal(SignalKind::terminate())?;
-    let mut interrupted = signal(SignalKind::interrupt())?;
+    let mut console_signals = if matches!(method, InputMethod::CanResolve | InputMethod::Resolve) {
+        Some((
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        ))
+    } else {
+        // The Operations worker drains its claimed Attempt at shutdown.
+        None
+    };
     let mut child = sandbox(input)?;
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
         response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, commit, staging)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
-        _ = terminated.recv() => Err(Error::msg("Plugin invocation cancelled")),
-        _ = interrupted.recv() => Err(Error::msg("Plugin invocation cancelled")),
+        _ = async {
+            if let Some((terminated, interrupted)) = &mut console_signals {
+                tokio::select! { _ = terminated.recv() => {}, _ = interrupted.recv() => {} }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Err(Error::msg("Plugin invocation cancelled")),
     };
     if child.try_wait()?.is_none() {
         child.start_kill()?;

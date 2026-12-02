@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ from acceptance import PROJECT, application, await_state, cli, database, reply, 
 from broadcast_acceptance import drain, preserve
 from discovery_acceptance import pages
 from publication_acceptance import object_path, physical
+from round_trip import Application
 from transaction_acceptance import journal
 
 
@@ -134,14 +136,62 @@ def contract(workspace, fault_binary):
     print("Replacement PostgreSQL reclaimed exact Filesystem Item identities, replayed only relevant custody, and rejected corruption and ambiguous claims", flush=True)
 
 
+def pinned_php_restore(workspace, reference, extensions):
+    vault, root = workspace / "php-vault", workspace / "disposable-source"
+    vault.mkdir()
+    root.mkdir()
+    data = b"\x00PHP archival migration\xff\n"
+    (root / "sample.bin").write_bytes(data)
+    # Tempest may write its local cache. Keep this copy separate from any other run.
+    copy = workspace / "php"
+    shutil.copytree(reference, copy, symlinks=True)
+    with database() as (url, sql):
+        php = Application(vault, url, copy, extensions)
+        php.command("integration:init")
+        php.reply("vault:init")
+        identity = json.loads((vault / "identity.json").read_text())["identifier"]
+        input_id = php.reply("input:create", "filesystem", str(root))["id"]
+        run = php.reply("input:discover", input_id)["run_id"]
+        php.command("operations:work", "--once")
+        php.reply("input:acquire", run)
+        php.command("operations:work", "--once")
+        assert php.reply("input:admission", run)["settled"] == 1
+        source, uri = sql(f"""
+            SELECT source_id, item_uri FROM comparison.acquisition_sources WHERE input_id='{input_id}'
+        """).split("|")
+    archived = snapshot(vault)
+    with database() as (url, sql):
+        env = application(vault, url)
+        cli(env, "migrate", "--force")
+        assert reply(env, "vault:identity")["identifier"] == identity
+        assert reply(env, "input:restore-filesystem", input_id, str(root))["id"] == input_id
+        saved = sql(f"SELECT source_id, item_uri FROM catalogue_sources WHERE input_id='{input_id}'")
+        assert saved == f"{source}|{uri}"
+        run = preserve(env, input_id)
+        row, = pages(env, "input:acquisitions", run)
+        assert row["status"] == "unchanged" and row["source_id"] == source
+        item = row["result"]["item"]["object_id"]
+        physical(vault, item, "v1")
+        pin = row["result"]["pin"]["object_id"]
+        physical(vault, pin, "v1")
+        assert (object_path(vault, pin) / "v1/content/data.bin").read_bytes() == data
+        assert snapshot(vault) == archived
+    print("The pinned PHP writer's real Vault restored its original Input, source and Item into clean Rust SQL: passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fault_binary", type=Path)
+    parser.add_argument("--php-reference", type=Path)
+    parser.add_argument("--php-extension", action="append", type=Path, default=[])
     args = parser.parse_args()
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="filesystem-restore-", dir=local) as folder:
         contract(Path(folder), args.fault_binary.resolve())
+        if args.php_reference:
+            pinned_php_restore(Path(folder), args.php_reference.resolve(),
+                               [extension.resolve(strict=True) for extension in args.php_extension])
 
 
 if __name__ == "__main__":

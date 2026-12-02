@@ -131,8 +131,18 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   continuation, four failed Attempts, and no runnable work after exhaustion
   even when made time-eligible. A manual retry uses the same Assignment,
   Demand, Run and pin, keeps all four failures and accepts the fifth page.
-  The test advances later retry deadlines after checking the stored backoff;
+The test advances later retry deadlines after checking the stored backoff;
   it does not measure a provider cooldown or wall-clock retry scheduler.
+- `acceptance.py` starts a worker with an empty backlog, then observes its
+  fixity result blocked on a real advisory lock at SQL publication. SIGTERM
+  leaves that attempt live until the barrier is released; the result commits,
+  the worker exits cleanly and the next Assignment still has zero Attempts.
+- `discovery_acceptance.py --fault-binary .local/stashd-core-fault` stops the
+  production scanner after its real 100-Item PostgreSQL checkpoint. Pause
+  is still only requested while the old process is live. On continuation
+  the worker closes as paused without advancing the Run. An independent worker
+  observes no eligible Attempt until resume, then settles the same Assignment
+  from the retained continuation, with history `paused,succeeded`.
 
 ## Reproduce the preservation checks
 
@@ -174,6 +184,15 @@ reads the resulting v1 of each Object type. The transaction replay suite and
 the 101-file acquisition/custody suite also passed with the corrected writer.
 This checks process interruption and one short-write boundary; it does not
 establish crash consistency across a power cut.
+
+The journal audit test observes sealed, planned and complete entries while
+independently comparing the Vault tree before and after every audit. It
+also identifies a stale predecessor, altered custody and unreadable
+candidate without rewriting them. `filesystem_restore_acceptance.py`
+with `--php-reference .local/php-reference` (and host PHP extensions as
+below) proves the original pinned PHP writer's Vault, configured Input UUID,
+source key and Item URI reopen on clean Rust PostgreSQL. Rediscovery and
+unchanged reacquisition preserve the same exact bytes and v1 publications.
 
 ## Reproduce the plugin checks
 
@@ -229,8 +248,77 @@ one transaction. Only the successor can seal it. A temporary build that
 bypassed the custody fence failed the physical absence assertion, even
 though the stale worker still failed the SQL result fence. The source was
 restored and the normal build passed.
+Run the full 16 MiB quota check with `--binary target/release/stashd-core
+--exercise-quota` after `cargo build --release --locked`. Frame-valid
+writes exhaust the real invocation allowance; subsequent small writes and
+finish cannot make that writer usable. No artifact is adopted. The debug
+build reached the RPC deadline first in this high-volume case.
 
 ## Measured Filesystem round trip
+
+### Common PHP/Rust harness
+
+`tests/round_trip.py` can run the pinned PHP application copy and an immutable
+Rust executable through the same phase boundaries, input oracle and physical
+verifier. This uses local host PHP and Rust on Btrfs and the same PostgreSQL
+18.7 container image and disposable unprivileged configuration. There is no
+Pest or Lerd process between the harness and application. Both drain at most
+100 per invocation; PHP counts transport messages, Rust counts Attempts,
+so the number of worker boots is measured rather than normalized away.
+
+For `1d73b4d` against PHP `4f8c835` (100 Items, one sample each):
+
+| Measurement | PHP 8.5.12 | Rust debug | Rust release |
+|---|---:|---:|---:|
+| First / unchanged ingestion, s | 36.202 / 36.928 | 4.661 / 2.665 | 1.606 / 0.861 |
+| First / repeat Broadcast, s | 2.358 / 2.310 | 1.264 / 1.610 | 0.488 / 0.615 |
+| First ingestion Items/s | 2.762 | 21.455 | 62.267 |
+| Application CLI / worker invocations | 76 / 16 | 31 / 6 | 31 / 6 |
+| Application CPU, s | 52.977 | 8.683 | 1.387 |
+| Application process-tree peak sampled RSS, KiB | 73,408 | 50,360 | 29,208 |
+| PostgreSQL container CPU, s | 23.246 | 1.878 | 1.517 |
+| PostgreSQL container lifetime peak memory, MiB | 118.9 | 91.4 | 91.5 |
+
+Process RSS is sampled every 50 ms and can miss transient peaks; RSS can
+double-count shared pages. Application CPU includes measured CLI inspection
+and child work, not the Python verifier or PostgreSQL. PostgreSQL CPU is
+the container cgroup delta over the fixture; its memory peak includes
+container startup and charged file cache. The shared development host and
+filesystem caches are not controlled; the small sample does not isolate
+query, hashing, process boot or queue costs. Each implementation produced
+204 Attempts, verified both unchanged histories and repeat inodes, and
+rejected the corruption control.
+
+The common harness expects PDO PostgreSQL and iconv on the **host** PHP.
+If not enabled in the system CLI they can be supplied as isolated, ABI-matched
+modules, for example the signature-verified Arch `php-pgsql 8.5.12-1`
+package's extracted `pdo_pgsql.so`. Do not run the copied PHP application in
+the reference checkout. Prepare PHP and the pinned corpus as above/below,
+then save dedicated Rust binaries before running:
+
+```sh
+mkdir -p .local/comparison
+cargo build --locked
+cp target/debug/stashd-core .local/comparison/rust-debug
+cargo build --release --locked
+cp target/release/stashd-core .local/comparison/rust-release
+for count in 100 1000 10000; do
+  for profile in debug release; do
+    python3 -B tests/round_trip.py "$count" .local/microtext/microtext.py \
+      .local/microtext/reference-v1.json ".local/comparison/$profile-$count.json" \
+      --binary ".local/comparison/rust-$profile" || exit
+  done
+  python3 -B tests/round_trip.py "$count" .local/microtext/microtext.py \
+    .local/microtext/reference-v1.json ".local/comparison/php-$count.json" \
+    --php-reference .local/php-reference || exit
+done
+```
+
+Add `--php-extension /absolute/path/to/pdo_pgsql.so` or the equivalent
+iconv option when the host CLI needs it. Retained reports for this run are
+in `.local/comparison-1`.
+
+### Earlier, separate harnesses
 
 2026-12-02, local debug builds on isolated PostgreSQL 18.7. Every size passed:
 bounded acquisition, exact canonical Item/Asset histories and SHA-256 payload

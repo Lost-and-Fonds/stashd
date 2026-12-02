@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -41,7 +42,7 @@ def await_state(condition):
 
 
 @contextmanager
-def database():
+def database(resources=None):
     name = f"stashd-rust-acceptance-{secrets.token_hex(6)}"
     admin_password = secrets.token_hex(24)
     password = secrets.token_hex(24)
@@ -69,9 +70,23 @@ def database():
 
         assert sql("SELECT current_setting('server_version_num')::int / 10000") == "18"
         assert sql("SELECT rolsuper FROM pg_roles WHERE rolname=current_user") == "f"
+        if resources is not None:
+            pid = run("podman", "inspect", "--format", "{{.State.Pid}}", name).stdout.strip()
+            group = Path(f"/proc/{pid}/cgroup").read_text().strip().removeprefix("0::/")
+            cgroup = Path("/sys/fs/cgroup") / group
+            # The Podman container has its own cgroup, separate from CLI workers.
+            assert group and (cgroup / "cpu.stat").is_file(), group
+            cpu_start = cgroup_cpu(cgroup)
         yield url, sql
+        if resources is not None:
+            resources.update(cpu_seconds=(cgroup_cpu(cgroup) - cpu_start) / 1_000_000,
+                             container_peak_memory_bytes=int((cgroup / "memory.peak").read_text()))
     finally:
         run("podman", "stop", "--time", "2", name, timeout=12)
+
+
+def cgroup_cpu(cgroup):
+    return int(dict(line.split() for line in (cgroup / "cpu.stat").read_text().splitlines())["usage_usec"])
 
 
 def application(root, url=None):
@@ -362,6 +377,54 @@ def operations_contract(root, objects, url, sql):
     assert reply(env, "operations:work")["assignment_id"] == stale
     assert reply(env, "operations:status", stale)["demands"][0]["attempts"] == 2
     print("PostgreSQL admission, priority, concurrent workers, crash recovery, lost receipt and stale publication: passed", flush=True)
+
+    # Start a genuinely idle watcher; signal it during a real publication.
+    # Allow that publication to finish but leave a second Assignment queued.
+    sql(f"""
+        CREATE FUNCTION hold_for_drain() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(48807); RETURN NEW; END $$;
+        CREATE TRIGGER hold_for_drain BEFORE UPDATE OF result ON demands FOR EACH ROW
+        WHEN (NEW.input->>'object' = '{third}') EXECUTE FUNCTION hold_for_drain();
+    """)
+    with subprocess.Popen(
+        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", url], text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as barrier:
+        barrier.stdin.write("BEGIN; SELECT pg_advisory_xact_lock(48807); SELECT 'locked';\n")
+        barrier.stdin.flush()
+        assert barrier.stdout.readline().strip() == ""
+        assert barrier.stdout.readline().strip() == "locked"
+        with child(env, "operations:work", "--watch") as watcher:
+            await_state(lambda: sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND state='idle' AND query='COMMIT'"
+            ) != "0")
+            draining = request(third)
+            await_state(lambda: sql("""
+                SELECT count(*) FROM pg_stat_activity WHERE wait_event='advisory'
+                 AND query LIKE 'UPDATE demands SET finished_at%'
+            """) == "1")
+            waiting = request(first)
+            watcher.send_signal(signal.SIGTERM)
+            try:
+                # The live process cannot have exited on SIGTERM while its
+                # already-claimed publication remains blocked.
+                assert watcher.poll() is None
+                assert sql(f"SELECT count(*) FROM demands WHERE assignment_id='{draining}' AND result IS NULL") == "1"
+            finally:
+                barrier.stdin.write("COMMIT;\n")
+                barrier.stdin.flush()
+            output, error = watcher.communicate(timeout=5)
+            assert watcher.returncode == 0, error
+            assert json.loads(output)["assignment_id"] == draining
+        barrier.stdin.close()
+        assert barrier.wait(timeout=5) == 0
+    assert sql(f"SELECT result->>'object_id' FROM demands WHERE assignment_id='{draining}'") == third
+    assert sql(f"""
+        SELECT count(*) FROM attempts t JOIN demands d ON t.demand_id=d.id
+        WHERE d.assignment_id='{waiting}'
+    """) == "0"
+    assert reply(env, "operations:work")["assignment_id"] == waiting
+    print("Idle watch admission and graceful SIGTERM drain leave later Work unclaimed: passed", flush=True)
 
 
 def main():

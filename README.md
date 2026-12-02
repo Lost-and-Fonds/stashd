@@ -43,12 +43,14 @@ Commands implemented so far:
 - `vault:rebuild-projection` replaces the configured Vault's disposable Item, pin and incident rows from verified history.
 - `vault:prepare-transaction <id> <item-uri> <asset-to-source-json>` seals a local preservation delta.
 - `vault:recover-transaction <id>` commits or resumes a sealed delta from the Vault journal.
+- `vault:audit-transactions` emits one JSON line per retained journal entry in a quiescent Vault or consistent snapshot.
 - `vault:release-custody <id>` verifies completion and releases redundant private copies.
 - `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
-- `operations:work [--once] [--limit <attempts>]` runs eligible fixity and discovery work.
+- `operations:work [--once | --watch] [--limit <attempts>]` runs eligible work. `--watch` waits for more work and drains its active Attempt on SIGTERM or SIGINT.
 - `operations:status <assignment-uuid>` reads operational results.
 - `operations:retry <assignment-uuid>` resumes the same Assignment after its
   automatic retry allowance is exhausted.
+- `operations:pause <assignment-uuid>` pauses unclaimed work or requests a safe checkpoint pause for active Filesystem Discovery. `operations:resume <assignment-uuid>` clears the request or resumes the same Work.
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
 - `input:restore-filesystem <original-input-id> <confirmed-absolute-root>` restores a known Input and its verified source associations in a replacement database. Run it with the old application stopped and the original Vault configured, before starting discovery in the replacement database.
 - `input:create-external <plugin> <revision> <component> <reference>` resolves a source against one installed package. `input:discover <id> --intent refresh` uses the last exhaustive baseline for an external Input.
@@ -59,6 +61,9 @@ Commands implemented so far:
 The [acceptance run](docs/verification.md) provisions its own PostgreSQL 18 and
 physical fixture directories. Do not point it at the development database or
 an existing Vault.
+
+See [storage requirements](docs/storage.md) for local volumes and containers,
+and [migration readiness](docs/migration.md) before considering a PHP cutover.
 
 For the external Input probe/resolve slice, create a private store and import
 an operator-prepared package:

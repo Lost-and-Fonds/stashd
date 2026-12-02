@@ -1,11 +1,14 @@
 """Exercise bounded Filesystem discovery through real Cataloguing and Operations processes."""
 
+import argparse
 import hashlib
 import os
 from pathlib import Path
+import signal
 import tempfile
 
 from acceptance import PROJECT, application, await_state, child, cli, database, reply, snapshot
+from publication_acceptance import stopped_at
 
 
 def pages(env, command, key):
@@ -21,7 +24,7 @@ def pages(env, command, key):
         after = page["next"]
 
 
-def contract(workspace, url, sql):
+def contract(workspace, url, sql, fault_binary):
     vault = workspace / "vault"
     vault.mkdir()
     env = application(vault, url)
@@ -119,13 +122,45 @@ def contract(workspace, url, sql):
     assert observed[removed.name]["item_uri"] in {row["uri"] for row in pages(env, "stash:items", stash)}
     print("Filesystem discovery, atomic checkpoint restart, coverage, pagination and stable Catalogue identities: passed", flush=True)
 
+    if fault_binary:
+        receipt = reply(env, "input:discover", source_id)
+        assignment, run = receipt["assignment_id"], receipt["run_id"]
+        cli(env, "operations:pause", assignment)
+        assert sql(f"SELECT pause FROM assignments WHERE id='{assignment}'") == "paused"
+        assert cli(env, "operations:work").stdout == ""
+        cli(env, "operations:resume", assignment)
+        with stopped_at(fault_binary, env, ["operations:work"], "discovery-checkpoint-accepted") as active:
+            assert sql(f"SELECT count(*) FROM discovery_items WHERE run_id='{run}'") == "100"
+            cli(env, "operations:pause", assignment)
+            assert reply(env, "operations:status", assignment)["state"] == "pausing"
+            assert active.poll() is None and cli(env, "operations:work").stdout == ""
+            active.send_signal(signal.SIGCONT)
+            _, error = active.communicate(timeout=5)
+            assert active.returncode == 0, error
+        assert reply(env, "operations:status", assignment)["state"] == "paused"
+        assert sql(f"SELECT count(*) FROM discovery_items WHERE run_id='{run}'") == "100"
+        assert cli(env, "operations:work").stdout == ""
+        assert reply(env, "input:discover", source_id) == receipt
+        cli(env, "operations:resume", assignment)
+        assert reply(env, "operations:work")["assignment_id"] == assignment
+        assert sql(f"""
+            SELECT string_agg(t.outcome,',' ORDER BY t.id)
+            FROM attempts t JOIN demands d ON t.demand_id=d.id
+            WHERE d.assignment_id='{assignment}' AND d.retry_failures=0
+        """) == "paused,succeeded"
+        assert pages(env, "input:discoveries", run) == pages(env, "input:discoveries", successor["run_id"])
+        print("Safe-pause request persists separately from achieved pause; new worker resumes the committed position: passed", flush=True)
+
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fault-binary", type=Path)
+    args = parser.parse_args()
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="discovery-", dir=local) as workspace:
         with database() as (url, sql):
-            contract(Path(workspace), url, sql)
+            contract(Path(workspace), url, sql, args.fault_binary.resolve() if args.fault_binary else None)
 
 
 if __name__ == "__main__":

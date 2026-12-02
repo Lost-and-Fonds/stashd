@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{self, Seek};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -276,6 +276,17 @@ async fn release_custody(
 
 const VERIFY_OBJECT: &str = "records.verify-object.v1";
 
+/// Stream one evidence report per journal entry in an offline Vault snapshot.
+#[command("vault:audit-transactions")]
+async fn audit_transactions(config: Section<ArchiveConfig>, console: &mut Console) -> Result<()> {
+    let root = config.root()?;
+    let report = task::spawn_blocking(move || Vault::open(&root)?.audit_transactions()).await??;
+    for row in BufReader::new(report).lines() {
+        console.line(row?);
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct VerifyObject {
     vault: String,
@@ -315,11 +326,45 @@ async fn request_inspection(
 async fn work(
     #[arg(long)] limit: Option<u32>,
     #[arg(long)] once: bool,
+    #[arg(long)] watch: bool,
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
-    for _ in 0..limit.unwrap_or(if once { u32::MAX } else { 1 }) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    if watch && once {
+        return Err(Error::msg("Choose either --watch or --once"));
+    }
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let stopping = AtomicBool::new(false);
+    let maximum = limit.unwrap_or(if once || watch { u32::MAX } else { 1 });
+    let drain = drain_work(maximum, watch, &stopping, config, console);
+    tokio::pin!(drain);
+    tokio::select! {
+        result = &mut drain => result,
+        _ = async { tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} } } => {
+            stopping.store(true, Ordering::Relaxed);
+            drain.await
+        }
+    }
+}
+
+async fn drain_work(
+    limit: u32,
+    watch: bool,
+    stopping: &std::sync::atomic::AtomicBool,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let mut executed = 0;
+    while executed < limit && !stopping.load(std::sync::atomic::Ordering::Relaxed) {
         let Some(attempt) = operations::claim(LEASE).await? else {
+            if watch {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
             break;
         };
         let result = async {
@@ -327,9 +372,7 @@ async fn work(
                 VERIFY_OBJECT => verify_work(&attempt, config.root()?)
                     .await
                     .and_then(|result| Ok(Outcome::Succeeded(serde_json::to_value(result)?))),
-                crate::integration::DISCOVERY => crate::integration::discover(&attempt)
-                    .await
-                    .map(Outcome::Succeeded),
+                crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
                 crate::integration::EXTERNAL_DISCOVERY => {
                     crate::integration::discover_external(&attempt, || {
                         laravel::config().section::<PluginConfig>().root()
@@ -362,6 +405,7 @@ async fn work(
         };
         operations::finish(&attempt, outcome).await?;
         console.line(serde_json::json!({ "assignment_id": attempt.assignment() }).to_string());
+        executed += 1;
     }
     Ok(())
 }
@@ -622,6 +666,8 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                     SELECT 1 FROM demands WHERE assignment_id = a.id AND error IS NOT NULL
                 ) THEN 'failed'
                 WHEN a.ended_at IS NOT NULL THEN 'completed'
+                WHEN a.pause = 'requested' THEN 'pausing'
+                WHEN a.pause = 'paused' THEN 'paused'
                 WHEN EXISTS (
                     SELECT 1 FROM assignments p WHERE p.id=a.predecessor AND p.ended_at IS NULL
                 ) THEN 'blocked'
@@ -664,6 +710,21 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
 #[command("operations:retry")]
 async fn retry_assignment(assignment: Uuid) -> Result<()> {
     operations::retry(&assignment.to_string()).await
+}
+
+/// Pause unclaimed work, or ask an active checkpoint-aware Assignment to pause.
+#[command("operations:pause")]
+async fn pause_assignment(assignment: Uuid) -> Result<()> {
+    operations::pause(&assignment.to_string(), |kind| {
+        kind == crate::integration::DISCOVERY
+    })
+    .await
+}
+
+/// Clear a pause request or make safely paused work runnable again.
+#[command("operations:resume")]
+async fn resume_assignment(assignment: Uuid) -> Result<()> {
+    operations::resume(&assignment.to_string()).await
 }
 
 #[derive(Clone, Section)]

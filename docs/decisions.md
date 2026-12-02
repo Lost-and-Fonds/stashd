@@ -49,6 +49,22 @@ checkpoints, provider cooldowns, host capacity, durable pause/cancel and worker
 supervision. Cross-Object publication and custody require separate Vault
 authority and recovery evidence; an SQL fence grants neither.
 
+`operations:work --watch` waits for eligible work and supervises one claimed
+Attempt at a time. SIGINT and SIGTERM stop further claims and let the active
+Attempt finish; neither signal is user cancellation. Worker plugin invocations
+therefore drain with the Attempt; a directly invoked probe/resolve still has
+its own signal-driven cleanup. Process death continues to use lease takeover.
+
+A pause request is an Assignment control value in the claim database. Work
+with no unclosed Attempt pauses immediately. Active Filesystem Discovery
+can acknowledge pause at an accepted nonterminal batch; other active
+handlers report that they cannot safely pause. The worker drops the scanner
+before closing its Attempt as paused. Resume reuses the exact same Demand
+and accepted continuation without a retry debit. An expired lease alone
+cannot establish achieved pause: after worker loss a pending request stays
+visible until explicitly resumed. This is not a cancellation or capacity
+mechanism.
+
 External Discovery classifies validated `plugin-error-detail.retryable`
 as a retryable invocation failure. The initial policy waits 2, 4 and 8 seconds
 with up to 25% positive jitter, then reaches Needs Attention on the fourth
@@ -130,8 +146,16 @@ double representation, and a distinction between `1` and `1.0`. These are
 archival serialization rules, not a PHP runtime dependency. Verified fixtures
 include Unicode/slash escapes, signed integers, decimal types, representative
 exponents and exact predecessor ordering. Broad numeric-encoding property tests
-and journal enumeration are still needed. Journals over 16 MiB are rejected;
+are still needed. Journals over 16 MiB are rejected;
 manifest/inventory and resource bounds still need the full contract review.
+
+`vault:audit-transactions` reads one journal at a time from a consistent
+offline snapshot, spools the evidence report and never recovers or removes
+content. It distinguishes unsealed scratch, sealed candidates, valid plans,
+completion, interrupted release, released custody and unverified evidence.
+A plan with contradictory versions or invalid hashes does not authorize
+automatic recovery. The operator can replay an identified transaction with
+the existing recovery command after reviewing its evidence.
 
 ## 003: Plugin runtime evaluation
 

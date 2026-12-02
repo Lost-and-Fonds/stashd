@@ -8,13 +8,14 @@ import shutil
 import signal
 import tempfile
 
-from acceptance import PROJECT, application, cli, database, reply, snapshot
+import acceptance
+from acceptance import PROJECT, application, child, cli, database, reply, snapshot
 from discovery_acceptance import pages
 from plugin_acceptance import copy_sdk
 from publication_acceptance import kill_at, object_path, php, physical, stopped_at
 
 
-def contract(workspace, sdk, reference, fault_binary, url, sql):
+def contract(workspace, sdk, reference, fault_binary, url, sql, exercise_quota):
     store, vault = workspace / "store", workspace / "vault"
     store.mkdir(mode=0o700)
     vault.mkdir()
@@ -142,6 +143,16 @@ def contract(workspace, sdk, reference, fault_binary, url, sql):
         reply(env, "operations:work")
         assert reply(env, "input:admission", run)["failed"] == 1, case
         assert snapshot(vault) == before
+    if exercise_quota:
+        run = discover("acquisition-peer", peer, "acq-quota")
+        reply(env, "input:acquire", run)
+        with child(env, "operations:work") as worker:
+            _, stderr = worker.communicate(timeout=25)
+            assert worker.returncode == 0, stderr
+        error = pages(env, "input:acquisitions", run)[0]["error"]
+        assert error == "External acquisition returned invalid-data", error
+        assert snapshot(vault) == before
+        print("Frame-valid writes exhaust the staging quota; the poisoned writer admits no artifact: passed", flush=True)
 
     partial = {"tag": "partial", "value": [{"disposition": "unknown", "diagnostic": {
         "message": "Known gap\0", "evidence": [{"schema": "fixture", "json": '{"captured":false}'}],
@@ -168,12 +179,17 @@ def main():
     parser.add_argument("sdk", type=Path)
     parser.add_argument("php_reference", type=Path)
     parser.add_argument("fault_binary", type=Path)
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--exercise-quota", action="store_true", help="Use a release binary for the full 16 MiB write")
     args = parser.parse_args()
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
+    if args.binary:
+        acceptance.BIN = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="external-acquisition-", dir=local) as folder:
         with database() as (url, sql):
-            contract(Path(folder), args.sdk.resolve(), args.php_reference.resolve(), args.fault_binary.resolve(), url, sql)
+            contract(Path(folder), args.sdk.resolve(), args.php_reference.resolve(),
+                     args.fault_binary.resolve(), url, sql, args.exercise_quota)
 
 
 if __name__ == "__main__":

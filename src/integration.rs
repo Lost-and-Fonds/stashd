@@ -24,7 +24,7 @@ use crate::catalogue;
 use crate::event_management::{
     DiscoveryCheckpointCommitted, DiscoveryCoverage, DiscoveryRunCompleted,
 };
-use crate::operations::{self, Attempt, Priority, WorkKey};
+use crate::operations::{self, Attempt, Outcome, Priority, WorkKey};
 
 pub const DISCOVERY: &str = "integration.filesystem-discovery.v1";
 
@@ -230,7 +230,7 @@ impl std::str::FromStr for Intent {
     }
 }
 
-pub async fn discover(attempt: &Attempt) -> Result<Value> {
+pub async fn discover(attempt: &Attempt) -> Result<Outcome<Value>> {
     let job: Discovery = serde_json::from_str(attempt.input())?;
     let run = &job.run;
     let assignment = attempt.assignment();
@@ -239,7 +239,9 @@ pub async fn discover(attempt: &Attempt) -> Result<Value> {
     ).select_one_as::<(Option<String>, Option<String>)>().await?
         .ok_or_else(|| Error::msg("Discovery Run no longer belongs to this Assignment"))?;
     if let Some(coverage) = coverage {
-        return Ok(json!({"run_id": run, "coverage": serde_json::from_str::<Value>(&coverage)? }));
+        return Ok(Outcome::Succeeded(
+            json!({"run_id": run, "coverage": serde_json::from_str::<Value>(&coverage)? }),
+        ));
     }
     let saved = expected
         .as_ref()
@@ -284,7 +286,13 @@ pub async fn discover(attempt: &Attempt) -> Result<Value> {
         .await?;
         expected = continuation;
         if let filesystem::Progress::Finished(coverage) = progress {
-            return Ok(json!({"run_id": run, "coverage": coverage}));
+            return Ok(Outcome::Succeeded(
+                json!({"run_id": run, "coverage": coverage}),
+            ));
+        }
+        crate::records_and_archives::publication_boundary("discovery-checkpoint-accepted");
+        if operations::pause_requested(attempt).await? {
+            return Ok(Outcome::Paused);
         }
     }
 }

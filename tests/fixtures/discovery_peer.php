@@ -69,6 +69,20 @@ if ($call['method'] === 'stashd:plugin/input-plugin.acquire') {
     $writer = $io('staging-area.create', ['self' => $area, 'media-type' => 'application/octet-stream',
         'metadata' => $evidence])['ok'];
     need($io('staged-writer.write', ['self' => $writer, 'bytes' => [0, 255, 128, 65]]) === ['ok' => null]);
+    if ($mode === 'acq-quota') {
+        // Chunks fit the advertised frame. Exhaust the separate invocation
+        // storage allowance and verify the failed writer stays unfinalizable.
+        $chunk = array_fill(0, 250000, 0);
+        for ($i = 0; $i < 67; ++$i) {
+            need($io('staged-writer.write', ['self' => $writer, 'bytes' => $chunk]) === ['ok' => null]);
+        }
+        need($io('staged-writer.write', ['self' => $writer, 'bytes' => $chunk]) === ['error' => 'denied']);
+        need($io('staged-writer.write', ['self' => $writer, 'bytes' => [0]])['error']['tag'] === 'failed');
+        need($io('staged-writer.finish', ['self' => $writer])['error']['tag'] === 'failed');
+        need($drop($writer) === null);
+        $reply(['error' => $variant('invalid-data', ['retryable' => false, 'message' => 'quota reached'])]);
+        exit;
+    }
     if ($mode === 'acq-large') {
         need($io('staged-writer.write', ['self' => $writer, 'bytes' => array_fill(0, 200000, 255)]) === ['ok' => null]);
     }

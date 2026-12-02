@@ -96,3 +96,9 @@ specifications distinguishable from verified behaviour.
 
 The [coverage matrix](coverage.md) distinguishes current Rust evidence from
 reference results. A milestone commits only coherent implemented behaviour.
+
+The next enabling work is durable pause/cancel and deployment-wide capacity,
+provider/network grants, and reconciliation of damaged or interrupted Object
+updates. The [storage qualification](storage.md) records what local deployment
+assumptions are proven. [Migration readiness](migration.md) identifies state
+that needs operational export/import rather than Vault reconstruction.

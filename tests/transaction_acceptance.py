@@ -141,11 +141,20 @@ def contract(workspace, evidence, php_core, adapter, fault_binary):
     print("Real PHP transaction journals recovered by Rust at three crash boundaries; PHP independently replays Rust recovery", flush=True)
 
 
+def audited(vault):
+    before = snapshot(vault)
+    rows = [json.loads(line) for line in cli(application(vault), "vault:audit-transactions").stdout.splitlines()]
+    assert snapshot(vault) == before
+    assert len({row["directory"] for row in rows}) == len(rows)
+    return {row["directory"]: row for row in rows}
+
+
 def fresh_transaction(workspace, php_core, adapter, fault_binary):
     root = workspace / "fresh-transaction"
     root.mkdir()
     env = application(root)
     reply(env, "vault:init")
+    assert audited(root) == {}
     uri, tx = "urn:example:transaction:new", "rust-transaction-λ"
     item, asset = identities(uri, "master")
     source = workspace / "producer-original"
@@ -163,6 +172,7 @@ def fresh_transaction(workspace, php_core, adapter, fault_binary):
     assert (journal(root, tx) / "custody-0").read_bytes() == b"immutable\x00custody"
     stale = "stale-competitor"
     assert reply(env, "vault:prepare-transaction", stale, uri, "{}", "--metadata", '{"stale":true}')["status"] == "sealed"
+    assert set(row["state"] for row in audited(root).values()) == {"sealed"}
 
     with subprocess.Popen(
         [str(fault_binary), "vault:recover-transaction", tx], cwd=PROJECT,
@@ -180,6 +190,7 @@ def fresh_transaction(workspace, php_core, adapter, fault_binary):
                 process.kill()
             process.communicate(timeout=5)
 
+    assert audited(root)[journal(root, tx).name]["state"] == "planned"
     complete = reply(env, "vault:recover-transaction", tx)
     assert complete == {"status":"complete", "transaction_id":tx, "item":{"object_id":item,"version":"v1"}}
     assert php_validate(php_core, adapter, root, tx) == complete
@@ -188,6 +199,10 @@ def fresh_transaction(workspace, php_core, adapter, fault_binary):
     assert '"small":1.0e-7' in plan["json"] and '"big":1.0e+20' in plan["json"]
     assert reply(env, "item:inspect", item)["metadata"] == json.loads(metadata)
     assert (object_path(root, asset) / "v1/content/data.bin").read_bytes() == b"immutable\x00custody"
+    evidence = audited(root)
+    assert evidence[journal(root, tx).name]["state"] == "complete"
+    assert evidence[journal(root, stale).name]["state"] == "unverified"
+    assert "different Item predecessor" in evidence[journal(root, stale).name]["reason"]
     archived = snapshot(root)
     denied = cli(env, "vault:recover-transaction", stale, check=False)
     assert denied.returncode != 0 and "predecessor changed" in denied.stdout + denied.stderr
@@ -198,6 +213,12 @@ def fresh_transaction(workspace, php_core, adapter, fault_binary):
     denied = cli(env, "vault:release-custody", tx, check=False)
     assert denied.returncode != 0 and "Custody bytes differ" in denied.stdout + denied.stderr
     assert snapshot(root) == archived
+    unowned = journal(root, tx).parent / ("f" * 64)
+    unowned.mkdir()
+    (unowned / "candidate.json").write_text("{damaged")
+    evidence = audited(root)
+    assert len(evidence) == 3 and all(row["state"] == "unverified" for row in evidence.values())
+    assert "Custody bytes differ" in evidence[journal(root, tx).name]["reason"]
     print("Rust custody sealing, restart from a durable new plan, exact numeric types and PHP replay: passed", flush=True)
 
 
