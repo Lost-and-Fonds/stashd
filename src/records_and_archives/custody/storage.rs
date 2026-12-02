@@ -664,7 +664,12 @@ impl Profile {
 
 pub(super) fn sync_vault(vault: &Vault, path: &Path) -> Result<()> {
     for name in ["identity.json", "ocfl_layout.json", "0=ocfl_1.1"] {
-        open_regular(&vault.root, name, OFlags::RDONLY)?.sync_all()?;
+        let file = super::super::open_regular(&vault.root, name)?;
+        owned(&file, false)?;
+        if file.metadata()?.nlink() != 1 {
+            return Err(Error::msg("Custody requires single-link Vault metadata"));
+        }
+        file.sync_all()?;
     }
     vault.root.sync_all()?;
     // The deployment must provide an already durable ancestor path.

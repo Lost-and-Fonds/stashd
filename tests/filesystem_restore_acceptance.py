@@ -126,7 +126,7 @@ def contract(workspace, authority):
 
 def pinned_php_restore(workspace, reference, extensions):
     vault, root = workspace / "php-vault", workspace / "disposable-source"
-    vault.mkdir()
+    vault.mkdir(mode=0o700)
     root.mkdir()
     data = b"\x00PHP archival migration\xff\n"
     (root / "sample.bin").write_bytes(data)
@@ -147,6 +147,10 @@ def pinned_php_restore(workspace, reference, extensions):
         source, uri = sql(f"""
             SELECT source_id, item_uri FROM comparison.acquisition_sources WHERE input_id='{input_id}'
         """).split("|")
+    # The old writer is stopped; enforce the new writer's confinement on
+    # the historical shared extension directory before starting custody.
+    extension_dir = vault / "extensions"
+    extension_dir.chmod(extension_dir.stat().st_mode & 0o755)
     archived = snapshot(vault)
     with database() as (url, sql):
         env = application(vault, url)

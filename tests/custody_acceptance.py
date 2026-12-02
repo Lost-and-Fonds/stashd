@@ -563,6 +563,10 @@ def main():
         refused = vault.cli("custody:serve", "--proof", check=False, extra={"STASHD_CUSTODY_VERIFICATIONS": "0"})
         assert refused.returncode != 0 and "STASHD_CUSTODY_VERIFICATIONS" in refused.stderr
         assert not vault.journal.exists()
+        shared = Vault(root / "shared-metadata", binary)
+        (shared.root / "identity.json").chmod(0o664)
+        refused = shared.cli("custody:serve", "--proof", check=False)
+        assert refused.returncode != 0 and "confined to the service account" in refused.stderr
         with tempfile.TemporaryDirectory(prefix="custody-unsupported-", dir="/dev/shm") as volatile:
             unsupported = Vault(Path(volatile) / "vault", binary)
             error = unsupported.cli("custody:serve", "--proof", check=False)

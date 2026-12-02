@@ -142,7 +142,12 @@ Verification and publication use the data lane; control has its own
 socket and slots. A hung filesystem can still delay serial decisions.
 
 Normal acquisition refuses the process-crash proof authority. The
-qualification labels describe matching operator attestations, not
+Vault root and metadata may be readable by other users, but must be
+service-owned and cannot be group- or world-writable. The custody
+journal, its sockets and its prepared payloads require private permissions.
+Check ownership and permissions on a legacy Vault during quiescence.
+
+The qualification labels describe matching operator attestations, not
 independent confirmation of their experiments. Local tests exercised
 capability probes, process death, injected failures, and real PostgreSQL
 outage. No abrupt host restart, physical I/O failure, or power cut was
