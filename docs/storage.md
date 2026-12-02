@@ -85,7 +85,8 @@ systemd-run --user --unit "stashd-capacity-$RANDOM" --wait --pipe --collect \
 ## Plugin HTTP grants
 
 Plugins have no direct network access. Set `STASHD_PLUGIN_HTTP_GRANTS` to an
-absolute, private service-account directory. For each authorized Input
+absolute, private service-account directory outside the sandbox's runtime
+mounts and the plugin package tree. For each authorized Input
 revision and component, create `<revision>/<component>/http.json`, mode
 `0600`, owned by the Core service account:
 

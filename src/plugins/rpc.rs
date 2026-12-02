@@ -27,6 +27,7 @@ const HELLO_LIMIT: u32 = 4096;
 const RECEIVE_LIMIT: u32 = 1_048_576;
 const MAX_DIAGNOSTICS: usize = 100;
 const NAMESPACE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const RUNTIME_MOUNTS: [&str; 4] = ["/usr", "/bin", "/lib", "/lib64"];
 
 #[derive(Debug)]
 pub(crate) struct TeardownFailed;
@@ -356,7 +357,7 @@ fn sandbox(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    for path in ["/usr", "/bin", "/lib", "/lib64"] {
+    for path in RUNTIME_MOUNTS {
         if Path::new(path).is_dir() {
             command.args(["--ro-bind", path, path]);
         }

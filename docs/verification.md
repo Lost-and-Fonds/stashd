@@ -385,8 +385,12 @@ faster than item count. `admit_acquisition` recounts Run-wide rows and searches
 for fresh work on every refill, so this is a concrete SQL profiling candidate;
 the measurements do not attribute the growth to that query. No production
 optimisation is inferred from these samples. The first PHP 10,000 invocation
-lost its shell supervisor; the report was not complete and is not included.
-It was restarted under an isolated user service.
+lost its shell supervisor. The isolated user-service retry completed first
+ingest and independent archive verification, then reached the harness's
+300-second timeout during the unchanged Discovery worker. Neither run
+produced a report. The harness now gives the Discovery worker 30 minutes,
+matching Broadcast, and logs completed phases separately from the final
+report. No PHP 10,000 row is included until that report passes the full oracle.
 
 The common harness expects PDO PostgreSQL and iconv on the **host** PHP.
 If not enabled in the system CLI they can be supplied as isolated, ABI-matched

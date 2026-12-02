@@ -9,6 +9,7 @@ import resource
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 from threading import Event, Thread
 import time
@@ -28,6 +29,7 @@ def measure(phases, name, call):
         "wall_seconds": round(time.monotonic() - started, 3),
         "cpu_seconds": round(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, 3),
     }
+    print(f"{name}: {phases[name]['wall_seconds']:.3f}s", file=sys.stderr, flush=True)
     return result
 
 
@@ -208,7 +210,7 @@ def contract(workspace, fixture, reference, count, url, sql, php, php_extensions
 
     def ingest():
         run = reply("input:discover", input_id)["run_id"]
-        command("operations:work", "--once")
+        command("operations:work", "--once", timeout=1800)
         assert reply("input:discovery", run)["coverage"]["kind"] == "exhaustive"
         while True:
             reply("input:acquire", run)

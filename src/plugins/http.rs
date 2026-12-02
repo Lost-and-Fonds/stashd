@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use super::packages::Input;
-use super::rpc::record;
+use super::rpc::{RUNTIME_MOUNTS, record};
 
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const TRANSFER_BUDGET: u64 = 16 * 1024 * 1024;
@@ -114,15 +114,24 @@ pub(super) struct Received {
 
 impl HttpConfig {
     pub fn grant(&self, input: &Input, revision: &str, component: &str) -> Result<Option<Http>> {
-        let directory = self
-            .root
-            .as_ref()
-            .map(|root| root.join(revision).join(component));
-        let policy = match directory.as_deref() {
-            Some(path) if path.is_absolute() => read_policy(path)?,
-            Some(_) => return Err(Error::msg("Plugin HTTP grants directory must be absolute")),
-            None => None,
-        };
+        let directory = self.root.as_deref().map(|root| {
+            if !root.is_absolute() {
+                return Err(Error::msg("Plugin HTTP grants directory must be absolute"));
+            }
+            let checked = root.canonicalize()?;
+            if RUNTIME_MOUNTS.iter().any(|mount| checked.starts_with(mount))
+                || checked.starts_with(&input.root) || input.root.starts_with(&checked)
+            {
+                return Err(Error::msg("Plugin HTTP grants directory overlaps sandbox files"));
+            }
+            let metadata = checked.metadata()?;
+            // SAFETY: geteuid has no arguments and does not access Rust memory.
+            if !metadata.is_dir() || metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(Error::msg("Plugin HTTP grants directory must be private to the Core service account"));
+            }
+            Ok(root.join(revision).join(component))
+        }).transpose()?;
+        let policy = directory.as_deref().map(read_policy).transpose()?.flatten();
         let binding = policy
             .as_ref()
             .and_then(|policy| policy.credential.as_ref());

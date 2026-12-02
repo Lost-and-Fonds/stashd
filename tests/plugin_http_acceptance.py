@@ -139,6 +139,9 @@ def proof(workspace, db, sql):
 
         assert reply(env, *call("no-config", "can-resolve"))["result"] is True
         reject(env, "Unexpected or excessive RPC capability call", *call("probe-http", "can-resolve"))
+        for exposed in (Path("/usr"), store / revision):
+            reject({**env, "STASHD_PLUGIN_HTTP_GRANTS": str(exposed)},
+                   "Plugin HTTP grants directory overlaps sandbox files", *call("unconfigured"))
         reject(env, "Required Input credential binding is missing", *call("unconfigured"))
         assert reply(env, *call("denied", component="other"))["result"]["ok"]
         private(credential, initial)
