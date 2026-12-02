@@ -166,7 +166,7 @@ def ownership_and_order(vault):
         assert lock.stat().st_ino == inode and owner.poll() is None
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            offers = [vault.activation(scope) for _ in range(2)]
+            offers = [vault.activation(scope, maximum=len(PAYLOAD)) for _ in range(2)]
             outcomes = list(pool.map(lambda offer: json.loads(vault.cli(
                 "custody:request", encoded({"op": "activate", **offer}),
             ).stdout), offers))
@@ -225,6 +225,14 @@ def ownership_and_order(vault):
 def stale_and_cleanup(vault):
     scope = str(uuid4())
     with vault.authority():
+        tiny = str(uuid4())
+        budget = vault.submit("activate", **vault.activation(tiny, maximum=2))
+        overflow = vault.cli(*vault.prepare_args(tiny, budget), check=False)
+        assert overflow.returncode != 0 and "byte allowance" in overflow.stderr
+        [bounded] = (vault.journal / "prepared").glob(".partial-*/payload")
+        assert bounded.read_bytes() == PAYLOAD[:2]
+        assert vault.submit("collect") == {"removed": 1}
+
         grant = vault.submit("activate", **vault.activation(scope, lease=2_000))
         with vault.process(*vault.prepare_args(scope, grant), pause="custody-preparing") as old:
             stopped(old)

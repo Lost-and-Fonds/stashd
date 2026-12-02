@@ -116,12 +116,14 @@ impl Storage {
         let directory = directory(&self.prepared, &scratch, false, true)?;
         publication_boundary("custody-preparing");
         let mut output = create_file(&directory, "payload")?;
-        let count = io::copy(
-            &mut Read::by_ref(&mut source).take(request.grant.maximum_bytes + 1),
+        io::copy(
+            &mut Read::by_ref(&mut source).take(request.grant.maximum_bytes),
             &mut output,
         )?;
-        if count > request.grant.maximum_bytes {
-            return Err(Error::msg("Preparation exceeds its byte allowance"));
+        match source.read_exact(&mut [0]) {
+            Ok(()) => return Err(Error::msg("Preparation exceeds its byte allowance")),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error.into()),
         }
         output.set_permissions(Permissions::from_mode(0o400))?;
         sync(&output, "payload-sync")?;
