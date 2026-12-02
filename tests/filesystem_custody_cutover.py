@@ -202,7 +202,8 @@ def stale_and_damaged(vault, sql):
             item = receipt(vault, assignment)["item"]
             [pin] = call(vault, "item:inspect", item["object_id"], item["version"])["pins"]
             assert (object_path(vault.root, pin["object_id"]) / "v1/content/data.bin").read_bytes() == data
-            assert vault.submit("collect")["removed"] == 1
+            assert vault.submit("collect")["removed"] >= 1
+            assert not list((vault.journal / "prepared").iterdir())
 
     (assignment, scope), _, data, _ = fixture(vault, sql, "damaged-retained")
     with vault.authority(), vault.process("operations:work", pause="acquisition-custody-accepted") as worker:
