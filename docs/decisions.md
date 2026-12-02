@@ -35,8 +35,12 @@ There is no independent outbox relay or broker in this slice, which removes
 message forwarding and acknowledgements as separate failure points. Assignment
 uniqueness and priority change lock the same row as claim and publication. A
 Demand has immutable input and its own Attempt history. Workers take the
-oldest unfinished Demand in an Assignment; interactive beats routine among
-eligible unlocked Assignments. No transaction is held across file hashing.
+oldest unfinished Demand in an Assignment. Interactive normally wins between
+eligible unlocked Assignments. Every eighth claim attempt across workers
+gives first refusal to the oldest eligible routine Assignment, then falls back
+if none can be locked. The PostgreSQL sequence coordinates preference only;
+it has no role in durable identity or authority. No transaction is held
+across file hashing.
 Time is PostgreSQL's `clock_timestamp()`. The final fenced SQL mutation is
 the authority decision; the Assignment row remains locked through COMMIT.
 Expiry cannot create a successor during a live publication transaction.

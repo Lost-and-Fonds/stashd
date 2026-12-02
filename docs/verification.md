@@ -199,6 +199,11 @@ The test advances later retry deadlines after checking the stored backoff;
   wrong registration for a live PID to count as observed and failed the
   small negative control. This is a backlog and process-observation proof,
   not an enqueue-throughput or peak-memory benchmark.
+- The same suite checks fairness on a second disposable database and Vault:
+  five claims prefer interactive fixity, then four competing worker
+  processes complete routine fixity while six interactive Assignments remain
+  queued. An unused routine turn falls back. Disabling the routine turn
+  failed the small test; restoring it passed.
 
 ## Reproduce the preservation checks
 

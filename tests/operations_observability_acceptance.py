@@ -1,6 +1,7 @@
 """Measure the durable backlog and actual local processes during real worker takeover."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import signal
@@ -42,6 +43,7 @@ def proof(workspace, url, sql, fault, size):
         FROM jobs;
         ANALYZE assignments;
         ANALYZE demands;
+        ALTER SEQUENCE operation_claim_turn RESTART;
     """)
     paused = sql("SELECT id FROM assignments ORDER BY id LIMIT 1")
     cli(env, "operations:pause", paused)
@@ -116,6 +118,35 @@ def proof(workspace, url, sql, fault, size):
           "death observed separately from lease expiry and same-job restart", flush=True)
 
 
+def fairness(workspace, url, sql):
+    vault = workspace / "fairness-vault"
+    vault.mkdir()
+    env = application(vault, url)
+    cli(env, "migrate", "--force")
+    reply(env, "vault:init")
+    source = workspace / "fairness-payload"
+    source.write_text("Actual archived payload")
+
+    def request(label, *args):
+        asset = reply(env, "asset:import", f"urn:example:fairness:{label}", "main", "data", str(source))
+        assignment = reply(env, "vault:request-inspection", asset["object_id"], *args)["assignment_id"]
+        return assignment, asset["object_id"]
+
+    routine, object_id = request("routine")
+    interactive = {request(f"foreground-{index}", "--interactive")[0] for index in range(14)}
+    first = {reply(env, "operations:work")["assignment_id"] for _ in range(5)}
+    assert len(first) == 5 and first <= interactive
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        following = set(pool.map(lambda _: reply(env, "operations:work")["assignment_id"], range(4)))
+    assert len(following) == 4 and routine in following and following - {routine} <= interactive - first
+    assert sql(f"SELECT result->>'object_id' FROM demands WHERE assignment_id='{routine}'") == object_id
+    assert reply(env, "operations:summary")["assignments"] == {"completed": 9, "queued": 6}
+    # Force the next preference to routine when none is queued; use the slot.
+    sql("SELECT setval('operation_claim_turn',15)")
+    assert reply(env, "operations:work")["assignment_id"] in interactive - first - following
+    print("Routine fixity completed while interactive demand remained queued; an unused routine turn fell back", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fault_binary", type=Path)
@@ -125,3 +156,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="operations-observation-", dir=PROJECT / ".local") as folder:
         with database() as (url, sql):
             proof(Path(folder), url, sql, args.fault_binary.resolve(), args.jobs)
+        with database() as (url, sql):
+            fairness(Path(folder), url, sql)

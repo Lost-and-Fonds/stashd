@@ -106,6 +106,7 @@ reference results. A milestone commits only coherent implemented behaviour.
 Scheduled HTTP Input work now shares a durable origin-wide cooldown and can
 resume the same Demand without a retry debit. Operations can distinguish
 actual local worker processes from database leases with 80,000 durable jobs.
+Routine work gets a shared claim turn while higher-priority work is queued.
 The next enabling work includes
 Discovery/acquisition reconciliation and damaged archival evidence. Helpers,
 custody-bearing cancellation, and whole-deployment budgets remain open.

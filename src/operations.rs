@@ -180,34 +180,18 @@ impl Attempt {
 pub(crate) async fn claim(worker: &str, lease: Duration) -> Result<Option<Attempt>> {
     let millis = lease_millis(lease)?;
     db::transaction(async |tx| {
-        // The oldest unfinished Demand stays first, including during retry or recovery.
-        let Some((assignment, demand, job_type, input)) = query!(
-            tx,
-            "SELECT a.id::text, d.id::text, a.job_type, d.input::text
-             FROM assignments a
-             CROSS JOIN LATERAL (
-                 SELECT id, available_at, input, retry_failures FROM demands
-                 WHERE assignment_id = a.id AND finished_at IS NULL
-                 ORDER BY id LIMIT 1
-             ) d
-              WHERE a.ended_at IS NULL
-                AND a.pause IS NULL
-                AND a.cancel_requested_at IS NULL
-                AND d.available_at <= clock_timestamp()
-                 AND d.retry_failures < operation_retry_limit()
-                AND NOT EXISTS (
-                    SELECT 1 FROM assignments p WHERE p.id = a.predecessor AND p.ended_at IS NULL
-                )
-               AND NOT EXISTS (
-                   SELECT 1 FROM attempts t WHERE t.demand_id = d.id
-                     AND t.ended_at IS NULL AND t.lease_until > clock_timestamp()
-               )
-             ORDER BY a.priority DESC, a.id
-              LIMIT 1 FOR NO KEY UPDATE OF a SKIP LOCKED"
-        )
-        .select_one_as::<(String, String, String, String)>()
-        .await?
-        else {
+        let reserve_routine = query!(tx, "SELECT nextval('operation_claim_turn') % 8 = 0")
+            .scalar::<bool>().await? == Some(true);
+        let reserved = if reserve_routine {
+            candidate(tx, true).await?
+        } else {
+            None
+        };
+        let selected = match reserved {
+            Some(candidate) => Some(candidate),
+            None => candidate(tx, false).await?,
+        };
+        let Some((assignment, demand, job_type, input)) = selected else {
             return Ok(None);
         };
         // Separate statements use a fresh READ COMMITTED snapshot even if the
@@ -245,6 +229,40 @@ pub(crate) async fn claim(worker: &str, lease: Duration) -> Result<Option<Attemp
             input,
         }))
     })
+    .await
+}
+
+async fn candidate(
+    tx: &mut AnyTransaction<'_>,
+    routine_only: bool,
+) -> Result<Option<(String, String, String, String)>> {
+    // The oldest unfinished Demand stays first, including during retry or recovery.
+    query!(
+        tx,
+        "SELECT a.id::text, d.id::text, a.job_type, d.input::text
+         FROM assignments a
+         CROSS JOIN LATERAL (
+             SELECT id, available_at, input, retry_failures FROM demands
+             WHERE assignment_id = a.id AND finished_at IS NULL
+             ORDER BY id LIMIT 1
+         ) d
+          WHERE a.ended_at IS NULL
+            AND (NOT {routine_only} OR a.priority=0)
+            AND a.pause IS NULL
+            AND a.cancel_requested_at IS NULL
+            AND d.available_at <= clock_timestamp()
+            AND d.retry_failures < operation_retry_limit()
+            AND NOT EXISTS (
+                SELECT 1 FROM assignments p WHERE p.id = a.predecessor AND p.ended_at IS NULL
+            )
+           AND NOT EXISTS (
+               SELECT 1 FROM attempts t WHERE t.demand_id = d.id
+                 AND t.ended_at IS NULL AND t.lease_until > clock_timestamp()
+           )
+         ORDER BY a.priority DESC, a.id
+          LIMIT 1 FOR NO KEY UPDATE OF a SKIP LOCKED"
+    )
+    .select_one_as::<(String, String, String, String)>()
     .await
 }
 
