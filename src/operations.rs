@@ -7,6 +7,7 @@ use laravel_postgres::{self as pg, ProjectExt, SelectExt, Wait};
 use serde::{Deserialize, Serialize};
 
 mod admission;
+pub(crate) mod custody;
 mod execution;
 mod models;
 mod status;

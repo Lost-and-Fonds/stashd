@@ -53,6 +53,8 @@ See the [Rust authority implementation and evidence](acquisition-custody-authori
 
 ## Integrate Operations and replace legacy acquisition
 
+See the [prepared-payload Operations proof and cutover sequence](custody-operations.md).
+
 1. In `src/operations.rs`, keep durable scheduling, priority and Attempt
    history. For acquisition, treat SQL claim as an offer and wait for
    custody activation before starting execution. Route renewal, revocation,

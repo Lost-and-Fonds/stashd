@@ -9,6 +9,16 @@ use serde::Serialize;
 
 use super::models::{Worker, WorkerId};
 
+pub(super) async fn worker_gone(worker: Worker) -> Result<bool> {
+    task::spawn_blocking(move || {
+        if worker.pid_namespace != pid_namespace()? {
+            return Ok(false);
+        }
+        Ok(process_start(worker.pid)?.is_none_or(|start| start != worker.start_ticks))
+    })
+    .await?
+}
+
 struct ProcessIdentity {
     namespace: String,
     start_ticks: i64,
