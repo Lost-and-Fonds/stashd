@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 
 import acceptance
 from acceptance import PROJECT, application, database
+from custody_acceptance import proof_authority
 from publication_acceptance import physical
 
 
@@ -223,12 +225,16 @@ def contract(workspace, fixture, reference, count, url, sql, php, php_extensions
                 assert status["settled"] == count
                 return run
 
-    original = measure(phases, "first_ingest", ingest)
-    assert len(list(app_pages(app, "input:discoveries", original))) == count
-    membership = list(app_pages(app, "stash:items", stash))
-    assert len({row["uri"] for row in membership}) == count
-    archived = measure(phases, "archive_verify", lambda: canonical(vault, expected))
-    measure(phases, "unchanged_ingest", ingest)
+    authority = nullcontext() if php else proof_authority(acceptance.BIN, {
+        **app.env, "STASHD_CUSTODY_MAX_SCOPES": str(max(512, count * 2)),
+    })
+    with authority:
+        original = measure(phases, "first_ingest", ingest)
+        assert len(list(app_pages(app, "input:discoveries", original))) == count
+        membership = list(app_pages(app, "stash:items", stash))
+        assert len({row["uri"] for row in membership}) == count
+        archived = measure(phases, "archive_verify", lambda: canonical(vault, expected))
+        measure(phases, "unchanged_ingest", ingest)
     assert membership == list(app_pages(app, "stash:items", stash))
     assert measure(phases, "archive_verify_unchanged", lambda: canonical(vault, expected)) == archived
     shutil.rmtree(source)
@@ -278,7 +284,7 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("report", type=Path)
     parser.add_argument("--binary", type=Path, default=acceptance.BIN,
-                        help="Use a saved executable so rebuilds cannot affect the measurement")
+                        help="Saved Rust executable built with custody-fault-injection")
     parser.add_argument("--php-reference", type=Path, help="Isolated pinned PHP source with locked dependencies")
     parser.add_argument("--php-extension", action="append", type=Path, default=[])
     args = parser.parse_args()

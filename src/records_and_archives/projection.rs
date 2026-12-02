@@ -128,8 +128,8 @@ impl Vault {
         input: &str,
         valid_path: fn(&str) -> bool,
     ) -> Result<BTreeMap<String, String>> {
-        let publication = self.publication()?;
-        let expected = self.recover_filesystem_journals(&publication, input, valid_path)?;
+        let _publication = self.publication()?;
+        let expected = self.verify_filesystem_journals(input, valid_path)?;
         let relevant = expected
             .values()
             .map(|uri| super::item_id(uri))

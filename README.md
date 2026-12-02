@@ -51,14 +51,15 @@ Commands implemented so far:
 - `operations:retry <assignment-uuid>` resumes the same Assignment after its
   automatic retry allowance is exhausted.
 - `operations:pause <assignment-uuid>` pauses unclaimed work or requests a safe checkpoint pause for active Filesystem Discovery. `operations:resume <assignment-uuid>` clears the request or resumes the same Work.
-- `operations:cancel <assignment-uuid>` durably cancels Discovery or fixity. Active work stays `cancelling` until its supervisor confirms cleanup.
+- `operations:cancel <assignment-uuid>` requests cancellation of Discovery, fixity, or acquisition. For acquisition the Vault's ordered stop and worker teardown are separate facts.
 - `operations:summary` reports durable Work phases, leases and independently observed local worker processes. `operations:status <assignment-uuid>` includes the open Attempt and its Worker ID.
 - `vault:request-inspection <object-id>` joins active fixity work for the same Object. A newer acknowledged version retains one follow-up if the current inspection does not verify through it.
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
 - `input:restore-filesystem <original-input-id> <confirmed-absolute-root>` restores a known Input and its verified source associations in a replacement database. Run it with the old application stopped and the original Vault configured, before starting discovery in the replacement database.
 - `input:create-external <plugin> <revision> <component> <reference>` resolves a source against one installed package. `input:discover <id> --intent refresh` uses the last exhaustive baseline for an external Input.
-- `input:acquire <run-id>` refills at most 100 outstanding acquisitions for a completed Filesystem or external Discovery Run. `input:admission <run-id>` reads settlement and partial counts; `input:acquisitions <run-id> [after]` pages through the saved outcomes. External acquisition currently grants local staging only.
-- `stash:create`, `stash:input:attach` and `stash:items` manage and page through discovered membership.
+- `input:acquire <run-id>` refills at most 100 outstanding acquisitions for a completed Filesystem or external Discovery Run. `input:admission <run-id>` reports settlement, partial results and cancellation; `input:acquisitions <run-id> [after]` pages through the saved outcomes.
+- `custody:serve --qualification <manifest>` starts the required Vault-local authority for acquisition. See the [experimental acquisition cutover and qualification guide](docs/acquisition-cutover.md). `input:reconcile-acquisition <assignment-uuid>` finishes publication or reconciles its SQL receipt without refetching accepted bytes.
+- `stash:create`, `stash:input:attach` and `stash:items` manage and page through discovered membership and verified archival availability.
 - `broadcast:create filesystem <absolute-root>` configures a destination. `stash:broadcast:select <stash> <broadcast>` freezes preserved Item versions. `broadcast:build` admits the selection and `broadcast:publication` shows completed reports.
 
 The [acceptance run](docs/verification.md) provisions its own PostgreSQL 18 and

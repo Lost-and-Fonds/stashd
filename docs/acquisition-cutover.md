@@ -47,17 +47,59 @@ again, using the Vault journal, while retaining old Attempt history. An
 operator can also send `{"op":"publish","scope":"<transaction UUID>"}` to
 the authority locally during a database outage; this does not create a
 new grant or a new capture.
+Stash membership remains a Discovery fact. `stash:items` reports archival
+availability separately from membership, using a verified OCFL Item and
+its exact pins even when the acquisition receipt has not reached SQL.
+
+For a replacement PostgreSQL database, restore the Input with
+`input:restore-filesystem`. When the Vault contains a custody journal,
+restore requires its running authority. The authority finishes captures
+for the original Input without consulting the lost database. Only then
+does restore derive source claims from verified OCFL history and install
+them in PostgreSQL. Reconstructing the old scheduling and Attempt
+history still requires a database backup.
+
+## Released external protocol
+
+The v0.19 plugin host validates the entire successful lifecycle result
+against its finished writers before passing it to the adapter. Duplicate,
+unknown or forged receipts cannot produce partial adoption. Finished
+artifacts omitted from an otherwise valid result remain private and are
+discarded by the v0.19 host. Failed lifecycle results produce no custody.
+
+The authority needs one atomic adoption step for the validated result.
+One checkpoint per artifact would let a death or cancellation leave a
+subset accepted. The adapter packages a deterministic manifest and the
+exact returned bytes into one private, bounded preparation. The same
+`Adopt` operation used by Filesystem validates the manifest binding and
+shape, checks the live grant, and accepts and settles that bundle with
+one decision. A valid zero-artifact or partial result retains its actual
+outcome and deficiencies. The bundle is internal and never becomes an
+Asset or a Plugin API type.
+
+Publication expands the bundle using the original v0.19
+`acquisition.<transaction>.<ordinal>` Asset keys. Existing Item revisions
+and inherited exact pins are preserved. Before release, the authority
+reconstructs the bundle digest from archived metadata and bytes at the
+exact pinned versions. `input:reconcile-acquisition` works without the
+plugin executable or store once the batch is accepted.
 
 ## Legacy containment
 
 Stop admission and quiesce all old workers and manual transaction writers
 before switching binaries; confirm process teardown separately from SQL
-lease state. Use the read-only transaction audit and match the candidate
+lease state. Use `vault:audit-transactions` and match the candidate
 identity, digest, provenance, plan, exact OCFL versions, completion and
 release facts against Operations history. An unplanned `.preparing-*`
 directory is scratch; the cutover does not adopt or erase it. A verified
 completed legacy Item remains historical publication, with any still
 retained copies treated as its separate release evidence.
+An incomplete legacy seal has no durable SQL checkpoint marker that can
+prove authorization; even an intact plan is insufficient. A verified
+completed legacy transaction or independently verified historical OCFL
+publication is preserved as history. Legacy copies left over from a
+verified completed transaction remain eligible for the legacy release
+procedure; ambiguous and damaged cases are distinct and remain retained.
 
 A legacy acquisition seal without verified completion cannot prove the
 SQL fence survived its installation. Do not automatically publish or
@@ -83,17 +125,57 @@ do not automatically promote a contained legacy acquisition.
 
 On the authority set `STASHD_CUSTODY_MAX_ENTRIES` (1–8,192, default
 2,048), `STASHD_CUSTODY_MAX_BYTES` (128 KiB–256 GiB, default 64 GiB), and
-`STASHD_CUSTODY_VERIFICATIONS` (1–8, default 2). The authority supplies
+`STASHD_CUSTODY_VERIFICATIONS` (1–8, default 2). `STASHD_CUSTODY_MAX_SCOPES`
+(1–32,768, default 512) bounds new scope admission; lowering it does not
+delete or hide existing evidence. Released and refused-after-activation
+scopes still count. There is no journal rotation, compaction or snapshot
+in this cutover. Plan the deployment's lifetime scope budget before
+enabling admission. The authority supplies
 limits to its cooperating preparers. These values are in the version-3
 qualification profile; get the profile with the intended configuration.
-A 16 GiB per-payload bound and the existing filesystem free-space
-headroom still apply. Logical allowance is not a disk reservation.
+A 16 GiB per-payload bound and the existing 128 MiB filesystem headroom
+still apply. The charged allowance covers prepared custody.
+Publication can temporarily need additional space for the transaction
+copy and OCFL staging; v0.19 also retains its separate private staging
+quota. Logical allowance is not a physical reservation.
 Verification and publication use the data lane; control has its own
 socket and slots. A hung filesystem can still delay serial decisions.
 
 Normal acquisition refuses the process-crash proof authority. The
-qualification labels describe matching operator attestations, not
+Vault root and metadata may be readable by other users, but must be
+service-owned and cannot be group- or world-writable. The custody
+journal, its sockets and its prepared payloads require private permissions.
+Check ownership and permissions on a legacy Vault during quiescence.
+
+The qualification labels describe matching operator attestations, not
 independent confirmation of their experiments. Local tests exercised
 capability probes, process death, injected failures, and real PostgreSQL
 outage. No abrupt host restart, physical I/O failure, or power cut was
 demonstrated by this work.
+
+## Process witnesses
+
+Build Core with `--features custody-fault-injection` and save a copy of
+the pre-cutover binary from #6 (`0d71d36`) with the same feature. Run the
+cutover tests against a disposable PostgreSQL 18 instance and Vault on
+a supported local mount:
+
+```sh
+python3 -B tests/filesystem_custody_cutover.py CUTOVER_BINARY LEGACY_BINARY
+python3 -B tests/external_acquisition_acceptance.py SDK_FIXTURE PHP_REFERENCE \
+  CUTOVER_BINARY LEGACY_BINARY
+python3 -B tests/filesystem_restore_acceptance.py CUTOVER_BINARY
+```
+
+These tests independently inspect the journal, private and retained
+bytes, archived versions and pins, and SQL receipts. They reproduce both
+legacy SQL rollbacks with the old binary and check containment and fresh
+custody with the replacements.
+
+## Before v0.20 runtime integration
+
+The external adapter retains the released v0.19 contract. v0.20 runtime
+integration still needs expectation and source-generation binding,
+Resume and continuation validation, and grant-bound writer and acceptance
+callbacks with independent reconciliation. The bundled v0.19 lifecycle
+result is not a substitute for those component checkpoints.

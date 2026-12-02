@@ -36,7 +36,7 @@ def schedule(vault, sql, input_id):
     return assignment, transaction
 
 
-def decisions(vault, scope, kinds):
+def decisions(vault, scope, kinds=None):
     records = []
     previous = None
     directory = vault.journal / "scopes" / scope
@@ -47,9 +47,10 @@ def decisions(vault, scope, kinds):
         )
         previous = digest
         records.append(record["event"])
-    assert [decision["kind"] for decision in records] == kinds, records
+    if kinds is not None:
+        assert [decision["kind"] for decision in records] == kinds, records
     assert envelope(directory.with_name(f"{scope}.head.json"))[0] == {
-        "sequence": len(kinds), "sha512": previous,
+        "sequence": len(records), "sha512": previous,
     }
     return records
 
@@ -124,7 +125,7 @@ def cancel_and_source_change(vault, sql):
         decisions(vault, scope, ["activate", "revoke"])
         assert vault.submit("inspect", scope=scope)["accepted"] == 0
 
-    (assignment, scope), _, _, _ = fixture(vault, sql, "cancel-before")
+    (assignment, scope), _, _, input_id = fixture(vault, sql, "cancel-before")
     path = vault.root.parent / "cancel-gate"
     vault.env["STASHD_CUSTODY_VERIFICATION_GATE"] = str(path)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gate:
@@ -140,6 +141,15 @@ def cancel_and_source_change(vault, sql):
             decisions(vault, scope, ["activate", "stop"])
             assert not journal(vault.root, scope).exists()
     vault.env.pop("STASHD_CUSTODY_VERIFICATION_GATE")
+    discovery = sql(f"SELECT run_id FROM acquisitions WHERE assignment_id='{assignment}'")
+    status = call(vault, "input:admission", discovery)
+    assert status["status"] == "cancelled" and status["cancelled"] == 1 and status["outstanding"] == 0
+    assert call(vault, "input:acquisitions", discovery)["items"][0]["status"] == "cancelled"
+    with vault.authority():
+        followup, next_scope = schedule(vault, sql, input_id)
+        assert followup != assignment and next_scope != scope
+        call(vault, "operations:work")
+        assert receipt(vault, followup)["status"] == "preserved"
 
     (assignment, scope), source, data, _ = fixture(vault, sql, "cancel-after")
     with vault.authority(), vault.process("operations:work", pause="acquisition-custody-accepted") as worker:
@@ -219,6 +229,27 @@ def stale_and_damaged(vault, sql):
     print("A live old Attempt could not alter successor custody; missing accepted bytes quarantined without publication")
 
 
+def release_refusals(vault, sql):
+    (assignment, scope), source, data, _ = fixture(vault, sql, "archive-sync-failure")
+    with vault.authority(fail="archive-sync-before-release"):
+        call(vault, "operations:work")
+        accepted = accepted_bytes(vault, scope, data)
+        assert (journal(vault.root, scope) / "complete.json").exists()
+        assert receipt(vault, assignment) is None
+        refused = vault.cli("vault:release-custody", scope, check=False)
+        assert refused.returncode != 0 and "must go through Vault custody" in refused.stderr
+        assert not (journal(vault.root, scope) / "custody-release.json").exists()
+        source.unlink()
+    with vault.authority():
+        vault.cli("input:reconcile-acquisition", assignment)
+        _, pin = preserved(vault, scope, assignment, data, accepted)
+    (object_path(vault.root, pin["object_id"]) / pin["version"] / "content/data.bin").write_bytes(b"damaged archive")
+    with vault.authority():
+        vault.submit("inspect", scope=scope, error="quarantined", kind="integrity")
+        assert vault.cli("input:reconcile-acquisition", assignment, check=False).returncode != 0
+    print("Archive sync failure withheld release; damaged exact replacement quarantined on replay")
+
+
 def legacy_rollback(vault, sql, legacy):
     (assignment, scope), _, data, _ = fixture(vault, sql, "legacy-seal")
     current = vault.binary
@@ -239,6 +270,9 @@ def legacy_rollback(vault, sql, legacy):
         refuse = vault.cli("vault:recover-transaction", scope, check=False)
         assert refuse.returncode != 0 and "Ambiguous legacy acquisition seal" in refuse.stderr
         assert (sealed / "custody-0").read_bytes() == data and not (sealed / "plan.json").exists()
+        audit = [json.loads(line) for line in vault.cli("vault:audit-transactions").stdout.splitlines()]
+        assert any(row.get("transaction_id") == scope and row["state"] == "ambiguous_legacy_acquisition"
+                   and row["candidate_sha512"] == digest for row in audit)
         vault.cli("vault:retain-legacy-acquisition", scope, digest, "--quiesced")
         retained = sealed.parent / "retained-legacy" / sealed.name
         assert (retained / "custody-0").read_bytes() == data
@@ -248,6 +282,9 @@ def legacy_rollback(vault, sql, legacy):
         events = decisions(vault, scope, ["activate", "accept", "release"])
         preserved(vault, scope, assignment, data, events[1])
         assert (retained / "custody-0").read_bytes() == data
+        audit = [json.loads(line) for line in vault.cli("vault:audit-transactions").stdout.splitlines()]
+        assert any(row.get("transaction_id") == scope and row["state"] == "retained_legacy"
+                   and row["candidate_sha512"] == digest for row in audit)
     print("Old SQL rollback reproduced; replacement contained the exact seal, retained it, and recaptured with a grant")
 
 
@@ -268,6 +305,7 @@ def main():
             rollback_projection(vault, sql, lifecycle["container"])
             legacy_rollback(vault, sql, args.legacy_binary.resolve())
             stale_and_damaged(vault, sql)
+            release_refusals(vault, sql)
 
 
 if __name__ == "__main__":

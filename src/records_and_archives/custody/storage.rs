@@ -15,6 +15,7 @@ use super::{FailureKind, Preparation, PreparationId, Prepared, failure};
 use crate::records_and_archives::{Evidence, Vault, descriptor_path, publication_boundary};
 
 pub(super) const RECORD_LIMIT: usize = 64 * 1024;
+pub(super) const MAX_RETAINED_SCOPES: usize = 32_768;
 const PREPARATION_ENTRIES: usize = 2048;
 const PREPARATION_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const PREPARATION_METADATA: u64 = 2 * RECORD_LIMIT as u64;
@@ -23,6 +24,14 @@ const PRIVATE: &str = "stashd-custody";
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
+
+pub(super) fn exists(vault: &Vault) -> Result<bool> {
+    match Storage::root(vault, false) {
+        Ok(_) => Ok(true),
+        Err(error) if is_missing(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 pub(super) fn boottime() -> Duration {
     let elapsed = clock_gettime(ClockId::Boottime);
@@ -56,6 +65,7 @@ pub(super) struct PreparationLimits {
     charged_bytes: u64,
     minimum_free_bytes: u64,
     pub(super) verifications: usize,
+    pub(super) retained_scopes: usize,
 }
 
 impl PreparationLimits {
@@ -75,6 +85,12 @@ impl PreparationLimits {
             )?,
             minimum_free_bytes: FREE_HEADROOM,
             verifications: setting("STASHD_CUSTODY_VERIFICATIONS", 2, 1, 8)? as usize,
+            retained_scopes: setting(
+                "STASHD_CUSTODY_MAX_SCOPES",
+                512,
+                1,
+                MAX_RETAINED_SCOPES as u64,
+            )? as usize,
         })
     }
 }
@@ -377,7 +393,12 @@ impl Storage {
 
     pub(super) fn verify_prepared(&self, id: PreparationId) -> Result<Prepared> {
         let (directory, prepared) = self.prepared_record(id)?;
-        let payload = read_immutable(&directory, "payload")?;
+        self.verify_payload(&directory, &prepared)?;
+        Ok(prepared)
+    }
+
+    pub(super) fn verify_payload(&self, directory: &File, prepared: &Prepared) -> Result<File> {
+        let mut payload = read_immutable(directory, "payload")?;
         if payload.metadata()?.len() != prepared.evidence.size
             || prepared.evidence.size > prepared.request.grant.maximum_bytes
             || Evidence::measure(&payload)? != prepared.evidence
@@ -387,18 +408,19 @@ impl Storage {
         payload.sync_all()?;
         directory.sync_all()?;
         self.prepared.sync_all()?;
-        Ok(prepared)
+        payload.rewind()?;
+        Ok(payload)
     }
 
     pub(super) fn verified_payload(&self, exact: &Prepared) -> Result<File> {
-        if self.verify_prepared(exact.id)? != *exact {
+        let (directory, prepared) = self.prepared_record(exact.id)?;
+        if prepared != *exact {
             return Err(failure(
                 FailureKind::Integrity,
                 "Accepted preparation contradicts custody",
             ));
         }
-        let (directory, _) = self.prepared_record(exact.id)?;
-        read_immutable(&directory, "payload")
+        self.verify_payload(&directory, exact)
     }
 
     pub(super) fn release_payload(&self, exact: &Prepared) -> Result<()> {
@@ -642,7 +664,12 @@ impl Profile {
 
 pub(super) fn sync_vault(vault: &Vault, path: &Path) -> Result<()> {
     for name in ["identity.json", "ocfl_layout.json", "0=ocfl_1.1"] {
-        open_regular(&vault.root, name, OFlags::RDONLY)?.sync_all()?;
+        let file = super::super::open_regular(&vault.root, name)?;
+        owned(&file, false)?;
+        if file.metadata()?.nlink() != 1 {
+            return Err(Error::msg("Custody requires single-link Vault metadata"));
+        }
+        file.sync_all()?;
     }
     vault.root.sync_all()?;
     // The deployment must provide an already durable ancestor path.

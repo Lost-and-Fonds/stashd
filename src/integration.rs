@@ -7,7 +7,7 @@ pub use acquisition::{
     ACQUISITION, EXTERNAL_ACQUISITION, acquire, acquire_external, acquisition_status, acquisitions,
     admit_acquisition,
 };
-pub(crate) use acquisition::{custody_failure_kind, reconcile_filesystem};
+pub(crate) use acquisition::{custody_backed, custody_failure_kind, reconcile_acquisition};
 pub use broadcast::{
     BROADCAST, admit_broadcast, broadcast_status, build, create_broadcast, select_stash,
 };
@@ -45,16 +45,17 @@ pub async fn create_filesystem_input(
         }
     }
     let restored_id = restore.map(|id| id.to_string());
-    let identity = restored_id.clone();
     let (root, vault, claims) = task::spawn_blocking(move || {
         let root = filesystem::root_path(root, false)?;
         let vault = filesystem::root_path(vault, true)?;
         separate(&root, &vault)?;
-        let claims = identity
-            .as_deref()
+        let claims = restore
             .map(|id| {
-                crate::records_and_archives::Vault::open(&vault)?
-                    .restore_filesystem_claims(id, filesystem::valid_relative)
+                let archive = crate::records_and_archives::Vault::open(&vault)?;
+                crate::records_and_archives::custody::Client::finish_filesystem_captures(
+                    &archive, id,
+                )?;
+                archive.restore_filesystem_claims(&id.to_string(), filesystem::valid_relative)
             })
             .transpose()?;
         Ok::<_, Error>((root, vault, claims))

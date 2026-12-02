@@ -1,5 +1,9 @@
 # Operations and acquisition custody
 
+This page describes the prepared-payload proof and its original migration
+plan. See [Acquisition custody cutover](acquisition-cutover.md) for the
+implemented acquisition paths and the operator procedure.
+
 This proof builds on custody `a761631` and model-first Operations `2b551e4`.
 The Filesystem and external Input handlers retain their legacy behavior.
 The only new entry points are explicit `operations:custody-schedule`,

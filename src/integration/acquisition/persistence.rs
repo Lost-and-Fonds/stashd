@@ -150,7 +150,8 @@ pub(super) async fn admission(
             )
             .filter(DiscoveryRun::input_id.eq(input.input_id))
             .filter(AcquisitionRow::run_id.ne(run))
-            .filter(Demand::result.is_null()),
+            .filter(Demand::result.is_null())
+            .filter(Demand::cancelled_at.is_null()),
     )
     .into_expr()])?
     .on(tx)?
@@ -165,6 +166,7 @@ pub(super) async fn admission(
     let count = active
         .filter(AcquisitionRow::run_id.eq(run))
         .filter(Demand::result.is_null())
+        .filter(Demand::cancelled_at.is_null())
         .project([col("*").count()]);
     let outstanding = pg::compile(&count)?
         .on(tx)?
@@ -182,6 +184,7 @@ pub(super) async fn admission(
         )
         .left_join("demands", Demand::assignment_id.eq(Assignment::id))
         .filter(Assignment::ended_at.is_not_null())
+        .filter(Assignment::cancel_requested_at.is_null())
         .filter(Demand::error.is_not_null())
         .project((
             CatalogueSource::source_id,
@@ -357,6 +360,7 @@ struct Totals {
     settled: i64,
     failed: i64,
     partial: i64,
+    cancelled: i64,
     discovering: bool,
 }
 
@@ -385,6 +389,7 @@ pub(super) async fn status(run: RunId) -> Result<String> {
             Demand::result.count().alias("settled"),
             Demand::error.count().alias("failed"),
             partial.count().alias("partial"),
+            Demand::cancelled_at.count().alias("cancelled"),
             DiscoveryRun::coverage
                 .is_null()
                 .into_expr()
@@ -398,8 +403,10 @@ pub(super) async fn status(run: RunId) -> Result<String> {
         "discovering"
     } else if row.failed > 0 {
         "failed"
-    } else if row.total != row.settled {
+    } else if row.total != row.settled + row.cancelled {
         "pending"
+    } else if row.cancelled > 0 {
+        "cancelled"
     } else if row.partial > 0 {
         "partial"
     } else {
@@ -407,7 +414,8 @@ pub(super) async fn status(run: RunId) -> Result<String> {
     };
     Ok(
         serde_json::json!({"run_id":row.run_id,"total":row.total,"admitted":row.admitted,
-        "settled":row.settled,"outstanding":row.admitted-row.settled,"failed":row.failed,
+        "settled":row.settled,"outstanding":row.admitted-row.settled-row.cancelled,"failed":row.failed,
+        "cancelled":row.cancelled,
         "partial":row.partial,"status":status})
         .to_string(),
     )
@@ -420,6 +428,7 @@ struct AcquisitionReceipt {
     assignment_id: AssignmentId,
     result: Option<Document>,
     error: Option<String>,
+    cancelled_at: Option<laravel::time::Timestamp>,
 }
 
 pub(super) async fn acquisitions(run: RunId, after: &str) -> Result<serde_json::Value> {
@@ -438,6 +447,7 @@ pub(super) async fn acquisitions(run: RunId, after: &str) -> Result<serde_json::
             AcquisitionRow::assignment_id,
             Demand::result,
             Demand::error,
+            Demand::cancelled_at,
         ))
         .into_query()
         .select_as()
@@ -451,10 +461,11 @@ pub(super) async fn acquisitions(run: RunId, after: &str) -> Result<serde_json::
                 .result
                 .map(|doc| serde_json::from_str::<serde_json::Value>(doc.0.get()))
                 .transpose()?;
-            let status = match (&row.error, &result) {
-                (Some(_), _) => Some("failed"),
-                (_, None) => Some("pending"),
-                (_, Some(result)) => result["status"].as_str(),
+            let status = match (row.cancelled_at, &row.error, &result) {
+                (Some(_), _, _) => Some("cancelled"),
+                (_, Some(_), _) => Some("failed"),
+                (_, _, None) => Some("pending"),
+                (_, _, Some(result)) => result["status"].as_str(),
             };
             Ok::<_, Error>(serde_json::json!({"source_id":row.source_id,"id":row.id,
             "assignment_id":row.assignment_id,"status":status,"result":result,"error":row.error}))

@@ -506,7 +506,7 @@ async fn drain_work(
             }
         }
         .await;
-        if attempt.job_type() == crate::integration::ACQUISITION
+        if crate::integration::custody_backed(attempt.job_type())
             && let Ok(Outcome::Succeeded(published)) = &result
         {
             crate::records_and_archives::publication_boundary("acquisition-before-projection");
@@ -793,10 +793,16 @@ async fn attach_stash_input(stash: Uuid, input: Uuid) -> Result<()> {
 async fn stash_items(
     stash: Uuid,
     #[arg(default_value = "")] after: String,
+    config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
     console.line(serde_json::to_string(
-        &crate::catalogue::members(&stash.to_string(), &after).await?,
+        &crate::catalogue::members(
+            &stash.to_string(),
+            &after,
+            config.root.as_ref().map(PathBuf::from),
+        )
+        .await?,
     )?);
     Ok(())
 }
@@ -842,7 +848,7 @@ async fn resume_assignment(assignment: Uuid) -> Result<()> {
 #[command("operations:cancel")]
 async fn cancel_assignment(assignment: Uuid, config: Section<ArchiveConfig>) -> Result<()> {
     if let Some(root) = &config.root
-        && crate::integration::reconcile_filesystem(assignment.into(), root.into(), true).await?
+        && crate::integration::reconcile_acquisition(assignment.into(), root.into(), true).await?
     {
         return Ok(());
     }
@@ -861,7 +867,7 @@ async fn cancel_assignment(assignment: Uuid, config: Section<ArchiveConfig>) -> 
 /// Finish publication and rebuild the SQL receipt for accepted acquisition custody.
 #[command("input:reconcile-acquisition")]
 async fn reconcile_acquisition(assignment: Uuid, config: Section<ArchiveConfig>) -> Result<()> {
-    if !crate::integration::reconcile_filesystem(assignment.into(), config.root()?, false).await? {
+    if !crate::integration::reconcile_acquisition(assignment.into(), config.root()?, false).await? {
         return Err(Error::msg("Unknown custody-backed acquisition Assignment"));
     }
     Ok(())

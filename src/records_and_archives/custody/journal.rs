@@ -10,13 +10,12 @@ use uuid::Uuid;
 use super::storage::{Install, Storage, boottime, directory, entries, install, names, read_record};
 use super::{
     Accepted, AttemptKey, Binding, Capture, Component, Continuation, Failure, FailureKind, Grant,
-    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, Outcome, PreparationId, Published, Receipt,
-    ReceiptId, ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
+    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, PreparationId, Published, Receipt, ReceiptId,
+    ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
 };
 
 const FORMAT: u8 = 1;
 // shortcut: bounded eager replay; measure before increasing these limits.
-const MAX_SCOPES: usize = 512;
 const MAX_RECORDS: u64 = 4096;
 const COLLECTION_BATCH: usize = 128;
 
@@ -98,7 +97,6 @@ struct Incarnation {
 }
 
 pub(super) struct Scope {
-    directory: File,
     id: ScopeId,
     sha512: Option<String>,
     pub(super) sequence: u64,
@@ -121,9 +119,8 @@ pub(super) struct Scope {
 }
 
 impl Scope {
-    fn empty(id: ScopeId, directory: File) -> Self {
+    fn empty(id: ScopeId) -> Self {
         Self {
-            directory,
             id,
             sha512: None,
             sequence: 0,
@@ -331,7 +328,7 @@ impl Scope {
                     return Err(Error::msg("Contradictory custody acceptance"));
                 }
                 if let Some(capture) = capture {
-                    capture.check(self.binding.as_ref(), &request.key, &receipt.evidence)?;
+                    capture.check(self.binding.as_ref(), &request.key)?;
                     if !self.accepted.is_empty() {
                         return Err(failure(
                             FailureKind::Integrity,
@@ -343,7 +340,7 @@ impl Scope {
                         request.grant,
                         Settlement {
                             watermark: sequence,
-                            outcome: Outcome::Complete,
+                            outcome: capture.outcome(&receipt.evidence),
                         },
                     ));
                     self.active = None;
@@ -382,8 +379,8 @@ impl Scope {
         directory: File,
         has_head: bool,
     ) -> Result<Self> {
-        let mut scope = Self::empty(id, directory);
-        let entries = names(&scope.directory, MAX_RECORDS as usize + 64)?;
+        let mut scope = Self::empty(id);
+        let entries = names(&directory, MAX_RECORDS as usize + 64)?;
         let saved_head: Option<Head> = if has_head {
             let (head, _): (Head, _) = read_record(&storage.scopes, &head_name(id))?;
             if head.sequence == 0 {
@@ -408,7 +405,7 @@ impl Scope {
                     "Custody journal has a gap or contradictory decision tail",
                 ));
             }
-            let (record, hash): (Record, _) = read_record(&scope.directory, &name)?;
+            let (record, hash): (Record, _) = read_record(&directory, &name)?;
             if record.format != FORMAT
                 || record.vault != storage.profile.vault()
                 || record.scope != id
@@ -448,7 +445,7 @@ impl Scope {
             }
         }
         // Complete a surviving decision's durability before permitting any later effect.
-        scope.directory.sync_all()?;
+        directory.sync_all()?;
         if scope.sequence > acknowledged {
             scope.save_head(
                 storage,
@@ -505,6 +502,24 @@ pub(super) struct Recovery {
 }
 
 impl Journal {
+    pub(super) fn filesystem_captures(
+        &self,
+        input: Uuid,
+        after: Option<ScopeId>,
+    ) -> Result<Vec<ScopeId>> {
+        if !self.quarantined.is_empty() {
+            return Err(failure(
+                FailureKind::Integrity,
+                "Unresolved custody scope may own Filesystem source claims",
+            ));
+        }
+        use std::ops::Bound::{Excluded, Unbounded};
+        Ok(self.scopes.range((after.map_or(Unbounded, Excluded), Unbounded)).filter_map(|(scope, state)| {
+            matches!(&state.capture, Some(Capture::Filesystem { input_id, .. }) if *input_id == input)
+                .then_some(*scope)
+        }).take(128).collect())
+    }
+
     pub(super) fn recovery(&self, elapsed: Duration) -> Recovery {
         Recovery {
             scopes: self.scopes.len(),
@@ -520,7 +535,10 @@ impl Journal {
     }
 
     pub(super) fn recover(storage: &Storage, vault: &Vault, capability: &str) -> Result<Self> {
-        let entries = names(&storage.scopes, 2 * MAX_SCOPES + 64)?;
+        let entries = names(
+            &storage.scopes,
+            2 * super::storage::MAX_RETAINED_SCOPES + 64,
+        )?;
         if names(&storage.root, 64)?
             .iter()
             .any(|name| name == "incarnation.json")
@@ -555,7 +573,7 @@ impl Journal {
                 scopes.entry(ScopeId(canonical_id(&name)?)).or_insert(false);
             }
         }
-        if scopes.len() > MAX_SCOPES {
+        if scopes.len() > super::storage::MAX_RETAINED_SCOPES {
             return Err(Error::msg("Custody scope limit exceeded"));
         }
         for (id, has_head) in scopes {
@@ -629,7 +647,7 @@ impl Journal {
     pub(super) fn open_scope(&mut self, storage: &Storage, id: ScopeId) -> Result<&Scope> {
         self.check_scope(id)?;
         if !self.scopes.contains_key(&id) {
-            if self.scopes.len() + self.quarantined.len() >= MAX_SCOPES {
+            if self.scopes.len() + self.quarantined.len() >= storage.limits.retained_scopes {
                 return Err(failure(
                     FailureKind::Capacity,
                     "Custody scope limit exceeded",
@@ -644,8 +662,7 @@ impl Journal {
                     format!("Custody scope creation uncertain: {error}"),
                 ));
             }
-            let dir = directory(&storage.scopes, &name, false, true)?;
-            self.scopes.insert(id, Scope::empty(id, dir));
+            self.scopes.insert(id, Scope::empty(id));
         }
         self.scope(id)
     }
@@ -669,6 +686,7 @@ impl Journal {
                 "Custody decision limit exceeded",
             ));
         }
+        let directory = directory(&storage.scopes, &id.to_string(), false, true)?;
         // Apply only in memory first. If either persistence barrier fails, no
         // reader or mutator may use this in-memory state ahead of recovery.
         scope.apply(&event, sequence)?;
@@ -686,11 +704,10 @@ impl Journal {
         } else {
             Install::Append
         };
-        let saved =
-            install(&scope.directory, &record_name(sequence), &record, mode).and_then(|hash| {
-                scope.save_head(storage, sequence, &hash)?;
-                Ok(hash)
-            });
+        let saved = install(&directory, &record_name(sequence), &record, mode).and_then(|hash| {
+            scope.save_head(storage, sequence, &hash)?;
+            Ok(hash)
+        });
         match saved {
             Ok(hash) => {
                 scope.sequence = sequence;

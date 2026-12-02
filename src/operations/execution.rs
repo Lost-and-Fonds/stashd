@@ -68,8 +68,10 @@ pub(super) async fn save_publication(assignment: AssignmentId, result: &str) -> 
     if changed > 0 {
         Assignment::query()
             .filter(Assignment::id.eq(assignment))
-            .filter(Assignment::ended_at.is_null())
-            .update_values(values! { ended_at: pg::clock(), cancel_requested_at: pg::null() })
+            .update_values(values! {
+                ended_at: pg::case(Assignment::ended_at.is_null(), pg::clock(), Assignment::ended_at)?,
+                cancel_requested_at: pg::null(),
+            })
             .await?;
     }
     Ok(())
@@ -402,7 +404,7 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> Resu
         let locked = lock_assignment(tx, assignment).await?;
         let completion = if locked.cancelling {
             // The unclosed Attempt may acknowledge cleanup after its lease expires.
-            if attempt.job_type() != crate::integration::ACQUISITION {
+            if !crate::integration::custody_backed(attempt.job_type()) {
                 settle_cancellation(assignment).await?;
             }
             Completion {

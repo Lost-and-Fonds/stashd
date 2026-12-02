@@ -114,23 +114,37 @@ pub(super) struct Received {
 
 impl HttpConfig {
     pub fn grant(&self, input: &Input, revision: &str, component: &str) -> Result<Option<Http>> {
-        let directory = self.root.as_deref().map(|root| {
-            if !root.is_absolute() {
-                return Err(Error::msg("Plugin HTTP grants directory must be absolute"));
-            }
-            let checked = root.canonicalize()?;
-            if RUNTIME_MOUNTS.iter().any(|mount| checked.starts_with(mount))
-                || checked.starts_with(&input.root) || input.root.starts_with(&checked)
-            {
-                return Err(Error::msg("Plugin HTTP grants directory overlaps sandbox files"));
-            }
-            let metadata = checked.metadata()?;
-            // SAFETY: geteuid has no arguments and does not access Rust memory.
-            if !metadata.is_dir() || metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
-                return Err(Error::msg("Plugin HTTP grants directory must be private to the Core service account"));
-            }
-            Ok(root.join(revision).join(component))
-        }).transpose()?;
+        let directory = self
+            .root
+            .as_deref()
+            .map(|root| {
+                if !root.is_absolute() {
+                    return Err(Error::msg("Plugin HTTP grants directory must be absolute"));
+                }
+                let checked = root.canonicalize()?;
+                if RUNTIME_MOUNTS
+                    .iter()
+                    .any(|mount| checked.starts_with(mount))
+                    || checked.starts_with(&input.root)
+                    || input.root.starts_with(&checked)
+                {
+                    return Err(Error::msg(
+                        "Plugin HTTP grants directory overlaps sandbox files",
+                    ));
+                }
+                let metadata = checked.metadata()?;
+                // SAFETY: geteuid has no arguments and does not access Rust memory.
+                if !metadata.is_dir()
+                    || metadata.mode() & 0o077 != 0
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                {
+                    return Err(Error::msg(
+                        "Plugin HTTP grants directory must be private to the Core service account",
+                    ));
+                }
+                Ok(root.join(revision).join(component))
+            })
+            .transpose()?;
         let policy = directory.as_deref().map(read_policy).transpose()?.flatten();
         let binding = policy
             .as_ref()

@@ -35,7 +35,26 @@ impl Vault {
             let label = String::from_utf8_lossy(name);
             let row = match label.as_ref() {
                 "." | ".." | "authority.lock" => continue,
-                "retained-legacy" => json!({"directory":label,"state":"retained_legacy"}),
+                "retained-legacy" => {
+                    let retained = confined_open(&journals, "retained-legacy", OFlags::DIRECTORY)?;
+                    for entry in Dir::read_from(&retained)? {
+                        let entry = entry?;
+                        let name = entry.file_name().to_string_lossy();
+                        if matches!(name.as_ref(), "." | "..") {
+                            continue;
+                        }
+                        let row = match self.audit_journal(&retained, &name, true) {
+                            Ok(row) => row,
+                            Err(error) => json!({
+                                "directory":format!("retained-legacy/{name}"),
+                                "state":"unverified","reason":error.to_string()
+                            }),
+                        };
+                        serde_json::to_writer(&mut report, &row)?;
+                        report.write_all(b"\n")?;
+                    }
+                    continue;
+                }
                 "first-publication" => {
                     let result = (|| {
                         let scratch = confined_open(&journals, label.as_ref(), OFlags::DIRECTORY)?;
@@ -58,7 +77,7 @@ impl Vault {
                 }
                 label => {
                     let audited = if is_bucket(label) {
-                        self.audit_journal(&journals, label)
+                        self.audit_journal(&journals, label, false)
                     } else {
                         Err(Error::msg("Unrecognized journal entry"))
                     };
@@ -79,7 +98,7 @@ impl Vault {
         Ok(file)
     }
 
-    fn audit_journal(&self, journals: &File, name: &str) -> Result<Value> {
+    fn audit_journal(&self, journals: &File, name: &str, retained: bool) -> Result<Value> {
         let directory = confined_open(journals, name, OFlags::DIRECTORY)?;
         let bytes = read_small(&directory, "candidate.json", MAX_JOURNAL)?;
         let id = decode::<Candidate>(&bytes)?.delta.id;
@@ -92,6 +111,11 @@ impl Vault {
         let planned = present(&directory, "plan.json")?;
         let complete = present(&directory, "complete.json")?;
         let authorized = present(&directory, "custody-release.json")?;
+        if retained && (planned || complete || authorized) {
+            return Err(Error::msg(
+                "Retained legacy seal has unexpected publication evidence",
+            ));
+        }
         if (complete && !planned) || (authorized && !complete) {
             return Err(Error::msg(
                 "Completion or release has missing predecessor evidence",
@@ -168,12 +192,31 @@ impl Vault {
                     };
                 }
             }
-        } else if self.verified_head(&item_id(&candidate.delta.uri)?)? != candidate.base {
+        } else if !retained
+            && self.verified_head(&item_id(&candidate.delta.uri)?)? != candidate.base
+        {
             return Err(Error::msg(
                 "Sealed candidate has a different Item predecessor",
             ));
         }
-        Ok(json!({"directory":name,"transaction_id":id,"state":state,"custody_files":copies}))
+        let metadata = &candidate.delta.metadata;
+        if !complete
+            && metadata.get(super::super::custody::CAPTURE_LINK).is_none()
+            && (metadata.get("stashd.filesystem.source").is_some()
+                || metadata.get("stashd.external.acquisition").is_some())
+        {
+            state = "ambiguous_legacy_acquisition";
+        }
+        let directory = if retained {
+            state = "retained_legacy";
+            format!("retained-legacy/{name}")
+        } else {
+            name.to_owned()
+        };
+        Ok(
+            json!({"directory":directory,"transaction_id":id,"state":state,"custody_files":copies,
+            "candidate_sha512":digest}),
+        )
     }
 }
 

@@ -4,6 +4,12 @@ Reference baseline: custody PR #2 at `a761631`. The repository rules are
 the `AGENTS.md` from main `4fab737`. This migration changes neither schema
 nor the custody authority, and keeps the existing SQL scheduling policy.
 
+The baseline figures and focused custody findings below describe the
+Operations conversion at that point. The acquisition conversion subsequently
+removed 11 SQL calls and one import and modeled five more tables. The current
+ledger is 56 calls, six imports, and 11 unmodeled tables; see the
+[cutover guide](acquisition-cutover.md) for the implemented custody controls.
+
 ## Framework audit and extension choice
 
 The published Laravel Rust, database and model-macro crates are pinned to

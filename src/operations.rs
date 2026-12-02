@@ -231,8 +231,12 @@ pub(crate) async fn request_custody_stop(assignment: AssignmentId) -> Result<()>
         lock_assignment(tx, assignment).await?;
         Assignment::query()
             .filter(Assignment::id.eq(assignment))
-            .filter(Assignment::ended_at.is_null())
             .filter(Assignment::cancel_requested_at.is_null())
+            .filter(!laravel::db::exists(
+                Demand::query()
+                    .filter(Demand::assignment_id.eq(assignment))
+                    .filter(Demand::result.is_not_null()),
+            ))
             .update_values(
                 values! { cancel_requested_at: pg::clock(), pause: Option::<Pause>::None },
             )
@@ -262,6 +266,15 @@ pub(crate) async fn record_custody_stop(assignment: AssignmentId) -> Result<()> 
             return Ok(());
         }
         // Stop is authoritative; any still-running Attempt closes separately.
+        Assignment::query().filter(Assignment::id.eq(assignment))
+            .filter(Assignment::cancel_requested_at.is_null())
+            .update_values(values! { cancel_requested_at: pg::clock(), pause: Option::<Pause>::None })
+            .await?;
+        Demand::query().filter(Demand::assignment_id.eq(assignment))
+            .filter(Demand::error.is_not_null())
+            .update_values(values! {
+                finished_at: pg::statement_clock(), cancelled_at: pg::statement_clock(), error: pg::null(),
+            }).await?;
         settle_cancellation(assignment).await
     })
     .await?;

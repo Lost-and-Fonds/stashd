@@ -181,11 +181,6 @@ struct PreparedCandidate {
     transactions: File,
 }
 
-pub(crate) struct PreparedCustody {
-    prepared: Box<PreparedCandidate>,
-    _authority: File,
-}
-
 impl Vault {
     /// Operator decision to retain a seal and allow a fresh capture. A plan
     /// requires case-by-case reconciliation because it can have physical effects.
@@ -338,6 +333,9 @@ impl Vault {
         metadata: Value,
         pins: Vec<Pin>,
     ) -> Result<Seal> {
+        if metadata.get(super::custody::CAPTURE_LINK).is_some() {
+            return Err(Error::msg("Reserved authority capture metadata"));
+        }
         let sources = sources
             .into_iter()
             .map(|(key, path)| Ok((key, Payload::acquire(&path)?)))
@@ -488,50 +486,7 @@ impl Vault {
         })
     }
 
-    pub(crate) fn stage_external_custody(
-        &self,
-        id: String,
-        uri: String,
-        binding: Value,
-        outcome: Value,
-        files: Vec<(File, Value)>,
-    ) -> Result<PreparedCustody> {
-        let mut sources = BTreeMap::new();
-        let mut artifacts = Vec::new();
-        for (index, (mut file, details)) in files.into_iter().enumerate() {
-            let key = format!("acquisition.{id}.{index}");
-            file.rewind()?;
-            let evidence = Evidence::measure(&mut file)?;
-            if details["size-bytes"].as_str() != Some(evidence.size.to_string().as_str()) {
-                return Err(Error::msg("Staged bytes differ from their canonical size"));
-            }
-            file.rewind()?;
-            sources.insert(key.clone(), Payload::Acquired { file, evidence });
-            artifacts.push(serde_json::json!({"asset_key":key,"descriptor":details}));
-        }
-        let metadata = serde_json::json!({
-            "stashd.external.acquisition": {"binding":binding,"outcome":outcome,"artifacts":artifacts},
-        });
-        let prepared = self.stage_candidate(id, uri, sources, metadata, Vec::new())?;
-        self.lock_custody(prepared)
-    }
-
-    fn lock_custody(&self, prepared: PreparedCandidate) -> Result<PreparedCustody> {
-        let authority = self.lock_publication()?;
-        Ok(PreparedCustody {
-            prepared: Box::new(prepared),
-            _authority: authority,
-        })
-    }
-
-    /// Caller must hold the current Operations fence for initial custody.
-    pub(crate) fn accept_custody(&self, custody: PreparedCustody) -> Result<()> {
-        self.accept_candidate(*custody.prepared)?;
-        Ok(())
-    }
-
-    /// A sealed acquisition no longer depends on the plugin or producer bytes.
-    pub(crate) fn recover_external_acquisition(
+    pub(crate) fn historical_external(
         &self,
         id: &str,
         uri: &str,
@@ -543,6 +498,14 @@ impl Vault {
         }
         let directory = self.journal_directory(id)?;
         let (candidate, _) = candidate_from(&directory, self, id)?;
+        if candidate
+            .delta
+            .metadata
+            .get(super::custody::CAPTURE_LINK)
+            .is_some()
+        {
+            return Ok(None);
+        }
         let provenance = &candidate.delta.metadata["stashd.external.acquisition"];
         if candidate.delta.uri != uri || &provenance["binding"] != binding {
             return Err(Error::msg(
@@ -555,8 +518,7 @@ impl Vault {
             (_, Some("partial")) => "partial",
             _ => return Err(Error::msg("Invalid sealed acquisition outcome")),
         };
-        let completion = self.recover_transaction(id)?;
-        self.release_transaction_custody(id)?;
+        let completion = verified_legacy_completion(self, &directory, id)?;
         Ok(Some(serde_json::json!({
             "status":status,"transaction_id":id,"item":completion.item,
         })))
@@ -566,36 +528,36 @@ impl Vault {
     /// versions bound to this transaction. Refuse missing or contradictory
     /// intent without promoting, replacing, or deleting evidence.
     pub fn recover_transaction(&self, id: &str) -> Result<Completion> {
+        let publication = self.publication()?;
         let directory = self.journal_directory(id)?;
-        self.contain_legacy_filesystem(&directory, id)?;
-        recover(&self.publication()?, id, &directory)
+        self.require_manual_transaction(&directory, id)?;
+        recover(&publication, id, &directory)
     }
 
     /// Release only candidate-owned copies after verifying the committed vault
     /// and persisting an immutable authorization. Replays can finish an
     /// interrupted release without requiring already removed copies.
     pub fn release_transaction_custody(&self, id: &str) -> Result<Completion> {
+        let publication = self.durable_publication()?;
         let directory = self.journal_directory(id)?;
-        self.contain_legacy_filesystem(&directory, id)?;
-        let publication = self.publication()?;
-        self.release_under_lock(&publication, id, &directory)
+        self.require_manual_transaction(&directory, id)?;
+        let released = self.release_under_lock(&publication, id, &directory)?;
+        publication.sync()?;
+        Ok(released)
     }
 
-    fn contain_legacy_filesystem(&self, directory: &File, id: &str) -> Result<()> {
+    fn require_manual_transaction(&self, directory: &File, id: &str) -> Result<()> {
         let (candidate, _) = candidate_from(directory, self, id)?;
-        if candidate
-            .delta
-            .metadata
-            .get("stashd.filesystem.source")
-            .is_some()
-            && candidate
-                .delta
-                .metadata
-                .get(super::custody::CAPTURE_LINK)
-                .is_none()
-            && !present(directory, "complete.json")?
+        let metadata = &candidate.delta.metadata;
+        if metadata.get(super::custody::CAPTURE_LINK).is_some() {
+            return Err(Error::msg(
+                "Acquisition publication and release must go through Vault custody",
+            ));
+        }
+        if metadata.get("stashd.filesystem.source").is_some()
+            || metadata.get("stashd.external.acquisition").is_some()
         {
-            return Err(ambiguous(id));
+            verified_legacy_completion(self, directory, id)?;
         }
         Ok(())
     }
@@ -632,6 +594,7 @@ impl Vault {
             }
         }
         if !authorized {
+            publication.sync()?;
             save_evidence(directory, "custody-release.json", &release)?;
         }
         publication.sync()?;
@@ -651,9 +614,8 @@ impl Vault {
         Ok(confined_open(&self.root, &path, OFlags::DIRECTORY)?)
     }
 
-    pub(super) fn recover_filesystem_journals(
+    pub(super) fn verify_filesystem_journals(
         &self,
-        publication: &Publication<'_>,
         input: &str,
         valid_path: fn(&str) -> bool,
     ) -> Result<BTreeMap<String, String>> {
@@ -708,9 +670,7 @@ impl Vault {
         }
         for id in relevant {
             let directory = self.journal_directory(&id)?;
-            self.contain_legacy_filesystem(&directory, &id)?;
-            recover(publication, &id, &directory)?;
-            self.release_under_lock(publication, &id, &directory)?;
+            verified_legacy_completion(self, &directory, &id)?;
         }
         Ok(claims)
     }
@@ -1017,7 +977,7 @@ fn validate_metadata_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn compatible_metadata(value: &mut Value) -> Result<()> {
+pub(super) fn compatible_metadata(value: &mut Value) -> Result<()> {
     match value {
         Value::Object(fields) => {
             for (_, value) in fields.iter_mut() {
@@ -1204,7 +1164,7 @@ fn verify_item_record(
     Ok(())
 }
 
-fn verify_pin(vault: &Vault, uri: &str, pin: &Pin) -> Result<()> {
+pub(super) fn verify_pin(vault: &Vault, uri: &str, pin: &Pin) -> Result<()> {
     if vault.read_asset(&pin.object_id, pin.version)?.item_uri != uri {
         return Err(Error::msg("Pinned Asset belongs to a different Item"));
     }

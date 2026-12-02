@@ -11,7 +11,9 @@ import ssl
 import tempfile
 from threading import Thread
 
-from acceptance import PROJECT, application, cli, database, reply, run, snapshot
+import acceptance
+from acceptance import PROJECT, cli, database, reply, run, snapshot
+from custody_acceptance import Vault
 from discovery_acceptance import pages
 from plugin_acceptance import reject
 from publication_acceptance import object_path, physical
@@ -51,13 +53,14 @@ def listener(handler, tls=None):
             thread.join()
 
 
-def proof(workspace, db, sql):
+def proof(workspace, authority, sql):
     network, trap = [], []
     rate_acquisition = False
-    store, vault, grants, package = [workspace / name for name in ("store", "vault", "grants", "peer")]
-    for directory in (store, vault, grants, package):
+    vault = authority.root
+    store, grants, package = [workspace / name for name in ("store", "grants", "peer")]
+    for directory in (store, grants, package):
         directory.mkdir(mode=0o700)
-    env = {**application(vault, db), "STASHD_PLUGIN_ROOT": str(store),
+    env = {**authority.env, "STASHD_PLUGIN_ROOT": str(store),
            "STASHD_PLUGIN_HTTP_GRANTS": str(grants)}
     entry = package / "http_peer.php"
     shutil.copyfile(PROJECT / "tests/fixtures/http_peer.php", entry)
@@ -70,7 +73,8 @@ def proof(workspace, db, sql):
             "session": {"label": "Bearer session", "required": True}}}, "other": component},
     }))
     cli(env, "migrate", "--force")
-    reply(env, "vault:init")
+    def archive_snapshot():
+        return {key: value for key, value in snapshot(vault).items() if "stashd-custody" not in str(key)}
     revision = reply(env, "plugin:install", str(package))["revision"]
     grant = grants / revision / "input"
     grant.mkdir(parents=True)
@@ -196,10 +200,10 @@ def proof(workspace, db, sql):
         physical(vault, asset["object_id"], "v1")
         assert (object_path(vault, asset["object_id"]) / "v1/content/data.bin").read_bytes() == DATA
         assert "fixture-reference" not in item_file.read_text() and initial not in item_file.read_text()
-        before = snapshot(vault)
+        before = archive_snapshot()
         refused = staged("consumed")
         row, = pages(env, "input:acquisitions", refused)
-        assert row["error"] == "Unknown or dropped staging resource" and snapshot(vault) == before
+        assert row["error"] == "Unknown or dropped staging resource" and archive_snapshot() == before
         assert [path for _, path, _, _ in network[8:]] == ["/data", "/data", "/data", "/upload"] * 2
         observed = [headers for method, _, headers, _ in network if method == "PROPFIND"]
         assert len(observed) == 2 and all(
@@ -226,10 +230,10 @@ def proof(workspace, db, sql):
         requests = [first, *nearby, independent]
         jobs = {run_id: reply(env, "input:acquire", run_id)["assignment_id"] for run_id in requests}
         preceding = len(network)
-        before = snapshot(vault)
+        before = archive_snapshot()
         rate_acquisition = True
         assert reply(env, "operations:work")["assignment_id"] == jobs[first]
-        assert len(network) == preceding + 1 and snapshot(vault) == before
+        assert len(network) == preceding + 1 and archive_snapshot() == before
         assert sql(f"""
             SELECT origin='{origin}' AND blocked_until BETWEEN clock_timestamp()+interval '55 seconds'
              AND clock_timestamp()+interval '61 seconds' FROM provider_cooldowns
@@ -274,6 +278,11 @@ def proof(workspace, db, sql):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="plugin-http-", dir=PROJECT / ".local") as folder:
-        with database() as (url, sql):
-            proof(Path(folder), url, sql)
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fault_binary", type=Path)
+    acceptance.BIN = parser.parse_args().fault_binary.resolve()
+    with tempfile.TemporaryDirectory(prefix="plugin-http-", dir=PROJECT / ".local") as folder, database() as (url, sql):
+        authority = Vault(Path(folder) / "vault", acceptance.BIN, url)
+        with authority.authority():
+            proof(Path(folder), authority, sql)

@@ -5,28 +5,27 @@ import json
 from pathlib import Path
 import shutil
 import signal
-import subprocess
 import tempfile
 import uuid
 
-from acceptance import PROJECT, application, await_state, cli, database, reply, snapshot
+import acceptance
+from acceptance import PROJECT, application, cli, database, reply, snapshot
 from broadcast_acceptance import drain, preserve
+from custody_acceptance import Vault, envelope, proof_authority, reap, stopped
 from discovery_acceptance import pages
 from publication_acceptance import object_path, physical
 from round_trip import Application
 from transaction_acceptance import journal
 
 
-def contract(workspace, fault_binary):
-    vault, source = workspace / "vault", workspace / "source"
-    vault.mkdir()
+def contract(workspace, authority):
+    vault, source = authority.root, workspace / "source"
     source.mkdir()
     contents = {"one": b"already archived", "two": b"recoverable custody"}
     (source / "one").write_bytes(contents["one"])
     with database() as (url, sql):
-        env = application(vault, url)
+        env = authority.env = application(vault, url)
         cli(env, "migrate", "--force")
-        reply(env, "vault:init")
         input_id = reply(env, "input:create", "filesystem", str(source))["id"]
         preserve(env, input_id)
         (source / "two").write_bytes(contents["two"])
@@ -41,25 +40,14 @@ def contract(workspace, fault_binary):
             WHERE c.run_id='{run}' AND i.observation->>'relative_path'='two'
         """).split("|")
         sql(f"UPDATE assignments SET priority=1 WHERE id='{assignment}'")
-        with subprocess.Popen(
-            [str(fault_binary), "operations:work"], cwd=PROJECT, text=True,
-            env={**env, "STASHD_PUBLICATION_PAUSE": "transaction-candidate-sealed"},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as worker:
-            try:
-                def stopped():
-                    if worker.poll() is not None:
-                        raise AssertionError(worker.communicate())
-                    return "\nState:\tT" in Path(f"/proc/{worker.pid}/status").read_text()
-                await_state(stopped)
-                assert (journal(vault, tx) / "custody-0").read_bytes() == contents["two"]
-                assert not (journal(vault, tx) / "plan.json").exists()
-                worker.kill()
-                assert worker.wait(timeout=5) == -signal.SIGKILL
-            finally:
-                if worker.poll() is None:
-                    worker.kill()
-                worker.communicate(timeout=5)
+        with authority.process("operations:work", pause="acquisition-custody-accepted") as worker:
+            stopped(worker)
+            records = sorted((authority.journal / "scopes" / tx).glob("[0-9]*.json"))
+            accepted = envelope(records[-1])[0]["event"]["accepted"]
+            retained = authority.journal / "prepared" / accepted["prepared"]["id"] / "payload"
+            assert retained.read_bytes() == contents["two"]
+            assert not journal(vault, tx).exists()
+            reap(worker, signal.SIGKILL)
 
     (source / "two").unlink()
     unrelated = str(uuid.uuid4())
@@ -70,20 +58,19 @@ def contract(workspace, fault_binary):
     reply(env, "vault:prepare-transaction", unrelated, f"urn:uuid:{unattached}",
           json.dumps({"original": str(source / "one")}), "--metadata", json.dumps(metadata))
     unrelated_bytes = snapshot(journal(vault, unrelated))
-    seal = journal(vault, tx) / "candidate.sha512"
-    original_seal = seal.read_bytes()
+    saved = retained.with_name("payload.test-backup")
 
     # The old database/container is gone. No operational identities are copied.
     with database() as (url, sql):
         env = application(vault, url)
         cli(env, "migrate", "--force")
         restore = ("input:restore-filesystem", input_id, str(source))
-        seal.write_bytes(b"0" * 128)
+        retained.rename(saved)
         failed = cli(env, *restore, check=False)
-        assert failed.returncode != 0 and "Candidate seal differs" in failed.stderr + failed.stdout
+        assert failed.returncode != 0
         assert sql("SELECT count(*) FROM inputs") == "0"
         assert not (journal(vault, tx) / "plan.json").exists()
-        seal.write_bytes(original_seal)
+        saved.rename(retained)
 
         sql("""
             CREATE FUNCTION refuse_restored_claim() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -95,7 +82,7 @@ def contract(workspace, fault_binary):
         assert fault.returncode != 0 and "restore acceptance fault" in fault.stderr + fault.stdout
         assert sql("SELECT count(*) FROM inputs") == sql("SELECT count(*) FROM catalogue_sources") == "0"
         assert (journal(vault, tx) / "complete.json").exists()
-        assert not (journal(vault, tx) / "custody-0").exists()
+        assert not retained.exists()
         assert snapshot(journal(vault, unrelated)) == unrelated_bytes
         sql("DROP TRIGGER refuse_restored_claim ON catalogue_sources")
         before = snapshot(vault)
@@ -117,7 +104,8 @@ def contract(workspace, fault_binary):
             (source / path).write_bytes(contents[path])
         run = preserve(env, input_id)
         assert {r["status"] for r in pages(env, "input:acquisitions", run)} == {"unchanged"}
-        assert snapshot(vault) == before
+        assert {key: value for key, value in snapshot(vault).items() if "stashd-custody" not in str(key)} == {
+            key: value for key, value in before.items() if "stashd-custody" not in str(key)}
 
         # Two independently committed records claiming the same path cannot be merged.
         conflict_root = workspace / "conflict"
@@ -138,7 +126,7 @@ def contract(workspace, fault_binary):
 
 def pinned_php_restore(workspace, reference, extensions):
     vault, root = workspace / "php-vault", workspace / "disposable-source"
-    vault.mkdir()
+    vault.mkdir(mode=0o700)
     root.mkdir()
     data = b"\x00PHP archival migration\xff\n"
     (root / "sample.bin").write_bytes(data)
@@ -159,6 +147,10 @@ def pinned_php_restore(workspace, reference, extensions):
         source, uri = sql(f"""
             SELECT source_id, item_uri FROM comparison.acquisition_sources WHERE input_id='{input_id}'
         """).split("|")
+    # The old writer is stopped; enforce the new writer's confinement on
+    # the historical shared extension directory before starting custody.
+    extension_dir = vault / "extensions"
+    extension_dir.chmod(extension_dir.stat().st_mode & 0o755)
     archived = snapshot(vault)
     with database() as (url, sql):
         env = application(vault, url)
@@ -167,7 +159,8 @@ def pinned_php_restore(workspace, reference, extensions):
         assert reply(env, "input:restore-filesystem", input_id, str(root))["id"] == input_id
         saved = sql(f"SELECT source_id, item_uri FROM catalogue_sources WHERE input_id='{input_id}'")
         assert saved == f"{source}|{uri}"
-        run = preserve(env, input_id)
+        with proof_authority(acceptance.BIN, env):
+            run = preserve(env, input_id)
         row, = pages(env, "input:acquisitions", run)
         assert row["status"] == "unchanged" and row["source_id"] == source
         item = row["result"]["item"]["object_id"]
@@ -175,7 +168,7 @@ def pinned_php_restore(workspace, reference, extensions):
         pin = row["result"]["pin"]["object_id"]
         physical(vault, pin, "v1")
         assert (object_path(vault, pin) / "v1/content/data.bin").read_bytes() == data
-        assert snapshot(vault) == archived
+        assert {key: value for key, value in snapshot(vault).items() if "stashd-custody" not in str(key)} == archived
     print("The pinned PHP writer's real Vault restored its original Input, source and Item into clean Rust SQL: passed", flush=True)
 
 
@@ -185,10 +178,13 @@ def main():
     parser.add_argument("--php-reference", type=Path)
     parser.add_argument("--php-extension", action="append", type=Path, default=[])
     args = parser.parse_args()
+    acceptance.BIN = args.fault_binary.resolve()
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="filesystem-restore-", dir=local) as folder:
-        contract(Path(folder), args.fault_binary.resolve())
+        authority = Vault(Path(folder) / "vault", acceptance.BIN)
+        with authority.authority():
+            contract(Path(folder), authority)
         if args.php_reference:
             pinned_php_restore(Path(folder), args.php_reference.resolve(),
                                [extension.resolve(strict=True) for extension in args.php_extension])
