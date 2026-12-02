@@ -106,6 +106,13 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   rejected. A deferred SQL trigger rolled back configuration and source claims
   together; retry recovered both exact original URIs without changing the Vault.
   Reproduce with `python3 -B tests/filesystem_restore_acceptance.py .local/stashd-core-fault`.
+- 2026-12-02: observed an anonymous destination inode in the real stopped
+  Broadcast worker while no final file existed. Tested SIGKILL after staging
+  and, separately, a successor claiming while the stale process remained alive.
+  After resumption the stale Attempt failed its fence; the successor alone
+  accepted the complete output. The test also repeats the earlier post-link,
+  pre-report fault and confirms unchanged output inode identity.
+  Reproduce with `python3 -B tests/broadcast_acceptance.py --fault-binary .local/stashd-core-fault`.
 
 ## Reproduce the preservation checks
 

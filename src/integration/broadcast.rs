@@ -2,6 +2,7 @@ mod destination;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use laravel::db::{self, query};
 use laravel::{Error, Result, task};
@@ -122,6 +123,17 @@ pub async fn build(attempt: &Attempt, vault_root: PathBuf) -> Result<Value> {
         Ok((Arc::new(vault), Arc::new(Destination::open(output)?)))
     })
     .await?;
+    let mut renew = tokio::time::interval(operations::ATTEMPT_LEASE / 3);
+    let deadline = tokio::time::Instant::now() + operations::ATTEMPT_LEASE;
+    while !output.try_lock()? {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+            _ = renew.tick() => operations::renew(attempt, operations::ATTEMPT_LEASE).await?,
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(Error::msg("Broadcast destination remained busy"));
+            }
+        }
+    }
     operations::checkpoint(attempt, async |tx| {
         query!(
             tx,

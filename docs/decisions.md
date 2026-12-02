@@ -177,8 +177,9 @@ results and never grant access to the producer's source path. The bounded
 plan validates archived provenance and pins and indexes folded file/directory
 prefixes in PostgreSQL before writing output. Validated Vault file descriptors
 supply the bytes. A destination-directory `flock` prevents overlapping builds
-by cooperating local workers. Existing paths are checked for case aliases,
-symlinks, type, and matching byte evidence.
+by cooperating local workers. A successor can wait for the prior process to
+release that lock, with lease renewal and a bounded wait. Existing paths are
+checked for case aliases, symlinks, type, and matching byte evidence.
 
 Copy to an `O_TMPFILE` inode in the final parent filesystem; verify it, then
 publish with a non-replacing `linkat` from its process descriptor. This links

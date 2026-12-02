@@ -30,8 +30,15 @@ impl Destination {
                 .ok_or_else(|| Error::msg("Broadcast root must be UTF-8"))?;
             directory = child_directory(&directory, name, true)?;
         }
-        flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
         Ok(Self { path, directory })
+    }
+
+    pub fn try_lock(&self) -> Result<bool> {
+        match flock(&self.directory, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn check_root(&self) -> Result<()> {

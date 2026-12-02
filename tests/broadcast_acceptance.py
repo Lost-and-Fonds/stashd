@@ -1,8 +1,10 @@
 """Verify frozen historical Broadcast, lost report recovery, and no overwrite."""
 
-import json
+import argparse
 from pathlib import Path
 import shutil
+import signal
+import subprocess
 import tempfile
 
 from acceptance import PROJECT, application, await_state, child, cli, database, reply, snapshot
@@ -25,7 +27,7 @@ def preserve(env, input_id):
             return run
 
 
-def contract(workspace, url, sql):
+def contract(workspace, url, sql, fault_binary):
     vault, source, output = [workspace / name for name in ("vault", "source", "output")]
     vault.mkdir()
     source.mkdir()
@@ -104,13 +106,68 @@ def contract(workspace, url, sql):
     assert (output / "zero").is_symlink() and outside.read_bytes() == b"unchanged"
     print("Vault-only frozen historical Broadcast, post-link worker kill, exact bytes, inode retention and confinement: passed", flush=True)
 
+    if fault_binary:
+        files["nested/λ"] = b"later"
+        for mode in ("kill", "takeover"):
+            stage_boundary(env, sql, stash, workspace / mode, files, fault_binary, mode)
+            assert snapshot(vault) == archive
+        print("Anonymous staging leaves no partial file; a live stale worker cannot publish or close its successor's Attempt", flush=True)
+
+
+def stage_boundary(env, sql, stash, output, files, fault_binary, mode):
+    broadcast = reply(env, "broadcast:create", "filesystem", str(output))["id"]
+    selection = reply(env, "stash:broadcast:select", stash, broadcast)["id"]
+    assignment = reply(env, "broadcast:build", selection)["assignment_id"]
+    attempts = f"SELECT t.outcome FROM attempts t JOIN demands d ON d.id=t.demand_id WHERE d.assignment_id='{assignment}' ORDER BY t.id"
+    with subprocess.Popen(
+        [str(fault_binary), "operations:work"], cwd=PROJECT, text=True,
+        env={**env, "STASHD_PUBLICATION_PAUSE": "broadcast-staged"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as stale:
+        try:
+            def stopped():
+                if stale.poll() is not None:
+                    raise AssertionError(stale.communicate())
+                return "\nState:\tT" in Path(f"/proc/{stale.pid}/status").read_text()
+            await_state(stopped)
+            assert not any(path.is_file() for path in output.rglob("*"))
+            links = [str(fd.readlink()) for fd in Path(f"/proc/{stale.pid}/fd").iterdir()]
+            assert any("(deleted)" in link and str(output) in link for link in links)
+            assert reply(env, "broadcast:publication", selection)["items"] == []
+            if mode == "kill":
+                stale.kill()
+                assert stale.wait(timeout=5) == -signal.SIGKILL
+            sql(f"""
+                UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second'
+                WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{assignment}')
+            """)
+            with child(env, "operations:work") as successor:
+                if mode == "takeover":
+                    await_state(lambda: sql(attempts) == "interrupted")
+                    assert stale.poll() is successor.poll() is None
+                    assert not any(path.is_file() for path in output.rglob("*"))
+                    stale.send_signal(signal.SIGCONT)
+                    stdout, stderr = stale.communicate(timeout=8)
+                    assert stale.returncode != 0 and "Attempt no longer has publication authority" in stdout + stderr
+                assert successor.wait(timeout=15) == 0, successor.communicate()
+        finally:
+            if stale.poll() is None:
+                stale.kill()
+            stale.communicate(timeout=5)
+    assert sql(attempts).splitlines() == ["interrupted", "succeeded"]
+    assert reply(env, "operations:status", assignment)["state"] == "completed"
+    assert {str(p.relative_to(output)): p.read_bytes() for p in output.rglob("*") if p.is_file()} == files
+
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fault-binary", type=Path)
+    args = parser.parse_args()
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="broadcast-", dir=local) as folder:
         with database() as (url, sql):
-            contract(Path(folder), url, sql)
+            contract(Path(folder), url, sql, args.fault_binary.resolve() if args.fault_binary else None)
 
 
 if __name__ == "__main__":
