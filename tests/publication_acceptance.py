@@ -1,6 +1,7 @@
 """Cross-check single-Object Stashd writes and crash boundaries using two Core implementations."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -127,7 +128,8 @@ def interop(workspace, php_core, existing):
     print("PHP↔Rust publication, identity preimages, history, verified pins and rejection checks: passed", flush=True)
 
 
-def kill_at(fault_binary, env, command, point):
+@contextmanager
+def stopped_at(fault_binary, env, command, point):
     with subprocess.Popen(
         [str(fault_binary), *command], cwd=PROJECT, env={**env, "STASHD_PUBLICATION_PAUSE": point},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -140,12 +142,17 @@ def kill_at(fault_binary, env, command, point):
         try:
             await_state(stopped)
             assert process.poll() is None
-            process.kill()
-            assert process.wait(timeout=5) == -signal.SIGKILL
+            yield process
         finally:
             if process.poll() is None:
                 process.kill()
             process.communicate(timeout=5)
+
+
+def kill_at(fault_binary, env, command, point):
+    with stopped_at(fault_binary, env, command, point) as process:
+        process.kill()
+        assert process.wait(timeout=5) == -signal.SIGKILL
 
 
 def first_publication_contract(workspace, php_core, fault_binary):

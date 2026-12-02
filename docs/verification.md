@@ -205,6 +205,31 @@ a live loopback listener independently observe behavior. The PID observations
 are scoped to a uniquely named temporary fixture. No use of installed production
 plugins, global Composer configuration, or existing Vaults is necessary.
 
+After building the fault binary as above, run:
+
+```sh
+python3 -B tests/external_acquisition_acceptance.py \
+  .local/sdk-proof/fixture .local/php-reference .local/stashd-core-fault
+```
+
+The unchanged published PHP SDK writes the exact four bytes
+`00 ff 80 41`. The fixture takes the pinned revision offline while a different
+one is installed, then kills the real worker during a later seal. Independent
+checks read the candidate checksum and custody bytes before removing plugin
+access. A fresh worker finishes the same journal; PHP reads the resulting
+Item and Asset, and Python hashes the inventories and payload.
+
+An independent wire peer exercises a valid large write, bounded 4096-byte
+read responses, sticky EOF, descriptor mismatch and fabricated, duplicated
+or dropped resources. Invalid successes and plugin errors leave Vault bytes
+unchanged. Complete and partial outcomes with no artifacts publish
+distinguishable Item histories, and partial evidence with a raw NUL survives
+PHP and Rust readers. Two live workers also reach private preparation for
+one transaction. Only the successor can seal it. A temporary build that
+bypassed the custody fence failed the physical absence assertion, even
+though the stale worker still failed the SQL result fence. The source was
+restored and the normal build passed.
+
 ## Measured Filesystem round trip
 
 2026-12-02, local debug builds on isolated PostgreSQL 18.7. Every size passed:

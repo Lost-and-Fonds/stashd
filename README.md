@@ -52,7 +52,7 @@ Commands implemented so far:
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
 - `input:restore-filesystem <original-input-id> <confirmed-absolute-root>` restores a known Input and its verified source associations in a replacement database. Run it with the old application stopped and the original Vault configured, before starting discovery in the replacement database.
 - `input:create-external <plugin> <revision> <component> <reference>` resolves a source against one installed package. `input:discover <id> --intent refresh` uses the last exhaustive baseline for an external Input.
-- `input:acquire <run-id>` refills at most 100 outstanding per-file Assignments. `input:admission <run-id>` reads settlement counts and `input:acquisitions <run-id> [after]` pages through the saved outcomes.
+- `input:acquire <run-id>` refills at most 100 outstanding acquisitions for a completed Filesystem or external Discovery Run. `input:admission <run-id>` reads settlement and partial counts; `input:acquisitions <run-id> [after]` pages through the saved outcomes. External acquisition currently grants local staging only.
 - `stash:create`, `stash:input:attach` and `stash:items` manage and page through discovered membership.
 - `broadcast:create filesystem <absolute-root>` configures a destination. `stash:broadcast:select <stash> <broadcast>` freezes preserved Item versions. `broadcast:build` admits the selection and `broadcast:publication` shows completed reports.
 

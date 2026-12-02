@@ -16,7 +16,7 @@ use crate::plugins::{
 use super::{Batch, Intent, encode_observations, save_batch};
 
 pub const EXTERNAL_DISCOVERY: &str = "integration.external-discovery.v1";
-const DEADLINE: Duration = Duration::from_secs(20);
+pub(super) const DEADLINE: Duration = Duration::from_secs(20);
 
 pub async fn configure_external(
     store: PathBuf,
@@ -79,11 +79,11 @@ pub async fn configure_external(
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Job {
-    run: String,
-    input: String,
-    plugin: String,
-    revision: String,
-    component: String,
+    pub(super) run: String,
+    pub(super) input: String,
+    pub(super) plugin: String,
+    pub(super) revision: String,
+    pub(super) component: String,
     resolved: String,
     intent: Intent,
     refresh: Option<String>,
@@ -151,6 +151,7 @@ pub async fn discover_external(
             expected,
             terminal: false,
         },
+        None,
     )
     .await;
     // A terminal commit is authoritative even if the peer or its acknowledgement
@@ -173,19 +174,23 @@ pub async fn discover_external(
         ));
     }
     let result = result?;
-    if let Some(tag) = result["result"]["error"]["tag"].as_str() {
-        let reason = format!("External discovery returned {tag}");
-        return Ok(
-            if result["result"]["error"]["value"]["retryable"].as_bool() == Some(true) {
-                Outcome::Retryable(reason)
-            } else {
-                Outcome::Failed(reason)
-            },
-        );
+    if let Some(failure) = invocation_failure(&result, "discovery") {
+        return Ok(failure);
     }
     Err(Error::msg(
         "External discovery ended without accepted terminal coverage",
     ))
+}
+
+pub(super) fn invocation_failure(result: &Value, lifecycle: &str) -> Option<Outcome<Value>> {
+    let error = &result["result"]["error"];
+    let tag = error["tag"].as_str()?;
+    let reason = format!("External {lifecycle} returned {tag}");
+    Some(if error["value"]["retryable"].as_bool() == Some(true) {
+        Outcome::Retryable(reason)
+    } else {
+        Outcome::Failed(reason)
+    })
 }
 
 struct Session<'a> {

@@ -24,7 +24,7 @@ function need(bool $value): void
 }
 
 send(['protocol' => 1, 'kind' => 'request', 'id' => 'hello', 'method' => 'hello',
-    'params' => ['min' => 1, 'max' => 1, 'max-frame-bytes' => 1048576]]);
+     'params' => ['min' => 1, 'max' => 1, 'max-frame-bytes' => 4096]]);
 receive();
 $call = receive();
 $params = $call['params'];
@@ -43,6 +43,7 @@ switch ($call['method']) {
             'estimated-item-count' => null, 'size-bytes' => null, 'size-estimated' => false, 'metadata' => []]]);
         exit;
     case 'stashd:plugin/input-plugin.discover':
+    case 'stashd:plugin/input-plugin.acquire':
         break;
     default:
         exit(2);
@@ -52,12 +53,73 @@ $message = function (string $method, array $params) use ($header): array {
     static $id = 0;
     ++$id;
     send($header + ['kind' => 'request', 'id' => (string) $id, 'method' => 'stashd:plugin/' . $method,
-        'params' => $params]);
+         'params' => (object) $params]);
     $response = receive();
     need($response['invocation'] === $header['invocation'] && $response['id'] === (string) $id);
     return $response;
 };
 $variant = fn (string $tag, mixed $value) => ['tag' => $tag, 'value' => $value];
+if ($call['method'] === 'stashd:plugin/input-plugin.acquire') {
+    $mode = $params['item']['id'];
+    need($params['item']['reference'] === "acquisition\0" && $params['options'] === ['options' => [], 'credentials' => []]);
+    $io = fn (string $method, array $args) => $message("io-host.$method", $args)['result'];
+    $drop = fn (array $resource) => $message('rpc.resource-drop', ['resource' => $resource])['result'];
+    $area = $io('open-staging-area', []);
+    $evidence = [['schema' => 'fixture', 'json' => '{"captured":false}']];
+    $writer = $io('staging-area.create', ['self' => $area, 'media-type' => 'application/octet-stream',
+        'metadata' => $evidence])['ok'];
+    need($io('staged-writer.write', ['self' => $writer, 'bytes' => [0, 255, 128, 65]]) === ['ok' => null]);
+    if ($mode === 'acq-large') {
+        need($io('staged-writer.write', ['self' => $writer, 'bytes' => array_fill(0, 200000, 255)]) === ['ok' => null]);
+    }
+    $receipt = $io('staged-writer.finish', ['self' => $writer])['ok'];
+    need($receipt['size-bytes'] === ($mode === 'acq-large' ? '200004' : '4'));
+    need($io('staged-writer.finish', ['self' => $writer])['error']['tag'] === 'failed');
+    need($io('staged-writer.write', ['self' => $writer, 'bytes' => [1]])['error']['tag'] === 'failed');
+    need($drop($writer) === null);
+    if ($mode === 'acq-dropped') {
+        $io('staged-writer.finish', ['self' => $writer]);
+        exit(3);
+    }
+    $open = fn (array $artifact, string $offset, ?string $length) => $io(
+        'open-staged-artifact', ['artifact' => $artifact, 'offset' => $offset, 'length' => $length],
+    );
+    need($open(array_replace($receipt, ['reference' => 'unknown']), '99', null) === ['error' => 'missing']);
+    need($open(array_replace($receipt, ['media-type' => null]), '99', null) === ['error' => 'denied']);
+    need($open($receipt, '999999', null) === ['error' => 'denied']);
+    $range = $open($receipt, '1', '2')['ok'];
+    need($io('byte-stream.read', ['self' => $range]) === ['ok' => [255, 128]]);
+    need($io('byte-stream.read', ['self' => $range]) === ['ok' => null]);
+    need($io('byte-stream.read', ['self' => $range]) === ['ok' => null]);
+    need($drop($range) === null);
+    $range = $open($receipt, '3', '18446744073709551615')['ok'];
+    $expected = $mode === 'acq-large' ? 200001 : 1;
+    $read = 0;
+    do {
+        $chunk = $io('byte-stream.read', ['self' => $range])['ok'];
+        if ($chunk !== null) {
+            need(count($chunk) > 0 && $chunk[0] === ($read === 0 ? 65 : 255));
+            $read += count($chunk);
+        }
+    } while ($chunk !== null);
+    need($read === $expected);
+    need($drop($range) === null && $drop($area) === null);
+    $partial = $variant('partial', [['disposition' => 'unknown',
+        'diagnostic' => ['message' => "Known gap\0", 'evidence' => $evidence]]]);
+    $result = match ($mode) {
+        'acq-forged' => ['ok' => ['artifacts' => [array_replace($receipt, ['size-bytes' => '1'])], 'outcome' => 'complete']],
+        'acq-unknown' => ['ok' => ['artifacts' => [$receipt, array_replace($receipt, ['reference' => 'unknown'])], 'outcome' => 'complete']],
+        'acq-duplicate' => ['ok' => ['artifacts' => [$receipt, $receipt], 'outcome' => 'complete']],
+        'acq-empty-deficiencies' => ['ok' => ['artifacts' => [$receipt], 'outcome' => $variant('partial', [])]],
+        'acq-error' => ['error' => $variant('failed', ['retryable' => false, 'message' => 'Staged bytes not returned'])],
+        'acq-partial' => ['ok' => ['artifacts' => [$receipt], 'outcome' => $partial]],
+        'acq-partial-empty' => ['ok' => ['artifacts' => [], 'outcome' => $partial]],
+        'acq-complete-empty' => ['ok' => ['artifacts' => [], 'outcome' => 'complete']],
+        default => ['ok' => ['artifacts' => [$receipt], 'outcome' => 'complete']],
+    };
+    $reply($result);
+    exit;
+}
 $commit = fn (array $items, array $progress) => $message(
     'input-host.commit-discovery-batch', ['batch' => ['items' => $items, 'progress' => $progress]],
 )['result'];
@@ -78,6 +140,9 @@ if ($mode === 'over-limit') {
     send($header + ['kind' => 'request', 'id' => 'terminal', 'method' => 'stashd:plugin/input-host.commit-discovery-batch',
         'params' => ['batch' => ['items' => [$item], 'progress' => $finish($variant('exhaustive', null))]]]);
     exit; // No process remains to receive the acknowledgment.
+} elseif (str_starts_with($mode, 'acq-')) {
+    $row = array_replace($item, ['id' => $mode, 'reference' => "acquisition\0"]);
+    need($commit([$row], $finish($variant('exhaustive', null))) === ['ok' => null]);
 } elseif ($mode === 'distinct-work' || $mode === 'independent-work') {
     need($request['refresh-state'] === null);
     $intent = $request['intent'];

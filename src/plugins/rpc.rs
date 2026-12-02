@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use laravel::{Error, Result, task};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -14,6 +14,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
 use super::packages::{Input, Packages};
+use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
 
 const HELLO_LIMIT: u32 = 4096;
@@ -35,6 +36,7 @@ pub(crate) enum InputMethod {
     CanResolve,
     Resolve,
     Discover,
+    Acquire,
 }
 
 impl FromStr for InputMethod {
@@ -62,7 +64,9 @@ pub(crate) async fn run_input(
     let args = match method {
         InputMethod::CanResolve => json!({"source": source}),
         InputMethod::Resolve => json!({"source": source, "credentials": []}),
-        InputMethod::Discover => return Err(Error::msg("Discovery requires an active Run")),
+        InputMethod::Discover | InputMethod::Acquire => {
+            return Err(Error::msg("This call requires an active Assignment"));
+        }
     };
     invoke(
         packages,
@@ -71,8 +75,33 @@ pub(crate) async fn run_input(
         args,
         deadline,
         (),
+        None,
     )
     .await
+}
+
+pub(crate) async fn invoke_acquire(
+    packages: Packages,
+    pin: (String, String, String),
+    item: Value,
+    deadline: Duration,
+) -> Result<(Value, Vec<Adopted>)> {
+    let mut staging = Staging::default();
+    let reply = invoke(
+        packages,
+        pin,
+        InputMethod::Acquire,
+        json!({"item":item,"options":{"options":[],"credentials":[]}}),
+        deadline,
+        (),
+        Some(&mut staging),
+    )
+    .await?;
+    let artifacts = match reply["result"].get("ok") {
+        Some(value) => staging.adopt(value)?,
+        None => Vec::new(),
+    };
+    Ok((reply, artifacts))
 }
 
 pub(crate) async fn invoke(
@@ -82,6 +111,7 @@ pub(crate) async fn invoke(
     params: Value,
     deadline: Duration,
     commit: impl CommitDiscovery + Send,
+    staging: Option<&mut Staging>,
 ) -> Result<Value> {
     if deadline.is_zero() || deadline > Duration::from_secs(60) {
         return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
@@ -94,7 +124,7 @@ pub(crate) async fn invoke(
     let mut child = sandbox(input)?;
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, commit)) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, commit, staging)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = terminated.recv() => Err(Error::msg("Plugin invocation cancelled")),
@@ -228,6 +258,7 @@ async fn exchange(
     params: Value,
     invocation: &str,
     mut commit: impl CommitDiscovery + Send,
+    mut staging: Option<&mut Staging>,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -262,6 +293,7 @@ async fn exchange(
         InputMethod::CanResolve => "stashd:plugin/input-plugin.can-resolve",
         InputMethod::Resolve => "stashd:plugin/input-plugin.resolve",
         InputMethod::Discover => "stashd:plugin/input-plugin.discover",
+        InputMethod::Acquire => "stashd:plugin/input-plugin.acquire",
     };
     let request_id = "input";
     write_frame(
@@ -308,7 +340,7 @@ async fn exchange(
                 }
                 let result = match (method, capability.as_str()) {
                     (
-                        InputMethod::Resolve | InputMethod::Discover,
+                        InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,
                         "stashd:plugin/logging-host.log",
                     ) if diagnostics < MAX_DIAGNOSTICS => {
                         if !record(&params, &["message"])?["message"].is_string() {
@@ -318,9 +350,10 @@ async fn exchange(
                         tracing::info!(invocation, "External Input reported a diagnostic");
                         Value::Null
                     }
-                    (InputMethod::Discover, "stashd:plugin/progress-host.report-progress")
-                        if diagnostics < MAX_DIAGNOSTICS =>
-                    {
+                    (
+                        InputMethod::Discover | InputMethod::Acquire,
+                        "stashd:plugin/progress-host.report-progress",
+                    ) if diagnostics < MAX_DIAGNOSTICS => {
                         let progress = record(
                             &record(&params, &["progress"])?["progress"],
                             &["stage", "fraction"],
@@ -341,19 +374,56 @@ async fn exchange(
                             .commit(record(&params, &["batch"])?["batch"].clone())
                             .await?
                     }
+                    (InputMethod::Acquire, capability) => {
+                        let empty = callback(&id, invocation, json!({"ok":[]}));
+                        let boundary = serde_json::to_vec(&empty)?.len();
+                        // Each encoded u8 costs at most three digits and a comma.
+                        let bytes_limit = (limit as usize).saturating_sub(boundary) / 4;
+                        let result = staging
+                            .as_deref_mut()
+                            .ok_or_else(|| Error::msg("No invocation staging"))?
+                            .call(capability, params, bytes_limit)
+                            .await?;
+                        match result {
+                            Response::Json(value) => {
+                                write_frame(&mut send, limit, callback(&id, invocation, value))
+                                    .await?
+                            }
+                            Response::Bytes(bytes) => {
+                                write_frame(
+                                    &mut send,
+                                    limit,
+                                    callback(&id, invocation, BTreeMap::from([("ok", bytes)])),
+                                )
+                                .await?
+                            }
+                        }
+                        continue;
+                    }
                     _ => return Err(Error::msg("Unexpected or excessive RPC capability call")),
                 };
-                write_frame(
-                    &mut send,
-                    limit,
-                    json!({
-                        "protocol": 1, "kind": "response", "id": id,
-                        "invocation": invocation, "result": result
-                    }),
-                )
-                .await?;
+                write_frame(&mut send, limit, callback(&id, invocation, result)).await?;
             }
         }
+    }
+}
+
+#[derive(Serialize)]
+struct Callback<'a, T> {
+    protocol: u32,
+    kind: &'static str,
+    id: &'a str,
+    invocation: &'a str,
+    result: T,
+}
+
+fn callback<'a, T>(id: &'a str, invocation: &'a str, result: T) -> Callback<'a, T> {
+    Callback {
+        protocol: 1,
+        kind: "response",
+        id,
+        invocation,
+        result,
     }
 }
 
@@ -392,8 +462,12 @@ fn validate_result(method: InputMethod, result: &Value) -> Result<()> {
         ) || !detail["message"].is_string()
             || !detail["retryable"].is_boolean()
         {
-            return Err(Error::msg("Invalid Input resolution error"));
+            return Err(Error::msg("Invalid Input lifecycle error"));
         }
+        return Ok(());
+    }
+    if method == InputMethod::Acquire {
+        record(result, &["ok"])?;
         return Ok(());
     }
     if method == InputMethod::Discover {
@@ -485,7 +559,7 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin), limit: u32) -> Result
 async fn write_frame(
     stream: &mut (impl AsyncWrite + Unpin),
     limit: u32,
-    frame: Value,
+    frame: impl Serialize,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(&frame)?;
     let length = u32::try_from(bytes.len())?;

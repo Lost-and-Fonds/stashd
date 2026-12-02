@@ -1,0 +1,336 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+use laravel::{Error, Result, task};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+use super::discovery::{deficiencies, metadata};
+use super::rpc::{canonical_u64, record};
+
+const AREA: &str = "stashd:plugin/io-host.staging-area";
+const WRITER: &str = "stashd:plugin/io-host.staged-writer";
+const STREAM: &str = "stashd:plugin/io-host.byte-stream";
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RESOURCES: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct Staging {
+    resources: HashMap<String, Resource>,
+    finished: HashMap<String, Artifact>,
+    written: u64,
+}
+
+enum Resource {
+    Area,
+    Writer(Option<Box<Writer>>),
+    Stream(Stream),
+}
+
+struct Writer {
+    file: tokio::fs::File,
+    media: Value,
+    metadata: Value,
+    size: u64,
+}
+
+struct Stream {
+    file: Arc<File>,
+    position: u64,
+    remaining: u64,
+}
+
+struct Artifact {
+    file: Arc<File>,
+    receipt: Value,
+    size: u64,
+}
+
+pub(crate) struct Adopted {
+    pub file: File,
+    pub details: Value,
+}
+
+pub(super) enum Response {
+    Json(Value),
+    Bytes(Vec<u8>),
+}
+
+impl Staging {
+    fn allocate(&mut self, kind: &str, resource: Resource) -> Value {
+        let id = Uuid::new_v4().simple().to_string();
+        self.resources.insert(id.clone(), resource);
+        json!({"$resource":{"type":kind,"id":id}})
+    }
+
+    fn resource(&mut self, value: &Value, expected: &str) -> Result<&mut Resource> {
+        let (kind, id) = handle(value)?;
+        if kind != expected {
+            return Err(Error::msg("Wrong staging resource type"));
+        }
+        self.resources
+            .get_mut(id)
+            .filter(|resource| resource.kind() == kind)
+            .ok_or_else(|| Error::msg("Unknown or dropped staging resource"))
+    }
+
+    pub(super) async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        bytes_limit: usize,
+    ) -> Result<Response> {
+        let result = match method {
+            "stashd:plugin/io-host.open-staging-area" => {
+                record(&params, &[])?;
+                if self.resources.len() >= MAX_RESOURCES {
+                    return Err(Error::msg("Invocation resource limit exceeded"));
+                }
+                self.allocate(AREA, Resource::Area)
+            }
+            "stashd:plugin/io-host.staging-area.create" => {
+                let fields = record(&params, &["self", "media-type", "metadata"])?;
+                self.resource(&fields["self"], AREA)?;
+                if !fields["media-type"].is_null() && !fields["media-type"].is_string() {
+                    return Err(Error::msg("Invalid staged media type"));
+                }
+                metadata(&fields["metadata"])?;
+                if self.resources.len() >= MAX_RESOURCES || self.finished.len() >= MAX_RESOURCES {
+                    return Ok(Response::Json(json!({"error":"denied"})));
+                }
+                match task::spawn_blocking(tempfile::tempfile).await? {
+                    Ok(file) => {
+                        json!({"ok":self.allocate(WRITER, Resource::Writer(Some(Box::new(Writer {
+                        file: tokio::fs::File::from_std(file),
+                        media: fields["media-type"].clone(),
+                        metadata: fields["metadata"].clone(),
+                        size: 0,
+                        }))))})
+                    }
+                    Err(_) => failed("Staging storage unavailable"),
+                }
+            }
+            "stashd:plugin/io-host.staged-writer.write" => {
+                let fields = record(&params, &["self", "bytes"])?;
+                let bytes: Vec<u8> = serde_json::from_value(fields["bytes"].clone())?;
+                let remaining = MAX_BYTES - self.written;
+                let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
+                    unreachable!()
+                };
+                let Some(mut opened) = writer.take() else {
+                    return Ok(Response::Json(failed("Writer is closed")));
+                };
+                let size = bytes.len() as u64;
+                if size > remaining {
+                    json!({"error":"denied"})
+                } else if opened.file.write_all(&bytes).await.is_err()
+                    || opened.file.flush().await.is_err()
+                {
+                    failed("Staging write failed")
+                } else {
+                    opened.size += size;
+                    *writer = Some(opened);
+                    self.written += size;
+                    json!({"ok":null})
+                }
+            }
+            "stashd:plugin/io-host.staged-writer.finish" => {
+                let fields = record(&params, &["self"])?;
+                let can_finish = self.finished.len() < MAX_RESOURCES;
+                let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
+                    unreachable!()
+                };
+                let Some(mut opened) = writer.take() else {
+                    return Ok(Response::Json(failed("Writer is closed")));
+                };
+                if !can_finish {
+                    json!({"error":"denied"})
+                } else if opened.file.flush().await.is_err() {
+                    failed("Staging finish failed")
+                } else {
+                    let reference = Uuid::new_v4().simple().to_string();
+                    let receipt = json!({"reference":reference,"media-type":opened.media,
+                        "size-bytes":opened.size.to_string(),"metadata":opened.metadata});
+                    self.finished.insert(
+                        reference,
+                        Artifact {
+                            file: Arc::new(opened.file.into_std().await),
+                            receipt: receipt.clone(),
+                            size: opened.size,
+                        },
+                    );
+                    json!({"ok":receipt})
+                }
+            }
+            "stashd:plugin/io-host.open-staged-artifact" => self.open(params)?,
+            "stashd:plugin/io-host.byte-stream.read" => {
+                let fields = record(&params, &["self"])?;
+                let Resource::Stream(stream) = self.resource(&fields["self"], STREAM)? else {
+                    unreachable!()
+                };
+                return stream.read(bytes_limit).await;
+            }
+            "stashd:plugin/rpc.resource-drop" => {
+                let fields = record(&params, &["resource"])?;
+                let (kind, id) = handle(&fields["resource"])?;
+                self.resource(&fields["resource"], kind)?;
+                self.resources.remove(id);
+                Value::Null
+            }
+            _ => return Err(Error::msg("Capability is not granted to this invocation")),
+        };
+        Ok(Response::Json(result))
+    }
+
+    fn open(&mut self, params: Value) -> Result<Value> {
+        let fields = record(&params, &["artifact", "offset", "length"])?;
+        let receipt = &fields["artifact"];
+        let reference = validate_receipt(receipt)?;
+        let offset = size(&fields["offset"])?;
+        let length = (!fields["length"].is_null())
+            .then(|| size(&fields["length"]))
+            .transpose()?;
+        let Some(artifact) = self.finished.get(reference) else {
+            return Ok(json!({"error":"missing"}));
+        };
+        if receipt != &artifact.receipt || offset > artifact.size {
+            return Ok(json!({"error":"denied"}));
+        }
+        if self.resources.len() >= MAX_RESOURCES {
+            return Ok(failed("Invocation resource limit exceeded"));
+        }
+        let remaining = artifact.size - offset;
+        let stream = Stream {
+            file: Arc::clone(&artifact.file),
+            position: offset,
+            remaining: remaining.min(length.unwrap_or(remaining)),
+        };
+        Ok(json!({"ok": self.allocate(STREAM, Resource::Stream(stream))}))
+    }
+
+    pub(crate) fn adopt(mut self, value: &Value) -> Result<Vec<Adopted>> {
+        let artifact_list = record(value, &["artifacts", "outcome"])?["artifacts"]
+            .as_array()
+            .ok_or_else(|| Error::msg("Invalid acquisition artifact list"))?;
+        let outcome = &value["outcome"];
+        if outcome.as_str() != Some("complete") {
+            let fields = record(outcome, &["tag", "value"])?;
+            if fields["tag"].as_str() != Some("partial") {
+                return Err(Error::msg("Invalid acquisition preservation outcome"));
+            }
+            deficiencies(&fields["value"])?;
+        }
+        let mut references = HashSet::new();
+        for receipt in artifact_list {
+            let reference = validate_receipt(receipt)?;
+            if !references.insert(reference)
+                || self
+                    .finished
+                    .get(reference)
+                    .is_none_or(|artifact| &artifact.receipt != receipt)
+            {
+                return Err(Error::msg(
+                    "Acquisition returned an invalid or duplicate staged receipt",
+                ));
+            }
+        }
+        self.resources.clear();
+        artifact_list
+            .iter()
+            .map(|receipt| {
+                let reference = validate_receipt(receipt)?;
+                let mut artifact = self.finished.remove(reference).expect("validated receipt");
+                artifact
+                    .receipt
+                    .as_object_mut()
+                    .expect("receipt object")
+                    .remove("reference");
+                let file = Arc::into_inner(artifact.file).expect("invocation streams closed");
+                Ok(Adopted {
+                    file,
+                    details: artifact.receipt,
+                })
+            })
+            .collect()
+    }
+}
+
+impl Resource {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Area => AREA,
+            Self::Writer(_) => WRITER,
+            Self::Stream(_) => STREAM,
+        }
+    }
+}
+
+impl Stream {
+    async fn read(&mut self, limit: usize) -> Result<Response> {
+        if self.remaining == 0 {
+            return Ok(Response::Json(json!({"ok":null})));
+        }
+        let file = Arc::clone(&self.file);
+        let position = self.position;
+        let count = self.remaining.min(limit as u64) as usize;
+        if count == 0 {
+            return Err(Error::msg("Peer frame cannot accept a stream byte"));
+        }
+        let chunk = task::spawn_blocking(move || {
+            let mut bytes = vec![0; count];
+            file.read_exact_at(&mut bytes, position)?;
+            Ok::<_, std::io::Error>(bytes)
+        })
+        .await?;
+        match chunk {
+            Ok(chunk) => {
+                self.position += count as u64;
+                self.remaining -= count as u64;
+                Ok(Response::Bytes(chunk))
+            }
+            Err(_) => Ok(Response::Json(failed("Staging read failed"))),
+        }
+    }
+}
+
+fn validate_receipt(value: &Value) -> Result<&str> {
+    let fields = record(
+        value,
+        &["reference", "media-type", "size-bytes", "metadata"],
+    )?;
+    if !fields["media-type"].is_null() && !fields["media-type"].is_string() {
+        return Err(Error::msg("Invalid staged media type"));
+    }
+    metadata(&fields["metadata"])?;
+    size(&fields["size-bytes"])?;
+    text(&fields["reference"])
+}
+
+fn handle(value: &Value) -> Result<(&str, &str)> {
+    let handle = record(
+        &record(value, &["$resource"])?["$resource"],
+        &["type", "id"],
+    )?;
+    Ok((text(&handle["type"])?, text(&handle["id"])?))
+}
+
+fn size(value: &Value) -> Result<u64> {
+    let value = text(value)?;
+    if !canonical_u64(value) {
+        return Err(Error::msg("Invalid staged byte size or range"));
+    }
+    Ok(value.parse()?)
+}
+
+fn text(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .ok_or_else(|| Error::msg("Expected WIT string"))
+}
+
+fn failed(message: &str) -> Value {
+    json!({"error":{"tag":"failed","value":message}})
+}

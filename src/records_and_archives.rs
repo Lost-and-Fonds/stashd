@@ -19,6 +19,7 @@ pub(crate) use ocfl::boundary as publication_boundary;
 pub use ocfl::{Evidence, Inspection, Version};
 pub use projection::rebuild_projection;
 pub use records::{AssetRecord, ItemRecord, Pin, asset_id};
+pub(crate) use transactions::{FilesystemPreparation, PreparedCustody};
 
 const ROOT_MARKER: &str = "0=ocfl_1.1";
 const ROOT_DECLARATION: &[u8] = b"ocfl_1.1\n";

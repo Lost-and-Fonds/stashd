@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use laravel::db::{self, query};
 use laravel::{Error, Result, task};
@@ -6,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::operations::{self, Attempt, Priority, WorkKey};
-use crate::records_and_archives::Vault;
+use crate::operations::{self, Attempt, Outcome, Priority, WorkKey};
+use crate::plugins::{Packages, invoke_acquire};
+use crate::records_and_archives::{FilesystemPreparation, PreparedCustody, Vault};
 
-use super::{filesystem, separate};
+use super::{external, filesystem, separate};
 
 pub const ACQUISITION: &str = "acquisition.filesystem-file.v1";
+pub const EXTERNAL_ACQUISITION: &str = "acquisition.external.v1";
 const MAX_OUTSTANDING: i64 = 100;
 
 #[derive(Deserialize, Serialize)]
@@ -28,11 +31,16 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
     })
     .await??;
     db::transaction(async |tx| {
-        let input = query!(tx,
-            "SELECT i.id::text FROM inputs i JOIN discovery_runs r ON r.input_id=i.id
-             WHERE r.id={run}::text::uuid AND r.coverage IS NOT NULL AND i.component='filesystem'
+        let (input, component) = query!(tx,
+            "SELECT i.id::text, i.component FROM inputs i JOIN discovery_runs r ON r.input_id=i.id
+             WHERE r.id={run}::text::uuid AND r.coverage IS NOT NULL
              FOR NO KEY UPDATE OF i"
-        ).scalar::<String>().await?.ok_or_else(|| Error::msg("Finish Filesystem discovery before admitting acquisition"))?;
+        ).select_one_as::<(String,String)>().await?.ok_or_else(|| Error::msg("Finish discovery before admitting acquisition"))?;
+        let kind = match component.as_str() {
+            "filesystem" => ACQUISITION,
+            "external" => EXTERNAL_ACQUISITION,
+            _ => return Err(Error::msg("No acquisition adapter for the configured Input")),
+        };
         if query!(tx,
             "SELECT EXISTS (
                 SELECT 1 FROM acquisitions c JOIN demands d ON d.assignment_id=c.assignment_id
@@ -73,7 +81,7 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
             let transaction = transaction.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let job = Acquisition { run: run.into(), source, transaction, vault: vault.clone() };
             let key = WorkKey::new(format!("{}/{uri}", job.run))?;
-            let assignment = operations::admit(tx, ACQUISITION, &key, &job, priority).await?;
+            let assignment = operations::admit(tx, kind, &key, &job, priority).await?;
             let source = &job.source;
             let transaction = &job.transaction;
             query!(tx,
@@ -117,11 +125,11 @@ pub async fn acquire(attempt: &Attempt, vault: PathBuf) -> Result<Value> {
         ));
     }
     operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
-    let mut preservation = task::spawn_blocking(move || {
+    let (archive, prepared, id) = operations::blocking(attempt, move || {
         let root_path = PathBuf::from(&root);
         let vault_path = filesystem::root_path(vault, false)?;
         separate(&root_path, &vault_path)?;
-        let archive = Vault::open(&vault_path)?;
+        let archive = Arc::new(Vault::open(&vault_path)?);
         if archive.identity().urn() != job.vault {
             return Err(Error::msg(
                 "Configured Vault changed since acquisition admission",
@@ -129,7 +137,7 @@ pub async fn acquire(attempt: &Attempt, vault: PathBuf) -> Result<Value> {
         }
         let provenance =
             json!({"version":1,"input_id":input,"path":path,"root":root,"outcome":"complete"});
-        archive.preserve_filesystem(
+        let prepared = archive.prepare_filesystem(
             &job.transaction,
             uri,
             || {
@@ -137,22 +145,129 @@ pub async fn acquire(attempt: &Attempt, vault: PathBuf) -> Result<Value> {
                 Ok(root.join(path))
             },
             provenance,
-        )
-    });
-    loop {
-        tokio::select! {
-            result = &mut preservation => return result?,
-            _ = tokio::time::sleep(operations::ATTEMPT_LEASE / 3) => {
-                if let Err(error) = operations::renew(attempt, operations::ATTEMPT_LEASE).await {
-                    // The immutable Vault transaction has its own authority.
-                    // Revocation prevents SQL acceptance; recovery can adopt
-                    // any completed physical evidence from this same journal.
-                    let _ = preservation.await;
-                    return Err(error);
-                }
-            }
+        )?;
+        Ok((archive, prepared, job.transaction))
+    })
+    .await?;
+    match prepared {
+        FilesystemPreparation::Settled(result) => Ok(result),
+        FilesystemPreparation::Custody(custody) => {
+            accept_custody(attempt, archive.clone(), custody).await?;
+            operations::blocking(attempt, move || archive.finalize_filesystem(&id)).await
         }
     }
+}
+
+pub async fn acquire_external(
+    attempt: &Attempt,
+    root: PathBuf,
+    store: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Outcome<Value>> {
+    let job: Acquisition = serde_json::from_str(attempt.input())?;
+    let assignment = attempt.assignment();
+    let (discovery, observation, uri) = query!(
+        "SELECT d.input::text, i.observation::text, s.item_uri
+         FROM acquisitions c JOIN discovery_runs r ON r.id=c.run_id
+         JOIN demands d ON d.assignment_id=r.assignment_id
+         JOIN discovery_items i USING(run_id,source_id)
+         JOIN catalogue_sources s ON s.input_id=i.input_id AND s.source_id=i.source_id
+         WHERE c.run_id={job.run}::text::uuid AND c.source_id={job.source}
+           AND c.assignment_id={assignment}::text::uuid AND c.transaction_id={job.transaction}::text::uuid
+           AND r.coverage IS NOT NULL"
+    ).select_one_as::<(String,String,String)>().await?
+        .ok_or_else(|| Error::msg("External acquisition does not belong to the saved Demand"))?;
+    let discovered: external::Job = serde_json::from_str(&discovery)?;
+    let item: Value = crate::json::decode(observation.as_bytes())?;
+    let source = item["id"]
+        .as_str()
+        .ok_or_else(|| Error::msg("Missing discovered Item identity"))?;
+    if format!("{:x}", Sha256::digest(source.as_bytes())) != job.source || discovered.run != job.run
+    {
+        return Err(Error::msg(
+            "External acquisition does not match the discovery observation",
+        ));
+    }
+    let binding = json!({
+        "input_id": discovered.input, "run_id":job.run, "source_id":source,
+        "observation_sha256":format!("{:x}", Sha256::digest(observation.as_bytes())),
+        "plugin":discovered.plugin,"revision":discovered.revision,"component":discovered.component,
+    });
+    let transaction = job.transaction;
+    let vault = operations::blocking(attempt, move || {
+        let vault = Vault::open(&root)?;
+        if vault.identity().urn() != job.vault {
+            return Err(Error::msg(
+                "Configured Vault changed since acquisition admission",
+            ));
+        }
+        Ok(Arc::new(vault))
+    })
+    .await?;
+    if let Some(result) = recover_external(attempt, &vault, &transaction, &uri, &binding).await? {
+        return Ok(Outcome::Succeeded(result));
+    }
+    operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
+    let (reply, artifacts) = invoke_acquire(
+        Packages::open(&store()?)?,
+        (discovered.plugin, discovered.revision, discovered.component),
+        item,
+        external::DEADLINE,
+    )
+    .await?;
+    if let Some(failure) = external::invocation_failure(&reply, "acquisition") {
+        return Ok(failure);
+    }
+    operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
+    let (archive, id, owner, provenance) = (
+        vault.clone(),
+        transaction.clone(),
+        uri.clone(),
+        binding.clone(),
+    );
+    let outcome = reply["result"]["ok"]["outcome"].clone();
+    let custody = operations::blocking(attempt, move || {
+        let files = artifacts
+            .into_iter()
+            .map(|artifact| (artifact.file, artifact.details))
+            .collect();
+        archive.stage_external_custody(id, owner, provenance, outcome, files)
+    })
+    .await?;
+    accept_custody(attempt, vault.clone(), custody).await?;
+    let result = recover_external(attempt, &vault, &transaction, &uri, &binding)
+        .await?
+        .ok_or_else(|| Error::msg("Accepted external custody could not be found"))?;
+    Ok(Outcome::Succeeded(result))
+}
+
+async fn accept_custody(
+    attempt: &Attempt,
+    archive: Arc<Vault>,
+    custody: PreparedCustody,
+) -> Result<()> {
+    operations::checkpoint(attempt, async |_tx| {
+        task::spawn_blocking(move || archive.accept_custody(custody)).await?
+    })
+    .await
+}
+
+async fn recover_external(
+    attempt: &Attempt,
+    vault: &Arc<Vault>,
+    id: &str,
+    uri: &str,
+    binding: &Value,
+) -> Result<Option<Value>> {
+    let (vault, id, uri, binding) = (
+        vault.clone(),
+        id.to_owned(),
+        uri.to_owned(),
+        binding.clone(),
+    );
+    operations::blocking(attempt, move || {
+        vault.recover_external_acquisition(&id, &uri, &binding)
+    })
+    .await
 }
 
 pub async fn acquisition_status(run: &str) -> Result<String> {
@@ -164,9 +279,12 @@ pub async fn acquisition_status(run: &str) -> Result<String> {
            'settled', count(d.result),
            'outstanding', count(c.source_id) - count(d.result),
            'failed', count(d.error),
+           'partial', count(*) FILTER (WHERE d.result->>'status'='partial'),
            'status', CASE WHEN r.coverage IS NULL THEN 'discovering'
                           WHEN count(d.error)>0 THEN 'failed'
-                          WHEN count(i.source_id)=count(d.result) THEN 'complete' ELSE 'pending' END
+                          WHEN count(i.source_id)<>count(d.result) THEN 'pending'
+                          WHEN bool_or(d.result->>'status'='partial') THEN 'partial'
+                          ELSE 'complete' END
          )::text
          FROM discovery_runs r LEFT JOIN discovery_items i ON r.id=i.run_id
          LEFT JOIN acquisitions c ON c.run_id=i.run_id AND c.source_id=i.source_id

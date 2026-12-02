@@ -252,6 +252,26 @@ pub async fn renew(attempt: &Attempt, lease: Duration) -> laravel::Result<()> {
     .await
 }
 
+pub(crate) async fn blocking<T: Send + 'static>(
+    attempt: &Attempt,
+    work: impl FnOnce() -> laravel::Result<T> + Send + 'static,
+) -> laravel::Result<T> {
+    let mut work = laravel::task::spawn_blocking(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result?,
+            _ = tokio::time::sleep(ATTEMPT_LEASE / 3) => {
+                if let Err(error) = renew(attempt, ATTEMPT_LEASE).await {
+                    // Already-started local I/O cannot be aborted. Wait without
+                    // returning any result for the revoked Attempt to accept.
+                    let _ = work.await;
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
 pub enum Outcome<T> {
     Succeeded(T),
     Failed(String),

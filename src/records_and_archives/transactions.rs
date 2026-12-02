@@ -168,6 +168,26 @@ pub struct Seal {
     candidate_sha512: String,
 }
 
+struct PreparedCandidate {
+    candidate: Candidate,
+    digest: String,
+    item: String,
+    bucket: String,
+    // TempDir cleanup still needs the directory descriptor in its path.
+    staged: tempfile::TempDir,
+    transactions: File,
+}
+
+pub(crate) struct PreparedCustody {
+    prepared: Box<PreparedCandidate>,
+    _authority: File,
+}
+
+pub(crate) enum FilesystemPreparation {
+    Settled(Value),
+    Custody(PreparedCustody),
+}
+
 impl Vault {
     /// Copy producer bytes into private custody and seal an immutable candidate.
     /// This does not publish any Item or Asset version.
@@ -191,9 +211,22 @@ impl Vault {
         id: String,
         uri: String,
         sources: BTreeMap<String, Payload>,
-        mut metadata: Value,
+        metadata: Value,
         pins: Vec<Pin>,
     ) -> Result<Seal> {
+        let prepared = self.stage_candidate(id, uri, sources, metadata, pins)?;
+        let _publication = self.publication()?;
+        self.accept_candidate(prepared)
+    }
+
+    fn stage_candidate(
+        &self,
+        id: String,
+        uri: String,
+        sources: BTreeMap<String, Payload>,
+        mut metadata: Value,
+        pins: Vec<Pin>,
+    ) -> Result<PreparedCandidate> {
         let bucket = bucket(&id)?;
         let item = item_id(&uri)?;
         for name in named_metadata(&metadata)?.keys() {
@@ -259,10 +292,29 @@ impl Vault {
         fs::write(staged.path().join("candidate.json"), bytes)?;
         fs::write(staged.path().join("candidate.sha512"), &digest)?;
         boundary("transaction-candidate-ready");
-        let _publication = self.publication()?;
+        Ok(PreparedCandidate {
+            candidate,
+            digest,
+            item,
+            bucket,
+            transactions,
+            staged,
+        })
+    }
+
+    fn accept_candidate(&self, prepared: PreparedCandidate) -> Result<Seal> {
+        let PreparedCandidate {
+            candidate,
+            digest,
+            item,
+            bucket,
+            transactions,
+            staged,
+        } = prepared;
+        let id = &candidate.delta.id;
         let saved_digest = if present(&transactions, &bucket)? {
             let existing = confined_open(&transactions, &bucket, OFlags::DIRECTORY)?;
-            let (saved, saved_digest) = candidate_from(&existing, self, &id)?;
+            let (saved, saved_digest) = candidate_from(&existing, self, id)?;
             if saved.delta != candidate.delta {
                 return Err(Error::msg(
                     "An immutable candidate with different input already uses this ID",
@@ -275,7 +327,7 @@ impl Vault {
             }
             saved_digest
         } else {
-            if self.object_head(&item, false)? != before {
+            if self.object_head(&item, false)? != candidate.base {
                 return Err(Error::msg(
                     "Item predecessor changed before transaction sealing",
                 ));
@@ -292,9 +344,83 @@ impl Vault {
         };
         Ok(Seal {
             status: "sealed",
-            transaction_id: id,
+            transaction_id: id.clone(),
             candidate_sha512: saved_digest,
         })
+    }
+
+    pub(crate) fn stage_external_custody(
+        &self,
+        id: String,
+        uri: String,
+        binding: Value,
+        outcome: Value,
+        files: Vec<(File, Value)>,
+    ) -> Result<PreparedCustody> {
+        let mut sources = BTreeMap::new();
+        let mut artifacts = Vec::new();
+        for (index, (mut file, details)) in files.into_iter().enumerate() {
+            let key = format!("acquisition.{id}.{index}");
+            file.rewind()?;
+            let evidence = Evidence::measure(&mut file)?;
+            if details["size-bytes"].as_str() != Some(evidence.size.to_string().as_str()) {
+                return Err(Error::msg("Staged bytes differ from their canonical size"));
+            }
+            file.rewind()?;
+            sources.insert(key.clone(), Payload::Acquired { file, evidence });
+            artifacts.push(serde_json::json!({"asset_key":key,"descriptor":details}));
+        }
+        let metadata = serde_json::json!({
+            "stashd.external.acquisition": {"binding":binding,"outcome":outcome,"artifacts":artifacts},
+        });
+        let prepared = self.stage_candidate(id, uri, sources, metadata, Vec::new())?;
+        self.lock_custody(prepared)
+    }
+
+    fn lock_custody(&self, prepared: PreparedCandidate) -> Result<PreparedCustody> {
+        let authority = self.lock_publication()?;
+        Ok(PreparedCustody {
+            prepared: Box::new(prepared),
+            _authority: authority,
+        })
+    }
+
+    /// Caller must hold the current Operations fence for initial custody.
+    pub(crate) fn accept_custody(&self, custody: PreparedCustody) -> Result<()> {
+        self.accept_candidate(*custody.prepared)?;
+        Ok(())
+    }
+
+    /// A sealed acquisition no longer depends on the plugin or producer bytes.
+    pub(crate) fn recover_external_acquisition(
+        &self,
+        id: &str,
+        uri: &str,
+        binding: &Value,
+    ) -> Result<Option<Value>> {
+        let path = format!("extensions/stashd-transactions/{}", bucket(id)?);
+        if !present(&self.root, &path)? {
+            return Ok(None);
+        }
+        let directory = self.journal_directory(id)?;
+        let (candidate, _) = candidate_from(&directory, self, id)?;
+        let provenance = &candidate.delta.metadata["stashd.external.acquisition"];
+        if candidate.delta.uri != uri || &provenance["binding"] != binding {
+            return Err(Error::msg(
+                "Sealed transaction does not belong to this external acquisition",
+            ));
+        }
+        let outcome = &provenance["outcome"];
+        let status = match (outcome.as_str(), outcome["tag"].as_str()) {
+            (Some("complete"), _) => "preserved",
+            (_, Some("partial")) => "partial",
+            _ => return Err(Error::msg("Invalid sealed acquisition outcome")),
+        };
+        let completion = self.recover_transaction(id)?;
+        self.release_transaction_custody(id)?;
+        Ok(Some(serde_json::json!({
+            "status":status,"transaction_id":id,"item":completion.item,
+        })))
     }
 
     /// Replay the exact plan in a sealed local journal, adopting only verified
@@ -429,13 +555,13 @@ impl Vault {
 
     /// Preserve one Filesystem acquisition or independently verify unchanged content.
     /// The admitted transaction ID is stable across Operations Attempts.
-    pub(crate) fn preserve_filesystem(
+    pub(crate) fn prepare_filesystem(
         &self,
         transaction: &str,
         uri: String,
         source: impl FnOnce() -> Result<PathBuf>,
         provenance: Value,
-    ) -> Result<Value> {
+    ) -> Result<FilesystemPreparation> {
         let mut metadata = serde_json::json!({ "stashd.filesystem.source": provenance });
         compatible_metadata(&mut metadata)?;
         let journal_path = format!("extensions/stashd-transactions/{}", bucket(transaction)?);
@@ -447,7 +573,9 @@ impl Vault {
                     "Sealed transaction does not belong to this Filesystem source",
                 ));
             }
-            return self.finalize_filesystem(transaction);
+            return Ok(FilesystemPreparation::Settled(
+                self.finalize_filesystem(transaction)?,
+            ));
         }
         let path = source()?;
         let acquired = Payload::acquire(&path)?;
@@ -462,24 +590,24 @@ impl Vault {
                 verify_pin(self, &uri, pin)?;
                 let asset = self.read_asset(&pin.object_id, pin.version)?;
                 if asset.files.get("data.bin") == Some(acquired.evidence()?) {
-                    return Ok(serde_json::json!({
+                    return Ok(FilesystemPreparation::Settled(serde_json::json!({
                         "status":"unchanged", "transaction_id":transaction,
                         "item":{"object_id":id,"version":head}, "pin":pin,
-                    }));
+                    })));
                 }
             }
         }
-        self.seal_transaction(
+        let prepared = self.stage_candidate(
             transaction.into(),
             uri,
             BTreeMap::from([("original".into(), acquired)]),
             metadata,
             Vec::new(),
         )?;
-        self.finalize_filesystem(transaction)
+        Ok(FilesystemPreparation::Custody(self.lock_custody(prepared)?))
     }
 
-    fn finalize_filesystem(&self, transaction: &str) -> Result<Value> {
+    pub(crate) fn finalize_filesystem(&self, transaction: &str) -> Result<Value> {
         let completion = self.recover_transaction(transaction)?;
         self.release_transaction_custody(transaction)?;
         Ok(serde_json::json!({

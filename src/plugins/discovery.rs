@@ -63,20 +63,7 @@ impl DiscoveryBatch {
                     (!value.is_null()).then(|| opaque(value)).transpose()?,
                 ),
                 ("partial", value) => {
-                    let deficiencies = value
-                        .as_array()
-                        .filter(|list| !list.is_empty())
-                        .ok_or_else(|| Error::msg("Partial discovery must have a deficiency"))?;
-                    for entry in deficiencies {
-                        let entry = record(entry, &["disposition", "diagnostic"])?;
-                        if !matches!(
-                            entry["disposition"].as_str(),
-                            Some("retryable" | "terminal" | "unknown")
-                        ) {
-                            return Err(Error::msg("Invalid discovery deficiency disposition"));
-                        }
-                        diagnostic(&entry["diagnostic"])?;
-                    }
+                    deficiencies(value)?;
                     DiscoveryProgress::Partial(json!({"kind":"partial","deficiencies":value}))
                 }
                 ("indeterminate", value) => {
@@ -94,6 +81,24 @@ impl DiscoveryBatch {
             progress,
         })
     }
+}
+
+pub(super) fn deficiencies(value: &Value) -> Result<()> {
+    let entries = value
+        .as_array()
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| Error::msg("Partial output must have a deficiency"))?;
+    for entry in entries {
+        let entry = record(entry, &["disposition", "diagnostic"])?;
+        if !matches!(
+            entry["disposition"].as_str(),
+            Some("retryable" | "terminal" | "unknown")
+        ) {
+            return Err(Error::msg("Invalid deficiency disposition"));
+        }
+        diagnostic(&entry["diagnostic"])?;
+    }
+    Ok(())
 }
 
 fn variant(value: &Value) -> Result<(&str, &Value)> {
@@ -117,7 +122,7 @@ fn diagnostic(value: &Value) -> Result<()> {
     metadata(&value["evidence"])
 }
 
-fn metadata(value: &Value) -> Result<()> {
+pub(super) fn metadata(value: &Value) -> Result<()> {
     let values = value
         .as_array()
         .ok_or_else(|| Error::msg("Expected WIT metadata list"))?;

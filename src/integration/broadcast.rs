@@ -54,6 +54,15 @@ pub async fn select_stash(stash: &str, broadcast: &str, vault_root: PathBuf) -> 
         if query!(tx, "SELECT EXISTS (SELECT 1 FROM stashes WHERE id={stash}::text::uuid)").scalar::<bool>().await? != Some(true) {
             return Err(Error::msg("Stash not found"));
         }
+        if query!(tx, "SELECT EXISTS (
+            SELECT 1 FROM stash_inputs a JOIN discovery_runs r USING(input_id)
+            JOIN acquisitions c ON c.run_id=r.id JOIN demands d ON d.assignment_id=c.assignment_id
+            WHERE a.stash_id={stash}::text::uuid AND d.result IS NOT NULL
+              AND d.input->>'vault'={vault} AND d.result->>'status' IN ('preserved','partial')
+              AND EXISTS (SELECT 1 FROM inputs i WHERE i.id=a.input_id AND i.component='external')
+        )").scalar::<bool>().await? == Some(true) {
+            return Err(Error::msg("Filesystem Broadcast requires explicit destination paths for external acquisitions"));
+        }
         let selection = query!(tx,
             "INSERT INTO broadcast_selections (broadcast_id, vault_id)
              VALUES ({broadcast}::text::uuid, {vault}) RETURNING id::text"

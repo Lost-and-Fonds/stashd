@@ -341,6 +341,12 @@ async fn work(
                         .await
                         .map(Outcome::Succeeded)
                 }
+                crate::integration::EXTERNAL_ACQUISITION => {
+                    crate::integration::acquire_external(&attempt, config.root()?, || {
+                        laravel::config().section::<PluginConfig>().root()
+                    })
+                    .await
+                }
                 crate::integration::BROADCAST => {
                     crate::integration::build(&attempt, config.root()?)
                         .await

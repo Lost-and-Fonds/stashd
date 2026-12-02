@@ -3,7 +3,10 @@ mod broadcast;
 mod external;
 mod filesystem;
 
-pub use acquisition::{ACQUISITION, acquire, acquisition_status, acquisitions, admit_acquisition};
+pub use acquisition::{
+    ACQUISITION, EXTERNAL_ACQUISITION, acquire, acquire_external, acquisition_status, acquisitions,
+    admit_acquisition,
+};
 pub use broadcast::{
     BROADCAST, admit_broadcast, broadcast_status, build, create_broadcast, select_stash,
 };

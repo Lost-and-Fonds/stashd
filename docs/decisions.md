@@ -166,9 +166,9 @@ manifest, wire or package artifact formats. No tag fallback is permitted.
 Use close-on-exec on inherited descriptors before `prlimit`/Bubblewrap,
 `kill_on_drop` for Tokio ownership and explicit supervisor cleanup for normal,
 timed-out, cancelled and failed exchanges. There is no OCI distribution path,
-aggregate per-plugin cgroup/process count, credential grant or external
-discovery/acquisition yet. Probe grants no callbacks; resolve grants at most
-100 diagnostic callbacks and logs only host-owned correlation fields.
+aggregate per-plugin cgroup/process count or credential grant. Probe grants no
+callbacks; resolve grants at most 100 diagnostic callbacks and logs only
+host-owned correlation fields.
 
 Use the framework's logging for safe metadata and typed event dispatch when
 Event Management has emitted facts. Do not equate an app dispatch, queue or
@@ -265,3 +265,30 @@ diagnostics. Listener failure does not change a committed batch or its
 acknowledgement. Delivery can be lost on process death after commit; the Run
 remains authoritative. Neither event authorizes durable history, PREMIS or
 client projection.
+
+## 009: External acquisition adopts artifacts only with their outcome
+
+The worker gets the complete saved observation and the pin from the Run's
+immutable Discovery Demand. It invokes the package with local staging, no
+network or credential grants, and a 16 MiB cumulative staged-byte allowance.
+Resources and completed receipts are invocation-scoped. Host-supplied size,
+media type and opaque facets must match on use and on successful adoption.
+Errors and invalid successes adopt nothing; unreturned output is discarded.
+
+Initial custody copies and hashes bytes outside SQL. A live Attempt and the
+Vault publication lock are both required to rename the sealed candidate.
+The same short SQL fence applies to Filesystem acquisition. Once sealed,
+physical reconciliation is authorized by the journal and the Vault lock.
+The successor verifies the Demand binding and can finish without invoking a
+plugin. An expired Attempt cannot accept the SQL result.
+
+Adoption uses the existing v1 Item, Asset and transaction formats. Each
+returned artifact gets an acquisition-scoped Asset key; the protocol does not
+give a stable cross-invocation artifact key or applicability rule for replacing
+prior representations. Preserve the previous exact pins and keep the validated
+complete or partial outcome, diagnostics and opaque facets in the Item revision
+with the new pins, even for zero artifacts. Do not archive the transient
+receipt locator. A later Discovery/Acquisition can append evidence; retry of a
+partial capture within the same Run is not yet implemented. The Filesystem
+Broadcast adapter rejects a Stash containing externally acquired Items until
+it has explicit publication paths; plugin references are not paths.
