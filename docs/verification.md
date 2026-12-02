@@ -146,8 +146,19 @@ python3 -B tests/transaction_acceptance.py "$fixture" .local/php-reference \
 
 The fault-feature binary stops itself at named physical boundaries; the
 observer sees it stopped and sends SIGKILL. The normal binary inspects the
-result in a fresh process. The hook is absent in default builds. This run
-covers completed I/O operations, not partial in-kernel writes or power cuts.
+result in a fresh process. The hook is absent in default builds.
+
+Consolidation sensitivity check: the first-publication fixture failed against
+`43315cf` because the canonical Object directory already existed at
+`staged-content`. The corrected build passed eight first-publication SIGKILL
+cases and the fourteen existing update cases. The harness also sets
+`RLIMIT_FSIZE` on a stopped Item writer after its payload write, observes the
+256-byte inventory left by the kernel before `SIGXFSZ`, confirms the canonical
+Object is absent, and retries to an independently verified v1. Pinned PHP
+reads the resulting v1 of each Object type. The transaction replay suite and
+the 101-file acquisition/custody suite also passed with the corrected writer.
+This checks process interruption and one short-write boundary; it does not
+establish crash consistency across a power cut.
 
 ## Reproduce the plugin checks
 

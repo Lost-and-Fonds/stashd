@@ -15,9 +15,7 @@ use super::{
     Evidence, INVENTORY, INVENTORY_LIMIT, Inventory, OBJECT_MARKER, Revision, SIDECAR, Version,
     acknowledged, sha512, validate_inventory, verify_file, verify_manifest,
 };
-use crate::records_and_archives::{
-    Vault, confined_open, descriptor_path, directory_names, object_path, read_small,
-};
+use crate::records_and_archives::{Vault, confined_open, descriptor_path, object_path};
 
 pub(in crate::records_and_archives) enum Payload {
     Acquired { file: File, evidence: Evidence },
@@ -123,42 +121,53 @@ impl Publication<'_> {
         validate_previous: impl FnOnce(Option<Version>) -> Result<()>,
     ) -> Result<Version> {
         let object = object_path(id)?;
-        let mut directory_handle = self.vault.root.try_clone()?;
-        for part in object.split('/') {
-            directory_handle = directory(&directory_handle, part)?;
+        let (prefix, name) = object.rsplit_once('/').expect("canonical object layout");
+        let mut parent = self.vault.root.try_clone()?;
+        for part in prefix.split('/') {
+            parent = directory(&parent, part)?;
         }
-        let names = directory_names(&directory_handle)?;
-        let mut inventory = if names.is_empty() || names == [OBJECT_MARKER] {
-            validate_previous(None)?;
-            let root = descriptor_path(&directory_handle);
-            if names.is_empty() {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(root.join(OBJECT_MARKER))?
-                    .write_all(b"ocfl_object_1.1\n")?;
-            } else if read_small(&directory_handle, OBJECT_MARKER, 30)? != b"ocfl_object_1.1\n" {
-                return Err(Error::msg("Invalid uncommitted Object declaration"));
-            }
-            Inventory {
-                id: id.into(),
-                spec: "https://ocfl.io/1.1/spec/#inventory".into(),
-                head: String::new(),
-                digest_algorithm: "sha512".into(),
-                content_directory: "content".into(),
-                manifest: BTreeMap::new(),
-                versions: BTreeMap::new(),
-                extra: BTreeMap::new(),
-            }
-        } else {
-            let (inventory, issues) = acknowledged(id, &directory_handle)?;
-            if !issues.is_empty() || !inventory.extra.is_empty() {
-                return Err(Error::msg("Object publication requires reconciliation"));
-            }
-            verify_manifest(&directory_handle, &inventory)?;
-            validate_previous(Some(inventory.head.parse()?))?;
-            inventory
-        };
+        let (directory_handle, mut inventory, first) =
+            match confined_open(&parent, name, OFlags::DIRECTORY) {
+                Ok(existing) => {
+                    let (inventory, issues) = acknowledged(id, &existing)?;
+                    if !issues.is_empty() || !inventory.extra.is_empty() {
+                        return Err(Error::msg("Object publication requires reconciliation"));
+                    }
+                    verify_manifest(&existing, &inventory)?;
+                    validate_previous(Some(inventory.head.parse()?))?;
+                    (existing, inventory, None)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    validate_previous(None)?;
+                    let staging =
+                        directory(&self.vault.transaction_directory()?, "first-publication")?;
+                    // The Vault lock excludes other Rust publishers. This private slot
+                    // contains only unpublished output, never custody or acknowledged bytes.
+                    match fs::remove_dir_all(descriptor_path(&staging).join("pending")) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    mkdirat(&staging, "pending", Mode::RWXU)?;
+                    let pending = confined_open(&staging, "pending", OFlags::DIRECTORY)?;
+                    fs::write(
+                        descriptor_path(&pending).join(OBJECT_MARKER),
+                        b"ocfl_object_1.1\n",
+                    )?;
+                    let inventory = Inventory {
+                        id: id.into(),
+                        spec: "https://ocfl.io/1.1/spec/#inventory".into(),
+                        head: String::new(),
+                        digest_algorithm: "sha512".into(),
+                        content_directory: "content".into(),
+                        manifest: BTreeMap::new(),
+                        versions: BTreeMap::new(),
+                        extra: BTreeMap::new(),
+                    };
+                    (pending, inventory, Some(staging))
+                }
+                Err(error) => return Err(error.into()),
+            };
         let version = Version::successor(inventory.head.parse().ok())?;
         inventory.head = version.to_string();
 
@@ -230,6 +239,10 @@ impl Publication<'_> {
             return Err(Error::msg("Published Object did not verify"));
         }
         verify_manifest(&directory_handle, &published)?;
+        if let Some(staging) = first {
+            renameat_with(&staging, "pending", &parent, name, RenameFlags::NOREPLACE)?;
+            boundary("object-renamed");
+        }
         Ok(version)
     }
 }

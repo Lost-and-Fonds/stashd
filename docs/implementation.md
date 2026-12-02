@@ -73,9 +73,10 @@ specifications distinguishable from verified behaviour.
 3. **Preservation — local writer, transaction and projection slices verified.**
    Single Objects, exact pins, custody sealing, plan/ack replay, completion
    and custody release use the PHP-compatible archival format. Bidirectional
-   local fixture reads and replay are verified. Still extend first-version
-   faults, damaged-journal enumeration, complete independent contract mapping
-   and storage/repair coverage.
+   local fixture reads and replay are verified. First publication now exposes
+   only a complete v1, with independently observed process-death and short-write
+   evidence. Remaining gaps include damaged-journal enumeration, update
+   reconciliation and storage/repair coverage.
 4. **One end-to-end Filesystem slice verified.** Catalogue/Stash linkage,
    bounded per-file acquisition and custody, exact-version Broadcast after
    source deletion and recovery across output publication are exercised.

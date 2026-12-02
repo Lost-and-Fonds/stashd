@@ -89,6 +89,15 @@ No power-loss or distributed-writer guarantee is asserted. Revisit rocfl for
 independent standard validation and an upstream atomic writer that meets the
 crash contract.
 
+The first version has no previous acknowledgement to fall back to. Rust
+builds and verifies the complete Object in a private scratch slot under
+`extensions/stashd-transactions/first-publication`, then renames it without
+replacement into its canonical layout path. Retry clears only this private
+slot under the Vault lock; it is never custody, a journal or a published
+Object. The rename requires the staging and object parent to share a mount.
+Legacy incomplete canonical Objects still require explicit reconciliation;
+existing acknowledged Objects retain the root-sidecar update boundary.
+
 `vault:rebuild-projection` holds the same publication lock from physical
 scan through SQL replacement. Per-Item failures discard that Item's
 entire row group, while unsafe/incomplete root discovery and SQL failures

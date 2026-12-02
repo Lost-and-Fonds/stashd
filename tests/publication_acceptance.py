@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import signal
 import subprocess
@@ -126,6 +127,100 @@ def interop(workspace, php_core, existing):
     print("PHP↔Rust publication, identity preimages, history, verified pins and rejection checks: passed", flush=True)
 
 
+def kill_at(fault_binary, env, command, point):
+    with subprocess.Popen(
+        [str(fault_binary), *command], cwd=PROJECT, env={**env, "STASHD_PUBLICATION_PAUSE": point},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as process:
+        def stopped():
+            if process.poll() is not None:
+                raise AssertionError((point, process.communicate()))
+            return "\nState:\tT" in Path(f"/proc/{process.pid}/status").read_text()
+
+        try:
+            await_state(stopped)
+            assert process.poll() is None
+            process.kill()
+            assert process.wait(timeout=5) == -signal.SIGKILL
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+
+
+def first_publication_contract(workspace, php_core, fault_binary):
+    uri = "urn:example:publication:first"
+    item, asset = identities(uri, "master")
+    source = workspace / "first-publication-bytes"
+    source.write_bytes(b"first exact bytes")
+    for command, object_id in [
+        (["asset:import", uri, "master", "payload", str(source)], asset),
+        (["item:commit", uri, '{"label":"first"}'], item),
+    ]:
+        for point in ("staged-content", "version-renamed", "root-sidecar-renamed", "object-renamed"):
+            with tempfile.TemporaryDirectory(dir=workspace) as folder:
+                vault = Path(folder)
+                env = application(vault)
+                reply(env, "vault:init")
+                kill_at(fault_binary, env, command, point)
+                directory = object_path(vault, object_id)
+                if point == "object-renamed":
+                    before = snapshot(directory)
+                    physical(vault, object_id, "v1")
+                    assert snapshot(directory) == before
+                else:
+                    assert not directory.exists(), f"first Object exposed at {point}"
+                    assert cli(env, "vault:inspect-object", object_id, check=False).returncode != 0
+                    assert reply(env, *command)["version"] == "v1"
+                    staged = vault / "extensions/stashd-transactions/first-publication"
+                    assert not list(staged.iterdir())
+                inventory = physical(vault, object_id, "v1")
+                assert set(inventory["versions"]) == {"v1"}
+                if object_id == asset:
+                    assert (directory / "v1/content/payload").read_bytes() == source.read_bytes()
+                    php(php_core, vault, "asset:inspect", object_id, "v1")
+                else:
+                    assert php(php_core, vault, "item:inspect", object_id, "v1")["metadata"] == {"label": "first"}
+    print("First Asset and Item appear only with complete v1; killed private staging is retryable: passed", flush=True)
+
+
+def first_publication_storage_failure(workspace, fault_binary):
+    vault = workspace / "write-limit"
+    vault.mkdir()
+    env = application(vault)
+    reply(env, "vault:init")
+    uri = "urn:example:publication:write-limit"
+    item, _ = identities(uri, "unused")
+    directory = object_path(vault, item)
+    command = ["item:commit", uri, '{"label":"write limit"}']
+    with subprocess.Popen(
+        [str(fault_binary), *command], cwd=PROJECT,
+        env={**env, "STASHD_PUBLICATION_PAUSE": "staged-content"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as process:
+        try:
+            status = Path(f"/proc/{process.pid}/status")
+            await_state(lambda: "\nState:\tT" in status.read_text())
+            # Earlier content writes succeeded. Force the kernel to truncate the
+            # next inventory write and reject completion, inside the real writer.
+            resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (256, 256))
+            resource.prlimit(process.pid, resource.RLIMIT_CORE, (0, 0))
+            process.send_signal(signal.SIGCONT)
+            assert process.wait(timeout=5) == -signal.SIGXFSZ
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+    pending = vault / "extensions/stashd-transactions/first-publication/pending"
+    partial = list(pending.glob("v1.tmp-*/inventory.json"))
+    assert len(partial) == 1 and partial[0].stat().st_size == 256
+    assert not directory.exists()
+    assert reply(env, *command)["version"] == "v1"
+    physical(vault, item, "v1")
+    assert not pending.exists()
+    print("Kernel short inventory write was physically observed, remained private, and permitted retry: passed", flush=True)
+
+
 def crash_contract(workspace, fault_binary):
     template = workspace / "crash-template"
     template.mkdir()
@@ -150,23 +245,7 @@ def crash_contract(workspace, fault_binary):
             env = application(vault)
             directory = object_path(vault, object_id)
             prior = snapshot(directory / "v1")
-            with subprocess.Popen(
-                [str(fault_binary), *command], cwd=PROJECT, env={**env, "STASHD_PUBLICATION_PAUSE": point},
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            ) as process:
-                def stopped():
-                    status = Path(f"/proc/{process.pid}/status").read_text()
-                    return "\nState:\tT" in status
-
-                try:
-                    await_state(stopped)
-                    assert process.poll() is None
-                    os.kill(process.pid, signal.SIGKILL)
-                    assert process.wait(timeout=5) == -signal.SIGKILL
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                    process.communicate(timeout=5)
+            kill_at(fault_binary, env, command, point)
             evidence = snapshot(vault)
             result = reply(env, "vault:inspect-object", object_id)
             assert snapshot(directory / "v1") == prior
@@ -195,6 +274,8 @@ def main():
         workspace = Path(folder)
         existing = extract_reference(args.php_evidence, workspace)
         interop(workspace, args.php_core.resolve(), existing)
+        first_publication_contract(workspace, args.php_core.resolve(), args.fault_binary.resolve())
+        first_publication_storage_failure(workspace, args.fault_binary.resolve())
         crash_contract(workspace, args.fault_binary.resolve())
 
 
