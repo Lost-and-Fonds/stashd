@@ -8,6 +8,7 @@ use std::time::Duration;
 use laravel::{Error, Result, task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
@@ -345,8 +346,7 @@ async fn exchange(
                 if id.is_empty()
                     || id == request_id
                     || callbacks.len() >= 16_384
-                    || id.len() > 256
-                    || !callbacks.insert(id.clone())
+                    || !callbacks.insert(<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
                 {
                     return Err(Error::msg("Unexpected or excessive RPC capability call"));
                 }

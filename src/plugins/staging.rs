@@ -115,7 +115,13 @@ impl Staging {
             }
             "stashd:plugin/io-host.staged-writer.write" => {
                 let fields = record(&params, &["self", "bytes"])?;
-                let bytes: Vec<u8> = serde_json::from_value(fields["bytes"].clone())?;
+                let bytes = fields["bytes"]
+                    .as_array()
+                    .ok_or_else(|| Error::msg("Expected a WIT byte list"))?
+                    .iter()
+                    .map(|byte| byte.as_u64().and_then(|number| u8::try_from(number).ok()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::msg("Invalid WIT byte value"))?;
                 let remaining = MAX_BYTES - self.written;
                 let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
                     unreachable!()

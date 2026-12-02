@@ -253,6 +253,11 @@ Run the full 16 MiB quota check with `--binary target/release/stashd-core
 writes exhaust the real invocation allowance; subsequent small writes and
 finish cannot make that writer usable. No artifact is adopted. The debug
 build reached the RPC deadline first in this high-volume case.
+The wire peer also uses a 1,400-byte correlation ID within both frame
+budgets and checks the exact response echo. The earlier 256-byte check
+rejected that valid request. The host now records fixed-size ID digests to
+bound duplicate detection and decodes staging bytes without cloning the JSON
+array; a later invalid u8 prevents any adoption.
 
 ## Measured Filesystem round trip
 
@@ -288,6 +293,27 @@ filesystem caches are not controlled; the small sample does not isolate
 query, hashing, process boot or queue costs. Each implementation produced
 204 Attempts, verified both unchanged histories and repeat inodes, and
 rejected the corruption control.
+
+The same immutable Rust executables and PHP copy were then run at larger
+scales. All completed rows passed the same physical and external checks:
+
+| Profile and size | First / unchanged ingest, s | First / repeat Broadcast, s | App CPU, s | App peak sampled RSS, KiB | DB CPU, s / peak MiB |
+|---|---:|---:|---:|---:|---:|
+| PHP 1,000 | 368.829 / 373.159 | 10.452 / 10.797 | 478.812 | 75,736 | 227.570 / 168.4 |
+| Rust debug 1,000 | 45.955 / 24.401 | 9.574 / 11.477 | 71.077 | 50,380 | 15.803 / 122.7 |
+| Rust release 1,000 | 15.018 / 9.325 | 4.929 / 4.463 | 11.305 | 29,560 | 12.517 / 121.1 |
+| Rust debug 10,000 | 429.772 / 253.526 | 98.390 / 99.640 | 664.837 | 50,564 | 179.602 / 341.2 |
+| Rust release 10,000 | 152.345 / 130.453 | 44.829 / 46.431 | 106.874 | 29,720 | 168.776 / 369.0 |
+
+Rust release maintained about 66 first-ingest Items/s at 1,000 and 10,000
+while unchanged ingestion grew from 9.325 to 130.453 seconds (14× for 10×
+input). Bounded application RSS remained roughly flat; database CPU grew
+faster than item count. `admit_acquisition` recounts Run-wide rows and searches
+for fresh work on every refill, so this is a concrete SQL profiling candidate;
+the measurements do not attribute the growth to that query. No production
+optimisation is inferred from these samples. The first PHP 10,000 invocation
+lost its shell supervisor; the report was not complete and is not included.
+It was restarted under an isolated user service.
 
 The common harness expects PDO PostgreSQL and iconv on the **host** PHP.
 If not enabled in the system CLI they can be supplied as isolated, ABI-matched

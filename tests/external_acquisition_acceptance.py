@@ -137,11 +137,13 @@ def contract(workspace, sdk, reference, fault_binary, url, sql, exercise_quota):
     print("Live revoked acquisition Attempt could stage privately but could not seal custody: passed", flush=True)
 
     before = snapshot(vault)
-    for case in ("forged", "unknown", "duplicate", "empty-deficiencies", "dropped", "error"):
+    for case in ("forged", "unknown", "duplicate", "empty-deficiencies", "dropped", "invalid-byte", "error"):
         run = discover("acquisition-peer", peer, f"acq-{case}")
         reply(env, "input:acquire", run)
         reply(env, "operations:work")
         assert reply(env, "input:admission", run)["failed"] == 1, case
+        if case == "invalid-byte":
+            assert pages(env, "input:acquisitions", run)[0]["error"] == "Invalid WIT byte value"
         assert snapshot(vault) == before
     if exercise_quota:
         run = discover("acquisition-peer", peer, "acq-quota")

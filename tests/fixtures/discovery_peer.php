@@ -52,10 +52,11 @@ switch ($call['method']) {
 $message = function (string $method, array $params) use ($header): array {
     static $id = 0;
     ++$id;
-    send($header + ['kind' => 'request', 'id' => (string) $id, 'method' => 'stashd:plugin/' . $method,
+    $correlation = $id === 1 ? str_repeat('opaque:', 200) : (string) $id;
+    send($header + ['kind' => 'request', 'id' => $correlation, 'method' => 'stashd:plugin/' . $method,
          'params' => (object) $params]);
     $response = receive();
-    need($response['invocation'] === $header['invocation'] && $response['id'] === (string) $id);
+    need($response['invocation'] === $header['invocation'] && $response['id'] === $correlation);
     return $response;
 };
 $variant = fn (string $tag, mixed $value) => ['tag' => $tag, 'value' => $value];
@@ -69,6 +70,10 @@ if ($call['method'] === 'stashd:plugin/input-plugin.acquire') {
     $writer = $io('staging-area.create', ['self' => $area, 'media-type' => 'application/octet-stream',
         'metadata' => $evidence])['ok'];
     need($io('staged-writer.write', ['self' => $writer, 'bytes' => [0, 255, 128, 65]]) === ['ok' => null]);
+    if ($mode === 'acq-invalid-byte') {
+        $io('staged-writer.write', ['self' => $writer, 'bytes' => [0, 256]]);
+        exit(3);
+    }
     if ($mode === 'acq-quota') {
         // Chunks fit the advertised frame. Exhaust the separate invocation
         // storage allowance and verify the failed writer stays unfinalizable.
