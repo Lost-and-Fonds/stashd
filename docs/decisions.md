@@ -210,8 +210,8 @@ manifest, wire or package artifact formats. No tag fallback is permitted.
 
 Use close-on-exec on inherited descriptors before `prlimit`/Bubblewrap,
 `kill_on_drop` for Tokio ownership and explicit supervisor cleanup for normal,
-timed-out, cancelled and failed exchanges. There is no OCI distribution path,
-aggregate per-plugin cgroup/process count or credential grant. Probe grants no
+timed-out, cancelled and failed exchanges. There is no OCI distribution path
+or credential grant. Probe grants no
 callbacks; resolve grants at most 100 diagnostic callbacks and logs only
 host-owned correlation fields.
 
@@ -222,6 +222,15 @@ terminate the PID namespace and observe that pidfd become readable before
 reaping the launcher; waiting only for the wrapper does not prove descendant
 reaping. The Database does not hold the pidfd and a new process cannot
 reconstruct its authority by trusting an old numeric PID.
+
+An explicitly delegated cgroup v2 profile puts all invocations of the same
+plugin ID in one configured leaf, regardless of package revision or worker.
+The process enters before exec. Group population, a short deployment flock
+and a plugin lock serialize conservative memory/task reservations across
+CLI processes. Contention defers the same Demand without a retry debit.
+The profile uses kernel ceilings and does not use OOM or fork failure as
+its admission policy. See [plugin deployment capacity](storage.md#plugin-deployment-capacity)
+for deployment assumptions and limits beyond this profile.
 
 Use the framework's logging for safe metadata and typed event dispatch when
 Event Management has emitted facts. Do not equate an app dispatch, queue or

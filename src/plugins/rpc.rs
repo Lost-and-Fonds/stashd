@@ -17,6 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
+use super::capacity::{Admission, CapacityConfig};
 use super::packages::{Input, Packages};
 use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
@@ -160,8 +161,12 @@ async fn invoke(
         return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
     }
     let selected = revision.clone();
-    let input =
-        task::spawn_blocking(move || packages.input(&plugin, &selected, &component)).await??;
+    let capacity = laravel::config().section::<CapacityConfig>().clone();
+    let (input, admission) = task::spawn_blocking(move || {
+        let input = packages.input(&plugin, &selected, &component)?;
+        Ok::<_, Error>((input, capacity.reserve(&plugin)?))
+    })
+    .await??;
     let mut console_signals = if matches!(method, InputMethod::CanResolve | InputMethod::Resolve) {
         Some((
             signal(SignalKind::terminate())?,
@@ -171,7 +176,13 @@ async fn invoke(
         // The Operations worker drains its claimed Attempt at shutdown.
         None
     };
-    let (mut child, info, ready) = sandbox(input)?;
+    let mut admission = admission;
+    let (mut child, info, ready) = sandbox(input, admission.as_ref())?;
+    // The launcher is already a member of the reserved group by the time
+    // spawn returns. Other processes can now count its physical reservation.
+    let _plugin_lock = admission
+        .take()
+        .map(|Admission { plugin_lock, .. }| plugin_lock);
     let launcher = child.id().ok_or_else(|| Error::from(TeardownFailed))?;
     let namespace =
         match tokio::time::timeout(NAMESPACE_TIMEOUT, namespace_pidfd(info, launcher)).await {
@@ -266,7 +277,10 @@ async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Resu
     Ok(())
 }
 
-fn sandbox(input: Input) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
+fn sandbox(
+    input: Input,
+    admission: Option<&Admission>,
+) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
     let (reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
     let info = tokio::net::UnixStream::from_std(reader)?;
@@ -274,6 +288,7 @@ fn sandbox(input: Input) -> Result<(Child, tokio::net::UnixStream, UnixStream)> 
     let (gated, ready) = UnixStream::pair()?;
     let gate_fd = gated.as_raw_fd();
     let parent = std::process::id() as i32;
+    let placement = admission.map(|admission| admission.placement.as_raw_fd());
     let mut command = Command::new("/usr/bin/prlimit");
     command
         .args([
@@ -343,6 +358,11 @@ fn sandbox(input: Input) -> Result<(Child, tokio::net::UnixStream, UnixStream)> 
             }
             if libc::getppid() != parent {
                 return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            if let Some(fd) = placement
+                && libc::write(fd, c"0\n".as_ptr().cast(), 2) != 2
+            {
+                return Err(io::Error::last_os_error());
             }
             if libc::syscall(
                 libc::SYS_close_range,

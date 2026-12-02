@@ -1,8 +1,10 @@
+mod capacity;
 mod discovery;
 mod packages;
 mod rpc;
 mod staging;
 
+pub(crate) use capacity::CapacityBusy;
 pub(crate) use discovery::{DiscoveryBatch, DiscoveryProgress, MAX_DISCOVERIES};
 pub(crate) use packages::Packages;
 pub(crate) use rpc::{

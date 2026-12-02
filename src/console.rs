@@ -408,6 +408,13 @@ async fn drain_work(
             {
                 return Err(error);
             }
+            Err(error)
+                if error
+                    .downcast_ref::<crate::plugins::CapacityBusy>()
+                    .is_some() =>
+            {
+                Outcome::Deferred
+            }
             Err(error) => Outcome::Failed(error.to_string()),
         };
         operations::finish(&attempt, outcome).await?;
@@ -686,6 +693,9 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                       AND t.lease_until > clock_timestamp()
                 ) THEN 'running'
                 WHEN pending.retry_failures >= {retry_limit} THEN 'needs_attention'
+                WHEN pending.available_at > clock_timestamp() AND (
+                    SELECT outcome FROM attempts WHERE demand_id=pending.id ORDER BY id DESC LIMIT 1
+                ) = 'deferred' THEN 'waiting_capacity'
                 WHEN pending.available_at > clock_timestamp() THEN 'retry_delayed'
                 ELSE 'queued' END, 'predecessor', a.predecessor,
             'cancel_requested_at', a.cancel_requested_at, 'cancelled_at', a.cancelled_at,
@@ -704,7 +714,7 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
         )::text
         FROM assignments a
         LEFT JOIN LATERAL (
-            SELECT retry_failures, available_at FROM demands WHERE assignment_id=a.id AND finished_at IS NULL
+             SELECT id, retry_failures, available_at FROM demands WHERE assignment_id=a.id AND finished_at IS NULL
             ORDER BY id LIMIT 1
         ) pending ON true
         WHERE a.id = {assignment}::text::uuid"

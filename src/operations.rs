@@ -299,6 +299,7 @@ pub enum Outcome<T> {
     Succeeded(T),
     Failed(String),
     Retryable(String),
+    Deferred,
     Paused,
 }
 
@@ -314,6 +315,7 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
         ),
         Outcome::Failed(error) => ("failed", None, Some("permanent"), Some(error)),
         Outcome::Retryable(error) => ("failed", None, Some("retryable"), Some(error)),
+        Outcome::Deferred => ("deferred", None, None, None),
         Outcome::Paused => ("paused", None, None, None),
     };
     let demand = &attempt.demand;
@@ -333,6 +335,13 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
             query!(
                 tx, "UPDATE assignments SET pause='paused'
                      WHERE id={assignment}::text::uuid AND pause='requested'"
+            ).update().await?;
+            state
+        } else if state == "deferred" {
+            query!(
+                tx,
+                "UPDATE demands SET available_at=clock_timestamp() + interval '1 second'
+                 WHERE id={demand}::text::uuid"
             ).update().await?;
             state
         } else if failure_kind == Some("retryable") {

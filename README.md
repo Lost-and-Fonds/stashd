@@ -78,3 +78,5 @@ target/debug/stashd-core input:external minimal-input SHA256_REVISION input can-
 
 Use the exact `revision` in the install receipt. The host requires Bubblewrap;
 see the [published SDK acceptance checks](docs/verification.md#reproduce-the-plugin-checks).
+See [plugin deployment capacity](docs/storage.md#plugin-deployment-capacity)
+for kernel-backed process, memory and CPU limits across processes.

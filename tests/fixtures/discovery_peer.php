@@ -182,6 +182,18 @@ if ($mode === 'over-limit') {
     ], $pipes);
     need(is_resource($descendant));
     proc_close($descendant);
+} elseif ($mode === 'capacity-live') {
+    need($commit([$item], $variant('more', ['value' => 'capacity-ready'])) === ['ok' => null]);
+    $children = [];
+    for ($i = 0; $i < 12; ++$i) {
+        $child = @proc_open(['/usr/bin/sleep', '67'], [
+            0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w'],
+        ], $pipes);
+        if (is_resource($child)) {
+            $children[] = $child;
+        }
+    }
+    sleep(19);
 } elseif ($mode === 'refresh') {
     $baseline = $request['refresh-state']['value'] ?? null;
     $message('progress-host.report-progress', ['progress' => ['stage' => 'discovering', 'fraction' => null]]);

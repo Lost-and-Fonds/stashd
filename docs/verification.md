@@ -150,6 +150,14 @@ The test advances later retry deadlines after checking the stored backoff;
   namespace exit, and only then completes cancellation. The earlier batch,
   its continuation and SQL history remain visible. Queued cancellation
   produces zero Attempts.
+- `plugin_capacity_acceptance.py` runs in a delegated cgroup on this host.
+  It observes Bubblewrap, PHP and their descendants in the configured leaf,
+  the kernel task ceiling and a real rejected fork (`pids.events`). Two new
+  host processes independently hit per-plugin and deployment reservation
+  limits; another durable Assignment defers with no error or retry debit.
+  Once the cancelled namespace is reaped, the separate Assignment completes.
+  This is a single-host process/placement proof, not an adaptive host or
+  storage-governor demonstration.
 
 ## Reproduce the preservation checks
 

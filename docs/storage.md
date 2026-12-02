@@ -45,3 +45,39 @@ new supported deployment. See Linux
 [`openat2(2)`](https://man7.org/linux/man-pages/man2/openat2.2.html),
 [`rename(2)`](https://man7.org/linux/man-pages/man2/rename.2.html) and
 [`flock(2)`](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+## Plugin deployment capacity
+
+For the bounded single-host profile, set `STASHD_PLUGIN_CGROUP` in **every**
+Core launcher/worker for the deployment to the same dedicated cgroup v2
+directory. All must be under an ancestor delegated to their service user.
+Use separate sibling subgroups for Core's own processes and for plugins.
+Enable `+cpu +memory +pids` in both the delegated ancestor and the plugin
+directory, with no host processes in those two internal nodes. Give the
+plugin directory finite `cpu.max`, `memory.max` and `pids.max`. Create one
+empty leaf cgroup named `sha256(exact UTF-8 plugin ID)` for each allowed
+plugin, with its own finite limits. Revisions of a plugin share that leaf.
+For example, compute a directory name with
+`printf '%s' minimal-input | sha256sum`. Quiesce these launchers before moving,
+recreating, or changing the policy of the delegated hierarchy.
+
+Core enters the launcher into the leaf before Bubblewrap runs. The kernel
+accounts for descendants and enforces both leaf and parent limits. A plugin
+runs at most one invocation at a time in this profile. Before starting
+another, Core observes the populated leaves under a shared kernel lock and
+reserves their declared memory and task ceilings against the parent. A
+worker death cannot make a still-populated leaf available. CPU is throttled
+by the kernel; this configuration does not allocate storage, I/O or network
+budgets or adjust to host pressure. It is scoped to this host and to processes
+using this configuration; unset is the development profile with only the
+existing invocation-local limits. The Core host/worker pool itself still
+needs its own deployment budget.
+
+Independent kernel and durable Operations test, in a new disposable service:
+
+```sh
+systemd-run --user --unit "stashd-capacity-$RANDOM" --wait --pipe --collect \
+  --property=Delegate=yes --property=DelegateSubgroup=supervisor \
+  --property=WorkingDirectory="$PWD" \
+  /usr/bin/python3 -B tests/plugin_capacity_acceptance.py
+```
