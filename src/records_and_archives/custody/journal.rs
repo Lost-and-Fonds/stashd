@@ -97,7 +97,6 @@ struct Incarnation {
 }
 
 pub(super) struct Scope {
-    directory: File,
     id: ScopeId,
     sha512: Option<String>,
     pub(super) sequence: u64,
@@ -120,9 +119,8 @@ pub(super) struct Scope {
 }
 
 impl Scope {
-    fn empty(id: ScopeId, directory: File) -> Self {
+    fn empty(id: ScopeId) -> Self {
         Self {
-            directory,
             id,
             sha512: None,
             sequence: 0,
@@ -381,8 +379,8 @@ impl Scope {
         directory: File,
         has_head: bool,
     ) -> Result<Self> {
-        let mut scope = Self::empty(id, directory);
-        let entries = names(&scope.directory, MAX_RECORDS as usize + 64)?;
+        let mut scope = Self::empty(id);
+        let entries = names(&directory, MAX_RECORDS as usize + 64)?;
         let saved_head: Option<Head> = if has_head {
             let (head, _): (Head, _) = read_record(&storage.scopes, &head_name(id))?;
             if head.sequence == 0 {
@@ -407,7 +405,7 @@ impl Scope {
                     "Custody journal has a gap or contradictory decision tail",
                 ));
             }
-            let (record, hash): (Record, _) = read_record(&scope.directory, &name)?;
+            let (record, hash): (Record, _) = read_record(&directory, &name)?;
             if record.format != FORMAT
                 || record.vault != storage.profile.vault()
                 || record.scope != id
@@ -447,7 +445,7 @@ impl Scope {
             }
         }
         // Complete a surviving decision's durability before permitting any later effect.
-        scope.directory.sync_all()?;
+        directory.sync_all()?;
         if scope.sequence > acknowledged {
             scope.save_head(
                 storage,
@@ -664,8 +662,7 @@ impl Journal {
                     format!("Custody scope creation uncertain: {error}"),
                 ));
             }
-            let dir = directory(&storage.scopes, &name, false, true)?;
-            self.scopes.insert(id, Scope::empty(id, dir));
+            self.scopes.insert(id, Scope::empty(id));
         }
         self.scope(id)
     }
@@ -689,6 +686,7 @@ impl Journal {
                 "Custody decision limit exceeded",
             ));
         }
+        let directory = directory(&storage.scopes, &id.to_string(), false, true)?;
         // Apply only in memory first. If either persistence barrier fails, no
         // reader or mutator may use this in-memory state ahead of recovery.
         scope.apply(&event, sequence)?;
@@ -706,11 +704,10 @@ impl Journal {
         } else {
             Install::Append
         };
-        let saved =
-            install(&scope.directory, &record_name(sequence), &record, mode).and_then(|hash| {
-                scope.save_head(storage, sequence, &hash)?;
-                Ok(hash)
-            });
+        let saved = install(&directory, &record_name(sequence), &record, mode).and_then(|hash| {
+            scope.save_head(storage, sequence, &hash)?;
+            Ok(hash)
+        });
         match saved {
             Ok(hash) => {
                 scope.sequence = sequence;

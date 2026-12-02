@@ -18,7 +18,7 @@ atomic Broadcast, or hostile-writer safety.
 
 | Environment | Evidence and scope |
 |---|---|
-| Btrfs | Full production process-crash, custody and Broadcast acceptance on Linux `7.2.11-arch1-1`; the syscall probe also passed. |
+| Btrfs | Process-crash, custody and Broadcast acceptance on Linux `7.2.11-arch1-1`; the syscall probe also passed. This is experimental evidence, without abrupt-host-restart or power-loss qualification. |
 | tmpfs | Probe passed on the same kernel. Suitable for disposable input/output tests, not the authoritative durable Vault. |
 | ext4 and XFS | Linux documents `O_TMPFILE`, `RENAME_NOREPLACE` and local `flock` for current implementations. Plausible supported capabilities; complete Stashd acceptance on dedicated ext4/XFS volumes has not run here. |
 | OpenZFS | Linux support is version-sensitive (for example [OpenZFS #14301](https://github.com/openzfs/zfs/issues/14301)). No ZFS volume was available for an acceptance run. A Vault does not require linkable `O_TMPFILE`; a Broadcast destination does. Test each role on the intended dataset, with no nested dataset between staging and the canonical Object. |

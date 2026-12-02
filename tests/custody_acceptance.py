@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
+import resource
 import select
 import shutil
 import signal
@@ -513,6 +514,25 @@ def control_under_saturation(vault):
         print(f"Two verification slots saturated; status, renew and cancel took {min(measurements):.1f}–{max(measurements):.1f} ms including CLI startup")
 
 
+def bounded_descriptors(vault):
+    scopes = [str(uuid4()) for _ in range(64)]
+    prior = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (40, prior[1]))
+    try:
+        with vault.authority() as authority:
+            for scope in scopes:
+                vault.submit("activate", **vault.activation(scope))
+            assert len(list(Path(f"/proc/{authority.pid}/fd").iterdir())) < 40
+        with vault.authority():
+            status = vault.submit("status")
+            assert status["recovery"]["scopes"] == len(scopes) and status["quarantined_scopes"] == 0
+            for scope in (scopes[0], scopes[-1]):
+                assert vault.submit("inspect", scope=scope)["epoch"] == 1
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, prior)
+    print("64 scopes admitted and replayed with a 40-descriptor limit")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fault_binary", type=Path)
@@ -569,6 +589,7 @@ def main():
                 assert limited.submit("inspect", scope=scope)["epoch"] == 1
         aggregate_limits(Vault(root / "entry-limit", binary))
         aggregate_limits(Vault(root / "byte-limit", binary), byte_limit=True)
+        bounded_descriptors(Vault(root / "descriptor-limit", binary))
         control_under_saturation(Vault(root / "saturated", binary))
         cancel_during_verification(Vault(root / "verification-race", binary))
         lost_reply_to_live_authority(Vault(root / "client-loss", binary))

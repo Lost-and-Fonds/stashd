@@ -587,29 +587,22 @@ impl Service {
             current.binding.clone()
         };
         let _keep_prepared = self.storage.read_preparations()?;
-        let (_, header) = self
+        let (directory, prepared) = self
             .storage
             .prepared_record(id)
             .map_err(|error| failure(FailureKind::Integrity, error.to_string()))?;
-        if header.request.scope != scope || header.request.grant != grant {
+        if prepared.request.scope != scope || prepared.request.grant != grant {
             return Err(failure(
                 FailureKind::Conflict,
                 "Prepared payload belongs to a different custody grant",
             ));
         }
-        let prepared = self
+        let mut file = self
             .storage
-            .verify_prepared(id)
+            .verify_payload(&directory, &prepared)
             .map_err(|error| failure(FailureKind::Integrity, error.to_string()))?;
-        if prepared != header {
-            return Err(failure(
-                FailureKind::Integrity,
-                "Prepared payload changed during verification",
-            ));
-        }
         if let Some(capture) = &capture {
             capture.check(binding.as_ref(), &prepared.request.key)?;
-            let mut file = self.storage.verified_payload(&prepared)?;
             capture.verify_payload(&mut file, scope, binding.as_ref().expect("checked binding"))?;
         }
         #[cfg(feature = "custody-fault-injection")]

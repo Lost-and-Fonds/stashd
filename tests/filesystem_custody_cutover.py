@@ -125,7 +125,7 @@ def cancel_and_source_change(vault, sql):
         decisions(vault, scope, ["activate", "revoke"])
         assert vault.submit("inspect", scope=scope)["accepted"] == 0
 
-    (assignment, scope), _, _, _ = fixture(vault, sql, "cancel-before")
+    (assignment, scope), _, _, input_id = fixture(vault, sql, "cancel-before")
     path = vault.root.parent / "cancel-gate"
     vault.env["STASHD_CUSTODY_VERIFICATION_GATE"] = str(path)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gate:
@@ -141,6 +141,15 @@ def cancel_and_source_change(vault, sql):
             decisions(vault, scope, ["activate", "stop"])
             assert not journal(vault.root, scope).exists()
     vault.env.pop("STASHD_CUSTODY_VERIFICATION_GATE")
+    discovery = sql(f"SELECT run_id FROM acquisitions WHERE assignment_id='{assignment}'")
+    status = call(vault, "input:admission", discovery)
+    assert status["status"] == "cancelled" and status["cancelled"] == 1 and status["outstanding"] == 0
+    assert call(vault, "input:acquisitions", discovery)["items"][0]["status"] == "cancelled"
+    with vault.authority():
+        followup, next_scope = schedule(vault, sql, input_id)
+        assert followup != assignment and next_scope != scope
+        call(vault, "operations:work")
+        assert receipt(vault, followup)["status"] == "preserved"
 
     (assignment, scope), source, data, _ = fixture(vault, sql, "cancel-after")
     with vault.authority(), vault.process("operations:work", pause="acquisition-custody-accepted") as worker:

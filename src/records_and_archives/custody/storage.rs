@@ -393,7 +393,12 @@ impl Storage {
 
     pub(super) fn verify_prepared(&self, id: PreparationId) -> Result<Prepared> {
         let (directory, prepared) = self.prepared_record(id)?;
-        let payload = read_immutable(&directory, "payload")?;
+        self.verify_payload(&directory, &prepared)?;
+        Ok(prepared)
+    }
+
+    pub(super) fn verify_payload(&self, directory: &File, prepared: &Prepared) -> Result<File> {
+        let mut payload = read_immutable(directory, "payload")?;
         if payload.metadata()?.len() != prepared.evidence.size
             || prepared.evidence.size > prepared.request.grant.maximum_bytes
             || Evidence::measure(&payload)? != prepared.evidence
@@ -403,18 +408,19 @@ impl Storage {
         payload.sync_all()?;
         directory.sync_all()?;
         self.prepared.sync_all()?;
-        Ok(prepared)
+        payload.rewind()?;
+        Ok(payload)
     }
 
     pub(super) fn verified_payload(&self, exact: &Prepared) -> Result<File> {
-        if self.verify_prepared(exact.id)? != *exact {
+        let (directory, prepared) = self.prepared_record(exact.id)?;
+        if prepared != *exact {
             return Err(failure(
                 FailureKind::Integrity,
                 "Accepted preparation contradicts custody",
             ));
         }
-        let (directory, _) = self.prepared_record(exact.id)?;
-        read_immutable(&directory, "payload")
+        self.verify_payload(&directory, exact)
     }
 
     pub(super) fn release_payload(&self, exact: &Prepared) -> Result<()> {
