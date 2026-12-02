@@ -94,6 +94,49 @@ async fn custody_request(
     Ok(())
 }
 
+/// Schedule isolated prepared-payload proof work in Operations.
+#[command("operations:custody-schedule")]
+async fn custody_schedule(
+    item: String,
+    basis: String,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let assignment = operations::custody::schedule(config.root()?, item, basis).await?;
+    console.line(serde_json::json!({"assignment_id":assignment}).to_string());
+    Ok(())
+}
+
+/// Claim and execute one isolated custody proof offer.
+#[command("operations:custody-work")]
+async fn custody_work(
+    source: PathBuf,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    if let Some(execution) = operations::custody::work(config.root()?, source).await? {
+        console.line(serde_json::to_string(&execution)?);
+    }
+    Ok(())
+}
+
+/// Reconcile durable authority facts, or request ordered cancellation.
+#[command("operations:custody-reconcile")]
+async fn custody_reconcile(
+    assignment: Uuid,
+    #[arg(long)] cancel: bool,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let facts = operations::custody::reconcile(config.root()?, assignment.into(), cancel).await?;
+    console.line(facts.map_or(serde_json::Value::Null, |facts| serde_json::json!({
+        "epoch":facts.epoch, "sequence":facts.sequence, "latest_attempt":facts.latest_attempt,
+        "accepted":facts.accepted,"watermark":facts.watermark,"stopped":facts.stopped,
+        "settlement":facts.settlement
+    })).to_string());
+    Ok(())
+}
+
 /// Verify acknowledged Object inventories and archived payloads.
 #[command("vault:inspect-object")]
 async fn inspect_object(

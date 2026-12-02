@@ -42,7 +42,7 @@ def await_state(condition):
 
 
 @contextmanager
-def database(resources=None):
+def database(resources=None, *, lifecycle=None):
     name = f"stashd-rust-acceptance-{secrets.token_hex(6)}"
     admin_password = secrets.token_hex(24)
     password = secrets.token_hex(24)
@@ -70,6 +70,8 @@ def database(resources=None):
 
         assert sql("SELECT current_setting('server_version_num')::int / 10000") == "18"
         assert sql("SELECT rolsuper FROM pg_roles WHERE rolname=current_user") == "f"
+        if lifecycle is not None:
+            lifecycle["container"] = name
         if resources is not None:
             pid = run("podman", "inspect", "--format", "{{.State.Pid}}", name).stdout.strip()
             group = Path(f"/proc/{pid}/cgroup").read_text().strip().removeprefix("0::/")

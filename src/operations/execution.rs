@@ -16,7 +16,7 @@ use super::{ATTEMPT_LEASE, TransitionError, lock_assignment, retry_limit, settle
 pub struct Attempt {
     pub(super) assignment: AssignmentId,
     demand: DemandId,
-    id: AttemptId,
+    pub(super) id: AttemptId,
     job_type: JobType,
     input: Document,
 }
@@ -42,24 +42,43 @@ struct Candidate {
 }
 
 pub(crate) async fn claim(worker: WorkerId, lease: Duration) -> Result<Option<Attempt>> {
+    claim_lane(worker, lease, ClaimLane::Ordinary).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ClaimLane<'a> {
+    Ordinary,
+    Custody(&'a str),
+}
+
+pub(super) async fn claim_lane(
+    worker: WorkerId,
+    lease: Duration,
+    lane: ClaimLane<'_>,
+) -> Result<Option<Attempt>> {
     let millis = lease_millis(lease)?;
     db::transaction(async |tx| {
-        let reserve_routine = pg::select([(pg::next_value("operation_claim_turn")
-            % pg::integer(8))
-        .eq(pg::integer(0))
-        .into_expr()])?
-        .on(tx)?
-        .scalar::<bool>()
-        .await?
-            == Some(true);
+        let reserve_routine = match lane {
+            ClaimLane::Ordinary => {
+                pg::select([(pg::next_value("operation_claim_turn") % pg::integer(8))
+                    .eq(pg::integer(0))
+                    .into_expr()])?
+                .on(tx)?
+                .scalar::<bool>()
+                .await?
+                    == Some(true)
+            }
+            // Proof offers are all routine and must not consume an ordinary turn.
+            ClaimLane::Custody(_) => false,
+        };
         let reserved = if reserve_routine {
-            candidate(tx, true).await?
+            candidate(tx, true, lane).await?
         } else {
             None
         };
         let selected = match reserved {
             Some(selected) => Some(selected),
-            None => candidate(tx, false).await?,
+            None => candidate(tx, false, lane).await?,
         };
         let Some(selected) = selected else {
             return Ok(None);
@@ -115,7 +134,11 @@ pub(crate) async fn claim(worker: WorkerId, lease: Duration) -> Result<Option<At
     .await
 }
 
-async fn candidate(tx: &mut AnyTransaction<'_>, routine_only: bool) -> Result<Option<Candidate>> {
+async fn candidate(
+    tx: &mut AnyTransaction<'_>,
+    routine_only: bool,
+    lane: ClaimLane<'_>,
+) -> Result<Option<Candidate>> {
     // Test readiness only after locating the oldest unfinished Demand.
     let oldest = Demand::query()
         .project((
@@ -144,6 +167,13 @@ async fn candidate(tx: &mut AnyTransaction<'_>, routine_only: bool) -> Result<Op
         ))
         .cross_join(pg::lateral(&oldest, "pending")?)
         .filter(Assignment::ended_at.is_null())
+        .filter(match lane {
+            ClaimLane::Ordinary => Assignment::job_type.ne(JobType(super::custody::JOB.into())),
+            ClaimLane::Custody(vault) => {
+                Assignment::job_type.eq(JobType(super::custody::JOB.into()))
+                    & Assignment::work_key.expr().starts_with(format!("{vault}/"))
+            }
+        })
         .filter(
             !db::Condition::from(expr(routine_only)) | Assignment::priority.eq(Priority::Routine),
         )
