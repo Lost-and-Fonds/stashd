@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::catalogue;
+use crate::event_management::{
+    DiscoveryCheckpointCommitted, DiscoveryCoverage, DiscoveryRunCompleted,
+};
 use crate::operations::{self, Attempt, Priority, WorkKey};
 
 pub const DISCOVERY: &str = "integration.filesystem-discovery.v1";
@@ -281,16 +284,20 @@ async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
         coverage,
         refresh,
     } = update;
+    #[derive(Deserialize)]
+    struct Coverage {
+        kind: DiscoveryCoverage,
+    }
+    let terminal = coverage.map(serde_json::from_str::<Coverage>).transpose()?;
     let assignment = attempt.assignment();
-    operations::checkpoint(attempt, async |tx| {
-        let changed = query!(tx,
+    let checkpoint = operations::checkpoint(attempt, async |tx| {
+        let checkpoint = query!(tx,
             "UPDATE discovery_runs SET continuation={continuation}, coverage={coverage}::text::json, batches=batches+1
              WHERE id={run}::text::uuid AND assignment_id={assignment}::text::uuid
-                   AND coverage IS NULL AND continuation IS NOT DISTINCT FROM {expected}"
-        ).update().await?;
-        if changed != 1 {
-            return Err(Error::msg("Discovery batch no longer belongs to the active checkpoint"));
-        }
+                   AND coverage IS NULL AND continuation IS NOT DISTINCT FROM {expected}
+             RETURNING batches"
+        ).scalar::<i32>().await?
+            .ok_or_else(|| Error::msg("Discovery batch no longer belongs to the active checkpoint"))?;
         catalogue::observe(tx, input, batch).await?;
         query!(tx,
             "INSERT INTO discovery_items (run_id, input_id, source_id, observation)
@@ -302,8 +309,33 @@ async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
             query!(tx, "UPDATE external_input_pins SET refresh_state={refresh} WHERE input_id={input}::text::uuid")
                 .update().await?;
         }
-        Ok(())
-    }).await
+        Ok(checkpoint)
+    }).await?;
+
+    // Listener failures must not turn an accepted batch into a failed RPC acknowledgement.
+    let dispatched = match terminal {
+        Some(Coverage { kind }) => {
+            laravel::event::dispatch(DiscoveryRunCompleted {
+                run_id: run.into(),
+                coverage: kind,
+            })
+            .await
+        }
+        None => {
+            laravel::event::dispatch(DiscoveryCheckpointCommitted {
+                run_id: run.into(),
+                checkpoint,
+            })
+            .await
+        }
+    };
+    if dispatched.is_err() {
+        tracing::warn!(
+            run,
+            "Accepted discovery event could not be delivered to its listener"
+        );
+    }
+    Ok(())
 }
 
 pub async fn discovery_status(run: &str) -> Result<String> {

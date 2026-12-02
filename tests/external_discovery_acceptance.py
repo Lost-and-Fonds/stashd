@@ -17,6 +17,7 @@ def contract(workspace, fixture, url, sql):
     env = application(workspace / "no-vault", url)
     del env["VAULT_ROOT"]
     env["STASHD_PLUGIN_ROOT"] = str(store)
+    observed = {**env, "RUST_LOG": "debug", "LOG_CHANNEL": "stderr"}
     cli(env, "migrate", "--force")
     package = workspace / "sdk"
     copy_sdk(fixture, package)
@@ -42,7 +43,9 @@ def contract(workspace, fixture, url, sql):
         CREATE CONSTRAINT TRIGGER reject_terminal AFTER UPDATE ON discovery_runs
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_terminal();
     """)
-    reply(env, "operations:work")
+    after_rejection = cli(observed, "operations:work").stderr
+    assert after_rejection.count("DiscoveryCheckpointCommitted") == 1 and run in after_rejection
+    assert "DiscoveryRunCompleted" not in after_rejection
     assert reply(env, "operations:status", first["assignment_id"])["state"] == "failed"
     status = reply(env, "input:discovery", run)
     assert status["batches"] == 1 and status["items"] == 1 and status["coverage"] is None
@@ -67,7 +70,9 @@ def contract(workspace, fixture, url, sql):
     unavailable.rename(installed)
     resumed = acquire_run(input_id)
     assert resumed["run_id"] == run and resumed["assignment_id"] != missing["assignment_id"]
-    reply(env, "operations:work")
+    after_resume = cli(observed, "operations:work").stderr
+    assert after_resume.count("DiscoveryRunCompleted") == 1 and run in after_resume
+    assert "DiscoveryCheckpointCommitted" not in after_resume
     status = reply(env, "input:discovery", run)
     assert status["coverage"] == {"kind": "exhaustive", "refresh_state": None}
     assert status["batches"] == 2 and status["continuation"] is None

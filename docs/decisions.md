@@ -225,3 +225,14 @@ Configuration and restored Catalogue rows are accepted together in SQL. A
 failed SQL commit can be retried using the same Vault evidence, including
 any physical replay already completed. Stash attachments and previous
 operational runs are not reconstructed from the Vault.
+
+## 008: Discovery events observe accepted facts
+
+Laravel's typed event dispatcher emits the transient continuation checkpoint
+and the unclassified terminal coverage fact only after the fenced PostgreSQL
+commit. The diagnostic listener receives the Run ID and a checkpoint number
+or coverage kind. It receives no opaque state, credentials or raw plugin
+diagnostics. Listener failure does not change a committed batch or its
+acknowledgement. Delivery can be lost on process death after commit; the Run
+remains authoritative. Neither event authorizes durable history, PREMIS or
+client projection.

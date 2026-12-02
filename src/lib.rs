@@ -1,6 +1,7 @@
 mod app;
 mod catalogue;
 mod console;
+mod event_management;
 mod integration;
 mod json;
 pub mod operations;

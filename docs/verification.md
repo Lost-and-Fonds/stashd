@@ -113,6 +113,11 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   accepted the complete output. The test also repeats the earlier post-link,
   pre-report fault and confirms unchanged output inode identity.
   Reproduce with `python3 -B tests/broadcast_acceptance.py --fault-binary .local/stashd-core-fault`.
+- 2026-12-02: the external discovery suite also observes Laravel Event
+  Management listeners through the configured stderr channel. A rejected
+  terminal transaction emitted only the prior accepted continuation event;
+  successful resumption emitted one completion event. The listener payloads
+  contain only the Run ID, checkpoint number or coverage kind.
 
 ## Reproduce the preservation checks
 
@@ -201,6 +206,9 @@ process maxima, excludes PostgreSQL, and is not the PHP report's summed
 process-tree peak. The shared Rust debug binary was rebuilt during the
 10,000-Item run, so that result is a behavioural proof across builds rather
 than a per-commit benchmark or a speedup claim.
+
+A later 100-Item recheck passed using a single saved executable through the
+new `--binary` option, after the reconciliation and Event Management changes.
 
 Raw JSON reports are under `.local/microtext/`:
 
