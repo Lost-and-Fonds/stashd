@@ -35,7 +35,7 @@ pub async fn admit(
     priority: Priority,
 ) -> laravel::Result<String> {
     let input = serde_json::to_string(input)?;
-    admit_saved(tx, job_type, work_key, &input, priority).await
+    admit_saved(tx, job_type, work_key, &input, priority, None).await
 }
 
 pub(crate) async fn admit_saved(
@@ -44,14 +44,15 @@ pub(crate) async fn admit_saved(
     work_key: &WorkKey,
     input: &str,
     priority: Priority,
+    predecessor: Option<&str>,
 ) -> laravel::Result<String> {
     let observation = format!("{:x}", Sha256::digest(input.as_bytes()));
     let work_key = &work_key.0;
     let priority = priority as i16;
     let assignment = query!(
         tx,
-        "INSERT INTO assignments (job_type, work_key, priority)
-         VALUES ({job_type}, {work_key}, {priority})
+        "INSERT INTO assignments (job_type, work_key, priority, predecessor)
+         VALUES ({job_type}, {work_key}, {priority}, {predecessor}::text::uuid)
          ON CONFLICT (job_type, work_key) WHERE ended_at IS NULL
          DO UPDATE SET priority = greatest(assignments.priority, excluded.priority)
          RETURNING id::text"
@@ -127,14 +128,17 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
                  WHERE assignment_id = a.id AND finished_at IS NULL
                  ORDER BY id LIMIT 1
              ) d
-             WHERE a.ended_at IS NULL
-               AND d.available_at <= clock_timestamp()
+              WHERE a.ended_at IS NULL
+                AND d.available_at <= clock_timestamp()
+                AND NOT EXISTS (
+                    SELECT 1 FROM assignments p WHERE p.id = a.predecessor AND p.ended_at IS NULL
+                )
                AND NOT EXISTS (
                    SELECT 1 FROM attempts t WHERE t.demand_id = d.id
                      AND t.ended_at IS NULL AND t.lease_until > clock_timestamp()
                )
              ORDER BY a.priority DESC, a.id
-             LIMIT 1 FOR UPDATE OF a SKIP LOCKED"
+              LIMIT 1 FOR NO KEY UPDATE OF a SKIP LOCKED"
         )
         .select_one_as::<(String, String, String, String)>()
         .await?
@@ -195,7 +199,7 @@ async fn lock_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> larav
     let assignment = &attempt.assignment;
     query!(
         tx,
-        "SELECT id::text FROM assignments WHERE id = {assignment}::text::uuid FOR UPDATE"
+        "SELECT id::text FROM assignments WHERE id = {assignment}::text::uuid FOR NO KEY UPDATE"
     )
     .scalar::<String>()
     .await?;

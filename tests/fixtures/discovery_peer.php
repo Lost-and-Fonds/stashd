@@ -78,6 +78,10 @@ if ($mode === 'over-limit') {
     send($header + ['kind' => 'request', 'id' => 'terminal', 'method' => 'stashd:plugin/input-host.commit-discovery-batch',
         'params' => ['batch' => ['items' => [$item], 'progress' => $finish($variant('exhaustive', null))]]]);
     exit; // No process remains to receive the acknowledgment.
+} elseif ($mode === 'distinct-work' || $mode === 'independent-work') {
+    need($request['refresh-state'] === null);
+    $intent = $request['intent'];
+    need($commit([array_replace($item, ['id' => $intent])], $finish($variant('exhaustive', ['value' => $intent]))) === ['ok' => null]);
 } elseif ($mode === 'refresh') {
     $baseline = $request['refresh-state']['value'] ?? null;
     $message('progress-host.report-progress', ['progress' => ['stage' => 'discovering', 'fraction' => null]]);

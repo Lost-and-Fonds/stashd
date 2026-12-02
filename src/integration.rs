@@ -116,24 +116,26 @@ pub async fn admit_discovery(
     priority: Priority,
 ) -> Result<Value> {
     db::transaction(async |tx| {
-        let (component, root) = query!(tx, "SELECT component, root FROM inputs WHERE id={input}::text::uuid FOR NO KEY UPDATE")
-            .select_one_as::<(String, Option<String>)>().await?.ok_or_else(|| Error::msg("Input not found"))?;
-        let existing = query!(tx,
+        let mode = intent.as_str();
+        let (component, root) = query!(
+            tx,
+            "SELECT component, root FROM inputs WHERE id={input}::text::uuid FOR NO KEY UPDATE"
+        )
+        .select_one_as::<(String, Option<String>)>()
+        .await?
+        .ok_or_else(|| Error::msg("Input not found"))?;
+        let existing = query!(
+            tx,
             "SELECT r.id::text, a.id::text, a.ended_at IS NULL, a.job_type, a.work_key,
                     d.input::text FROM discovery_runs r
              JOIN assignments a ON a.id=r.assignment_id JOIN demands d ON d.assignment_id=a.id
-             WHERE r.input_id={input}::text::uuid AND (r.coverage IS NULL OR a.ended_at IS NULL)"
-        ).select_one_as::<(String,String,bool,String,String,String)>().await?;
+             WHERE r.input_id={input}::text::uuid AND r.intent={mode}
+               AND (r.coverage IS NULL OR a.ended_at IS NULL)"
+        )
+        .select_one_as::<(String, String, bool, String, String, String)>()
+        .await?;
         let (run, kind, key, job) = match existing {
             Some((run, assignment, active, kind, key, job)) => {
-                let saved_intent = if kind == EXTERNAL_DISCOVERY {
-                    serde_json::from_str::<external::Job>(&job)?.intent
-                } else {
-                    Intent::Complete
-                };
-                if saved_intent != intent {
-                    return Err(Error::msg("Discovery intent differs from the unfinished Run"));
-                }
                 if active {
                     operations::promote(tx, &assignment, priority).await?;
                     return Ok(json!({ "run_id": run, "assignment_id": assignment }));
@@ -148,21 +150,54 @@ pub async fn admit_discovery(
                             return Err(Error::msg("Filesystem currently supports complete scans"));
                         }
                         let root = root.ok_or_else(|| Error::msg("Missing Filesystem root"))?;
-                        (DISCOVERY, serde_json::to_string(&Discovery { run: run.clone(), input: input.into(), vault: vault()?, root: root.into() })?)
+                        (
+                            DISCOVERY,
+                            serde_json::to_string(&Discovery {
+                                run: run.clone(),
+                                input: input.into(),
+                                vault: vault()?,
+                                root: root.into(),
+                            })?,
+                        )
                     }
-                    "external" => (EXTERNAL_DISCOVERY, serde_json::to_string(&external::job(tx, input, &run, intent).await?)?),
+                    "external" => (
+                        EXTERNAL_DISCOVERY,
+                        serde_json::to_string(&external::job(tx, input, &run, intent).await?)?,
+                    ),
                     _ => return Err(Error::msg("No discovery adapter for the configured Input")),
                 };
-                (run, kind.into(), format!("{input}/{}", intent.as_str()), job)
+                (run, kind.into(), format!("{input}/{mode}"), job)
             }
         };
-        let assignment = operations::admit_saved(tx, &kind, &WorkKey::new(key)?, &job, priority).await?;
-        query!(tx,
-            "INSERT INTO discovery_runs (id, input_id, assignment_id) VALUES ({run}::text::uuid, {input}::text::uuid, {assignment}::text::uuid)
+        // Freeze separate mode intent now; serialize execution while both modes
+        // share a completed refresh baseline. The Input row serializes admission.
+        let predecessor = query!(
+            tx,
+            "SELECT a.id::text FROM discovery_runs r JOIN assignments a ON a.id=r.assignment_id
+             WHERE r.input_id={input}::text::uuid AND r.intent<> {mode} AND a.ended_at IS NULL"
+        )
+        .scalar::<String>()
+        .await?;
+        let assignment = operations::admit_saved(
+            tx,
+            &kind,
+            &WorkKey::new(key)?,
+            &job,
+            priority,
+            predecessor.as_deref(),
+        )
+        .await?;
+        query!(
+            tx,
+            "INSERT INTO discovery_runs (id, input_id, assignment_id, intent)
+             VALUES ({run}::text::uuid, {input}::text::uuid, {assignment}::text::uuid, {mode})
              ON CONFLICT (id) DO UPDATE SET assignment_id=excluded.assignment_id"
-        ).insert().await?;
+        )
+        .insert()
+        .await?;
         Ok(json!({ "run_id": run, "assignment_id": assignment }))
-    }).await
+    })
+    .await
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]

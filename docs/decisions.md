@@ -212,6 +212,15 @@ fence. A lost terminal response cannot reopen a committed run. Baseline
 replacement is part of exhaustive acceptance; partial and indeterminate
 coverage preserve it.
 
+External Refresh and Complete have independent Work keys and coalesce per
+mode. Admission locks the Input and records a dependency on any active
+opposite-mode Assignment. The dependent stays visible and unclaimed until
+the predecessor settles; independent Inputs remain eligible. This keeps the
+shared refresh baseline free from concurrent same-Input publication while
+honouring distinct admitted Work. A new Refresh freezes the last baseline
+committed at admission, including `none`; a later Complete cannot rewrite
+its Demand. No second delivery ledger represents this dependency.
+
 Opaque observations travel to SQL inside an escaped JSON envelope, preserving
 legal embedded NUL characters despite PostgreSQL text restrictions. External
 source links use the SHA-256 of the exact opaque ID as a bounded index key; the

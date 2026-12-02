@@ -84,7 +84,8 @@ specifications distinguishable from verified behaviour.
    source associations, including recoverable custody for that Input.
 5. **Broaden and challenge — external discovery verified.** Durable external
    discovery uses the published wire contract and same discovery fence as
-   Filesystem. Continue with external acquisition as specified,
+   Filesystem. Complete and Refresh are admitted independently and serialize
+   on the same Input. Continue with external acquisition as specified,
    remaining domain/public/administration paths, Event Management, workload and
    resource/failure rules. Repeat the existing pinned 100/1,000/10,000-Item
    round trip, including unchanged archives and output inodes, independent

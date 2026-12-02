@@ -118,6 +118,14 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   terminal transaction emitted only the prior accepted continuation event;
   successful resumption emitted one completion event. The listener payloads
   contain only the Run ID, checkpoint number or coverage kind.
+- Consolidation: the old reader rejected Refresh while Complete was unsafe
+  to run concurrently. The new mode test independently holds Complete at its
+  PostgreSQL COMMIT and confirms four Refresh admissions wait at the same
+  Input lock before coalescing. Another worker finishes an unrelated Input
+  while Refresh still has zero Attempts. A temporary build without the
+  predecessor eligibility check admitted that forbidden Refresh Attempt and
+  failed the test; restoring the check passed. The test kills Complete and
+  checks both retained Work keys, observations, and the final baseline in SQL.
 
 ## Reproduce the preservation checks
 

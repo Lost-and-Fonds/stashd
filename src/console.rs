@@ -610,11 +610,14 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                 ) THEN 'failed'
                 WHEN a.ended_at IS NOT NULL THEN 'completed'
                 WHEN EXISTS (
+                    SELECT 1 FROM assignments p WHERE p.id=a.predecessor AND p.ended_at IS NULL
+                ) THEN 'blocked'
+                WHEN EXISTS (
                     SELECT 1 FROM demands d JOIN attempts t ON t.demand_id = d.id
                     WHERE d.assignment_id = a.id AND t.ended_at IS NULL
                       AND t.lease_until > clock_timestamp()
                 ) THEN 'running'
-                ELSE 'queued' END,
+                ELSE 'queued' END, 'predecessor', a.predecessor,
             'demands', (
                 SELECT json_agg(json_build_object(
                     'id', d.id, 'result', d.result, 'error', d.error, 'attempts', (

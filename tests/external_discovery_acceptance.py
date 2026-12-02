@@ -1,12 +1,14 @@
 """Test external discovery over real sandboxed RPC and PostgreSQL commit failures."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 
-from acceptance import PROJECT, application, cli, database, reply
+from acceptance import PROJECT, application, await_state, child, cli, database, reply
 from discovery_acceptance import pages
 from plugin_acceptance import copy_sdk
 
@@ -36,7 +38,6 @@ def contract(workspace, fixture, url, sql):
     run = first["run_id"]
     assert reply(env, "input:discover", input_id, "--interactive") == first
     assert sql("SELECT count(*) FROM demands") == "1"
-    assert cli(env, "input:discover", input_id, "--intent", "refresh", check=False).returncode != 0
     sql("""
         CREATE FUNCTION reject_terminal() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN IF NEW.coverage IS NOT NULL THEN RAISE EXCEPTION 'fault at commit'; END IF; RETURN NEW; END $$;
@@ -120,7 +121,90 @@ def contract(workspace, fixture, url, sql):
         assert coverage["kind"] == "partial" and coverage["deficiencies"][0]["disposition"] == "unknown"
         assert pages(env, "input:discoveries", base["run_id"]) == pages(env, "input:discoveries", partial["run_id"])
     assert json.loads(sql(f"SELECT refresh_state FROM external_input_pins WHERE input_id='{refresh}'")) == "\0baselineλ"
+    discovery_modes(env, configure("distinct-work"), configure("independent-work"), url, sql)
     print("External discovery: unmodified SDK restart, exact pin, rejected batches, lost terminal acknowledgment and refresh baselines passed", flush=True)
+
+
+def discovery_modes(env, input_id, independent_input, url, sql):
+    complete = reply(env, "input:discover", input_id)
+    sql(f"""
+        CREATE FUNCTION hold_complete() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$;
+        CREATE CONSTRAINT TRIGGER hold_complete AFTER UPDATE ON discovery_runs
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.id='{complete["run_id"]}'::uuid) EXECUTE FUNCTION hold_complete();
+    """)
+    with child(env, "operations:work") as worker:
+        backend = await_state(lambda: sql(
+            "SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep' AND query='COMMIT'"
+        ))
+        with subprocess.Popen(
+            ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", url], text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as barrier:
+            barrier.stdin.write(f"BEGIN; SELECT id FROM inputs WHERE id='{input_id}' FOR NO KEY UPDATE;\n")
+            barrier.stdin.flush()
+            assert barrier.stdout.readline().strip() == input_id
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                requests = [
+                    pool.submit(reply, env, "input:discover", input_id, "--intent", "refresh", "--interactive")
+                    for _ in range(4)
+                ]
+                try:
+                    await_state(lambda: sql("""
+                        SELECT count(*) FROM pg_stat_activity
+                        WHERE wait_event_type='Lock' AND query LIKE 'SELECT component, root FROM inputs%'
+                    """) == "4")
+                finally:
+                    barrier.stdin.write("COMMIT;\n")
+                    barrier.stdin.flush()
+                refreshes = [request.result() for request in requests]
+            barrier.stdin.close()
+            assert barrier.wait(timeout=5) == 0
+        refresh = refreshes[0]
+        assert all(r == refresh for r in refreshes)
+        assert complete["run_id"] != refresh["run_id"]
+        assert complete["assignment_id"] != refresh["assignment_id"]
+        waiting = reply(env, "operations:status", refresh["assignment_id"])
+        assert waiting["state"] == "blocked" and waiting["predecessor"] == complete["assignment_id"]
+        assert sql(f"""
+            SELECT string_agg(work_key || ':' || priority, ',' ORDER BY work_key)
+            FROM assignments WHERE id IN ('{complete["assignment_id"]}', '{refresh["assignment_id"]}')
+        """) == f"{input_id}/complete:0,{input_id}/refresh:1"
+        independent = reply(env, "input:discover", independent_input)
+        with child(env, "operations:work") as other_worker:
+            def refresh_attempts():
+                return int(sql(f"""
+                    SELECT count(*) FROM attempts t JOIN demands d ON t.demand_id=d.id
+                    WHERE d.assignment_id='{refresh["assignment_id"]}'
+                """))
+
+            await_state(lambda: refresh_attempts() or other_worker.poll() is not None)
+            assert refresh_attempts() == 0, "Refresh claimed before Complete finished"
+            output, error = other_worker.communicate(timeout=5)
+            assert other_worker.returncode == 0, error
+            assert json.loads(output)["assignment_id"] == independent["assignment_id"]
+        assert cli(env, "operations:work").stdout == ""
+        assert refresh_attempts() == 0
+        assert worker.poll() is None
+        worker.kill()
+        assert worker.wait(timeout=5) == -9
+        assert sql(f"SELECT pg_cancel_backend({int(backend)})") == "t"
+        await_state(lambda: sql(f"SELECT NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid={int(backend)})") == "t")
+    sql("DROP TRIGGER hold_complete ON discovery_runs")
+    sql(f"""
+        UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second'
+        WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{complete["assignment_id"]}')
+    """)
+    assert reply(env, "operations:work")["assignment_id"] == complete["assignment_id"]
+    assert reply(env, "operations:work")["assignment_id"] == refresh["assignment_id"]
+    for intent, receipt in (("complete", complete), ("refresh", refresh)):
+        run = receipt["run_id"]
+        observation = json.loads(sql(f"SELECT observation::text FROM discovery_items WHERE run_id='{run}'"))
+        assert observation["id"] == intent
+        assert sql(f"SELECT coverage->>'refresh_state' FROM discovery_runs WHERE id='{run}'") == intent
+    assert sql(f"SELECT refresh_state FROM external_input_pins WHERE input_id='{input_id}'") == '"refresh"'
+    print("Complete and Refresh retain distinct Work through an overlapping admission and interrupted execution", flush=True)
 
 
 def main():

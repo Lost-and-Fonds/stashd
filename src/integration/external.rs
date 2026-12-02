@@ -78,18 +78,18 @@ pub async fn configure_external(
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Job {
-    pub run: String,
+pub(super) struct Job {
+    run: String,
     input: String,
     plugin: String,
     revision: String,
     component: String,
     resolved: String,
-    pub(super) intent: Intent,
+    intent: Intent,
     refresh: Option<String>,
 }
 
-pub async fn job(
+pub(super) async fn job(
     tx: &mut AnyTransaction<'_>,
     input: &str,
     run: &str,
