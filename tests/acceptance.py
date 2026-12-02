@@ -279,7 +279,7 @@ def operations_contract(root, objects, url, sql):
                 try:
                     await_state(lambda: sql(
                         """SELECT count(*) FROM pg_stat_activity
-                           WHERE wait_event_type='Lock' AND query LIKE 'INSERT INTO assignments%'"""
+                           WHERE wait_event_type='Lock' AND query ~* '^insert into "?assignments"?[ (]'"""
                     ) == "8")
                 finally:
                     blocker.stdin.write("COMMIT;\n")
@@ -312,7 +312,7 @@ def operations_contract(root, objects, url, sql):
     with child(env, "operations:work") as worker:
         backend = await_state(lambda: sql(
             """SELECT pid FROM pg_stat_activity WHERE wait_event = 'PgSleep'
-               AND query LIKE 'UPDATE demands SET finished_at%'"""
+               AND query ~* '^update "?demands"? set "?finished_at"?'"""
         ))
         assert reply(env, "operations:status", recover)["state"] == "running"
         assert reply(env, "operations:work")["assignment_id"] == independent
@@ -401,7 +401,7 @@ def operations_contract(root, objects, url, sql):
             draining = request(third)
             await_state(lambda: sql("""
                 SELECT count(*) FROM pg_stat_activity WHERE wait_event='advisory'
-                 AND query LIKE 'UPDATE demands SET finished_at%'
+                 AND query ~* '^update "?demands"? set "?finished_at"?'
             """) == "1")
             waiting = request(first)
             watcher.send_signal(signal.SIGTERM)

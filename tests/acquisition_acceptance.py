@@ -21,7 +21,8 @@ def abort_uncommitted_seal(sql, worker):
     backend = sql("""
         SELECT pid FROM pg_stat_activity
         WHERE state='idle in transaction' AND xact_start IS NOT NULL
-          AND query LIKE 'SELECT EXISTS (%FROM attempts WHERE id =%'
+          AND query ~* '^select [(]?exists[ (]'
+          AND query ~* 'from "?attempts"? where '
           AND datname=current_database()
     """)
     assert backend.isdigit(), backend
@@ -158,7 +159,8 @@ def contract(workspace, fault_binary, url, sql):
         def blocked():
             if worker.poll() is not None:
                 raise AssertionError((worker.communicate(), reply(env, "operations:status", assignment)))
-            return sql("SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep' AND query LIKE 'UPDATE demands SET finished_at%'")
+            return sql("""SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep'
+                          AND query ~* '^update "?demands"? set "?finished_at"?'""")
         backend = await_state(blocked)
         [item] = pages(env, "stash:items", stash)
         physical(vault, item["object_id"], "v1")

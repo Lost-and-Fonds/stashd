@@ -403,7 +403,7 @@ async fn work(
     let stopping = AtomicBool::new(false);
     let maximum = limit.unwrap_or(if once || watch { u32::MAX } else { 1 });
     let worker = operations::register_worker().await?;
-    let drain = drain_work(&worker, maximum, watch, &stopping, config, console);
+    let drain = drain_work(worker, maximum, watch, &stopping, config, console);
     tokio::pin!(drain);
     let result = tokio::select! {
         result = &mut drain => result,
@@ -412,12 +412,12 @@ async fn work(
             drain.await
         }
     };
-    let stopped = operations::stop_worker(&worker).await;
+    let stopped = operations::stop_worker(worker).await;
     result.and(stopped)
 }
 
 async fn drain_work(
-    worker: &str,
+    worker: operations::WorkerId,
     limit: u32,
     watch: bool,
     stopping: &std::sync::atomic::AtomicBool,
@@ -738,67 +738,29 @@ async fn stash_items(
 /// Read persisted status for a single Assignment.
 #[command("operations:status")]
 async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
-    let assignment = assignment.to_string();
-    let json = db::query!(
-        "SELECT json_build_object(
-            'assignment_id', a.id, 'priority', a.priority, 'work_key', a.work_key, 'job_type', a.job_type,
-            'state', states.phase, 'predecessor', a.predecessor,
-            'cancel_requested_at', a.cancel_requested_at, 'cancelled_at', a.cancelled_at,
-            'follow_up_watermark', CASE WHEN a.follow_up IS NOT NULL THEN a.observed_watermark END,
-            'demands', (
-                SELECT json_agg(json_build_object(
-                    'id', d.id, 'result', d.result, 'error', d.error, 'cancelled_at', d.cancelled_at,
-                    'retry_failures', d.retry_failures, 'available_at', d.available_at, 'attempts', (
-                        SELECT count(*) FROM attempts t WHERE t.demand_id = d.id
-                     ), 'open_attempt', (
-                         SELECT json_build_object('id', t.id, 'worker_id', t.worker_id,
-                             'started_at', t.started_at, 'lease_until', t.lease_until)
-                         FROM attempts t WHERE t.demand_id=d.id AND t.ended_at IS NULL
-                     ), 'last_failure', (
-                        SELECT json_build_object('kind', t.failure_kind, 'message', t.failure, 'ended_at', t.ended_at)
-                        FROM attempts t WHERE t.demand_id = d.id AND t.failure_kind IS NOT NULL
-                        ORDER BY t.id DESC LIMIT 1
-                    )
-                ) ORDER BY d.id) FROM demands d WHERE d.assignment_id = a.id
-            )
-        )::text
-        FROM assignments a JOIN operation_assignment_states states USING (id)
-        WHERE a.id = {assignment}::text::uuid"
-    )
-    .scalar::<String>()
-    .await?
-    .ok_or_else(|| Error::msg("Assignment not found"))?;
-    console.line(json);
+    console.line(serde_json::to_string(
+        &operations::assignment_status(assignment.into()).await?,
+    )?);
     Ok(())
 }
 
 /// Report durable Job phases, leased Attempts and independently observed local workers.
 #[command("operations:summary")]
 async fn operations_summary(console: &mut Console) -> Result<()> {
-    let ledger = db::query!(
-        "SELECT json_build_object(
-             'assignments', (SELECT coalesce(json_object_agg(phase,total),json_build_object())
-              FROM (SELECT phase,count(*) total FROM operation_assignment_states GROUP BY phase) totals),
-             'leased_attempts', (SELECT count(*) FROM attempts WHERE ended_at IS NULL AND lease_until>statement_timestamp()),
-             'expired_attempts', (SELECT count(*) FROM attempts WHERE ended_at IS NULL AND lease_until<=statement_timestamp())
-         )::text"
-    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Operations ledger is unavailable"))?;
-    let mut summary: serde_json::Value = serde_json::from_str(&ledger)?;
-    summary["processes"] = operations::observe_workers().await?;
-    console.line(summary.to_string());
+    console.line(serde_json::to_string(&operations::summary().await?)?);
     Ok(())
 }
 
 /// Resume an Assignment whose automatic retry budget is exhausted.
 #[command("operations:retry")]
 async fn retry_assignment(assignment: Uuid) -> Result<()> {
-    operations::retry(&assignment.to_string()).await
+    operations::retry(assignment.into()).await
 }
 
 /// Pause unclaimed work, or ask an active checkpoint-aware Assignment to pause.
 #[command("operations:pause")]
 async fn pause_assignment(assignment: Uuid) -> Result<()> {
-    operations::pause(&assignment.to_string(), |kind| {
+    operations::pause(assignment.into(), |kind| {
         kind == crate::integration::DISCOVERY
     })
     .await
@@ -807,17 +769,16 @@ async fn pause_assignment(assignment: Uuid) -> Result<()> {
 /// Clear a pause request or make safely paused work runnable again.
 #[command("operations:resume")]
 async fn resume_assignment(assignment: Uuid) -> Result<()> {
-    operations::resume(&assignment.to_string()).await
+    operations::resume(assignment.into()).await
 }
 
 /// Cancel discovery or fixity without removing accepted observations or archives.
 #[command("operations:cancel")]
 async fn cancel_assignment(assignment: Uuid) -> Result<()> {
-    let assignment = assignment.to_string();
-    operations::cancel(&assignment, async |tx, kind| match kind {
+    operations::cancel(assignment.into(), async |tx, kind| match kind {
         VERIFY_OBJECT => Ok(()),
         crate::integration::DISCOVERY | crate::integration::EXTERNAL_DISCOVERY => {
-            crate::integration::abandon_discovery(tx, &assignment).await
+            crate::integration::abandon_discovery(tx, &assignment.to_string()).await
         }
         _ => Err(Error::msg(
             "This operation has no safe cancellation boundary",

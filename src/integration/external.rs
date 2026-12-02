@@ -123,7 +123,7 @@ pub async fn discover_external(
 ) -> Result<Outcome<Value>> {
     let job: Job = serde_json::from_str(attempt.input())?;
     let run = &job.run;
-    let assignment = attempt.assignment();
+    let assignment = attempt.assignment().to_string();
     let (expected, coverage) = query!(
         "SELECT continuation, coverage::text FROM discovery_runs WHERE id={run}::text::uuid AND assignment_id={assignment}::text::uuid"
     ).select_one_as::<(Option<String>, Option<String>)>().await?
