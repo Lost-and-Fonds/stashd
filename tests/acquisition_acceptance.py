@@ -16,6 +16,20 @@ from publication_acceptance import object_path, physical
 from transaction_acceptance import journal
 
 
+def abort_uncommitted_seal(sql, worker):
+    # This is the first SQL fence inside checkpoint(), still in its transaction.
+    backend = sql("""
+        SELECT pid FROM pg_stat_activity
+        WHERE state='idle in transaction' AND xact_start IS NOT NULL
+          AND query LIKE 'SELECT EXISTS (%FROM attempts WHERE id =%'
+          AND datname=current_database()
+    """)
+    assert backend.isdigit(), backend
+    assert sql(f"SELECT pg_terminate_backend({backend}, 5000)") == "t"
+    worker.kill()
+    assert worker.wait(timeout=5) == -signal.SIGKILL
+
+
 def contract(workspace, fault_binary, url, sql):
     vault = workspace / "vault"
     source = workspace / "source"
@@ -59,10 +73,14 @@ def contract(workspace, fault_binary, url, sql):
                   JOIN demands d ON d.assignment_id=c.assignment_id
                   JOIN attempts t ON t.demand_id=d.id WHERE t.ended_at IS NULL
             """).split("|")
-            assert (journal(vault, transaction) / "custody-0").read_bytes() == files[path]
-            assert not (journal(vault, transaction) / "plan.json").exists()
-            process.kill()
-            assert process.wait(timeout=5) == -signal.SIGKILL
+            sealed = journal(vault, transaction)
+            assert (sealed / "custody-0").read_bytes() == files[path]
+            assert (sealed / "candidate.sha512").read_text() == hashlib.sha512((sealed / "candidate.json").read_bytes()).hexdigest()
+            assert not (sealed / "plan.json").exists()
+            before_rollback = snapshot(vault)
+            abort_uncommitted_seal(sql, process)
+            assert snapshot(vault) == before_rollback
+            assert reply(env, "input:admission", run)["settled"] == 0
         finally:
             if process.poll() is None:
                 process.kill()
@@ -114,7 +132,7 @@ def contract(workspace, fault_binary, url, sql):
         WHERE c.run_id='{rescan}' AND d.result->>'status'='unchanged'
     """) == "101"
     assert snapshot(vault) == before
-    print("101 per-file acquisitions, cap under contention, custody restart without source, exact bytes and unchanged rescan: passed", flush=True)
+    print("Filesystem seal retained after aborting open SQL checkpoint; 101 acquisitions, exact offline replay and unchanged rescan: passed", flush=True)
 
     one = workspace / "single"
     one.mkdir()

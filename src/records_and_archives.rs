@@ -1,3 +1,4 @@
+pub(crate) mod custody;
 mod ocfl;
 mod projection;
 mod records;

@@ -10,9 +10,10 @@ import tempfile
 
 import acceptance
 from acceptance import PROJECT, application, child, cli, database, reply, snapshot
+from acquisition_acceptance import abort_uncommitted_seal
 from discovery_acceptance import pages
 from plugin_acceptance import copy_sdk
-from publication_acceptance import kill_at, object_path, php, physical, stopped_at
+from publication_acceptance import object_path, php, physical, stopped_at
 
 
 def contract(workspace, sdk, reference, fault_binary, url, sql, exercise_quota):
@@ -75,12 +76,15 @@ def contract(workspace, sdk, reference, fault_binary, url, sql, exercise_quota):
     (workspace / "offline").rename(store / pin)
     resumed = reply(env, "input:acquire", run)["assignment_id"]
     assert resumed != assignment and ledger(run) == [resumed, transaction]
-    kill_at(fault_binary, env, ["operations:work"], "transaction-candidate-sealed")
     journal = vault / "extensions/stashd-transactions" / hashlib.sha256(transaction.encode()).hexdigest()
-    assert (journal / "custody-0").read_bytes() == b"\x00\xff\x80A"
-    assert (journal / "candidate.sha512").read_text() == hashlib.sha512((journal / "candidate.json").read_bytes()).hexdigest()
-    assert not list(vault.glob("*/*/*/inventory.json"))
-    assert reply(env, "input:admission", run)["settled"] == 0
+    with stopped_at(fault_binary, env, ["operations:work"], "transaction-candidate-sealed") as worker:
+        assert (journal / "custody-0").read_bytes() == b"\x00\xff\x80A"
+        assert (journal / "candidate.sha512").read_text() == hashlib.sha512((journal / "candidate.json").read_bytes()).hexdigest()
+        assert not (journal / "plan.json").exists() and not list(vault.glob("*/*/*/inventory.json"))
+        before_rollback = snapshot(vault)
+        abort_uncommitted_seal(sql, worker)
+        assert snapshot(vault) == before_rollback
+        assert reply(env, "input:admission", run)["settled"] == 0
     sql(f"""
         UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second'
         WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{resumed}')
@@ -97,7 +101,7 @@ def contract(workspace, sdk, reference, fault_binary, url, sql, exercise_quota):
     refused = cli(env, "stash:broadcast:select", stash, broadcast, check=False)
     assert refused.returncode != 0 and "explicit destination paths" in refused.stdout + refused.stderr
     assert sql("SELECT count(*) FROM broadcast_selections") == "0"
-    print("Published PHP SDK acquisition; exact pin rejection, physical custody and replay without plugin access: passed", flush=True)
+    print("External Input seal retained after aborting open SQL checkpoint; exact pin rejection and offline replay: passed", flush=True)
 
     package = workspace / "peer"
     package.mkdir()
