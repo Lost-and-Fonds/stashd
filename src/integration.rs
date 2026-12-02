@@ -7,6 +7,7 @@ pub use acquisition::{
     ACQUISITION, EXTERNAL_ACQUISITION, acquire, acquire_external, acquisition_status, acquisitions,
     admit_acquisition,
 };
+pub(crate) use acquisition::{custody_failure_kind, reconcile_filesystem};
 pub use broadcast::{
     BROADCAST, admit_broadcast, broadcast_status, build, create_broadcast, select_stash,
 };

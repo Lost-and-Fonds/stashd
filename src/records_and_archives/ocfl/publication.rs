@@ -23,13 +23,6 @@ pub(in crate::records_and_archives) enum Payload {
 }
 
 impl Payload {
-    pub fn evidence(&self) -> Result<&Evidence> {
-        match self {
-            Self::Acquired { evidence, .. } => Ok(evidence),
-            Self::Record(_) => Err(Error::msg("Expected an acquired byte stream")),
-        }
-    }
-
     pub fn acquire(path: &Path) -> Result<Self> {
         let mut source = open_source(path)?;
         let before = source.metadata()?;
@@ -80,6 +73,7 @@ fn open_source(path: &Path) -> Result<File> {
 pub(in crate::records_and_archives) struct Publication<'a> {
     pub vault: &'a Vault,
     _lock: File,
+    durable: bool,
 }
 
 impl Vault {
@@ -87,7 +81,14 @@ impl Vault {
         Ok(Publication {
             vault: self,
             _lock: self.lock_publication()?,
+            durable: false,
         })
+    }
+
+    pub(in crate::records_and_archives) fn durable_publication(&self) -> Result<Publication<'_>> {
+        let mut publication = self.publication()?;
+        publication.durable = true;
+        Ok(publication)
     }
 
     pub(in crate::records_and_archives) fn lock_publication(&self) -> Result<File> {
@@ -114,6 +115,14 @@ impl Vault {
 }
 
 impl Publication<'_> {
+    pub fn sync(&self) -> Result<()> {
+        if self.durable {
+            // Establish the complete OCFL namespace, including reused historical
+            // manifest files and the transaction directory, before release.
+            rustix::fs::syncfs(&self.vault.root)?;
+        }
+        Ok(())
+    }
     pub fn write_snapshot(
         &self,
         id: &str,
@@ -218,6 +227,7 @@ impl Publication<'_> {
         let sidecar = format!("{} {INVENTORY}\n", sha512(&bytes));
         fs::write(stage.path().join(INVENTORY), &bytes)?;
         fs::write(stage.path().join(SIDECAR), &sidecar)?;
+        self.sync()?;
         boundary("staged-inventory");
         renameat_with(
             CWD,
@@ -227,6 +237,7 @@ impl Publication<'_> {
             RenameFlags::NOREPLACE,
         )?;
         boundary("version-renamed");
+        self.sync()?;
 
         write_root_pair(&root, staging_root, &bytes, &sidecar)?;
 
@@ -242,6 +253,7 @@ impl Publication<'_> {
         if let Some(scratch) = scratch {
             fs::remove_dir_all(descriptor_path(&scratch).join("pending"))?;
         }
+        self.sync()?;
         Ok(version)
     }
 
@@ -269,6 +281,7 @@ impl Publication<'_> {
             &format!("{digest} {INVENTORY}\n"),
         )?;
         fs::remove_dir_all(pending)?;
+        self.sync()?;
         Ok(())
     }
 

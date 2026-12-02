@@ -21,6 +21,60 @@ pub struct Attempt {
     input: Document,
 }
 
+pub(crate) async fn custody_offer(
+    attempt: &Attempt,
+) -> Result<crate::records_and_archives::custody::AttemptKey> {
+    let open = Assignment::query()
+        .filter(Assignment::id.eq(attempt.assignment))
+        .filter(Assignment::ended_at.is_null())
+        .filter(Assignment::cancel_requested_at.is_null());
+    let leased = AttemptRecord::query()
+        .filter(AttemptRecord::id.eq(attempt.id))
+        .filter(live_attempt());
+    if pg::select([(exists(open) & exists(leased)).into_expr()])?
+        .query()?
+        .scalar::<bool>()
+        .await?
+        != Some(true)
+    {
+        return Err(TransitionError::AuthorityLost.into());
+    }
+    Ok(crate::records_and_archives::custody::AttemptKey(
+        attempt.id.0,
+    ))
+}
+
+pub(crate) async fn finish_published<T: Serialize>(attempt: &Attempt, result: &T) -> Result<()> {
+    let result = serde_json::to_string(result)?;
+    db::transaction(async |tx| {
+        lock_assignment(tx, attempt.assignment).await?;
+        // A published receipt is independently authoritative. The Attempt's
+        // conditional history update is not a second preservation fence.
+        save_publication(attempt.assignment, &result).await?;
+        AttemptRecord::query()
+            .filter(AttemptRecord::id.eq(attempt.id))
+            .filter(AttemptRecord::ended_at.is_null())
+            .update_values(values! { ended_at: pg::clock(), outcome: AttemptOutcome::Succeeded })
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+pub(super) async fn save_publication(assignment: AssignmentId, result: &str) -> Result<()> {
+    let changed = Demand::query().filter(Demand::assignment_id.eq(assignment))
+        .filter(Demand::result.is_null()).filter(Demand::cancelled_at.is_null())
+        .update_values(values! { finished_at: pg::clock(), result: pg::json_text(Some(result)), error: pg::null() }).await?;
+    if changed > 0 {
+        Assignment::query()
+            .filter(Assignment::id.eq(assignment))
+            .filter(Assignment::ended_at.is_null())
+            .update_values(values! { ended_at: pg::clock(), cancel_requested_at: pg::null() })
+            .await?;
+    }
+    Ok(())
+}
+
 impl Attempt {
     pub fn input(&self) -> &str {
         self.input.0.get()
@@ -348,7 +402,9 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> Resu
         let locked = lock_assignment(tx, assignment).await?;
         let completion = if locked.cancelling {
             // The unclosed Attempt may acknowledge cleanup after its lease expires.
-            settle_cancellation(assignment).await?;
+            if attempt.job_type() != crate::integration::ACQUISITION {
+                settle_cancellation(assignment).await?;
+            }
             Completion {
                 state: AttemptOutcome::Cancelled,
                 failure: None,

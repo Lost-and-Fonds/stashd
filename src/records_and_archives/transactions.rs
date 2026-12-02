@@ -147,7 +147,7 @@ enum StepProgress {
 pub struct Completion {
     status: String,
     transaction_id: String,
-    item: Pin,
+    pub(super) item: Pin,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -186,12 +186,148 @@ pub(crate) struct PreparedCustody {
     _authority: File,
 }
 
-pub(crate) enum FilesystemPreparation {
-    Settled(Value),
-    Custody(PreparedCustody),
-}
-
 impl Vault {
+    /// Operator decision to retain a seal and allow a fresh capture. A plan
+    /// requires case-by-case reconciliation because it can have physical effects.
+    pub(crate) fn retain_ambiguous_acquisition(&self, id: &str, expected: &str) -> Result<()> {
+        let publication = self.durable_publication()?;
+        let name = bucket(id)?;
+        let directory = self.journal_directory(id)?;
+        let (candidate, digest) = candidate_from(&directory, self, id)?;
+        if digest != expected
+            || candidate
+                .delta
+                .metadata
+                .get(super::custody::CAPTURE_LINK)
+                .is_some()
+            || !(candidate
+                .delta
+                .metadata
+                .get("stashd.filesystem.source")
+                .is_some()
+                || candidate
+                    .delta
+                    .metadata
+                    .get("stashd.external.acquisition")
+                    .is_some())
+            || present(&directory, "plan.json")?
+            || present(&directory, "complete.json")?
+            || present(&directory, "custody-release.json")?
+            || self.verified_head(&item_id(&candidate.delta.uri)?)? != candidate.base
+        {
+            return Err(Error::msg(
+                "Retention requires the exact unplanned legacy acquisition seal and unchanged Item head",
+            ));
+        }
+        for (_, change) in candidate.delta.changes.iter() {
+            verify_custody(&directory, change)?;
+        }
+        let journals = self.transaction_directory()?;
+        match rustix::fs::mkdirat(&journals, "retained-legacy", rustix::fs::Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let retained = confined_open(&journals, "retained-legacy", OFlags::DIRECTORY)?;
+        publication.sync()?;
+        renameat_with(
+            &journals,
+            name.as_str(),
+            &retained,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        publication.sync()
+    }
+
+    pub(crate) fn historical_filesystem(
+        &self,
+        id: &str,
+        uri: &str,
+        provenance: &Value,
+    ) -> Result<Option<Value>> {
+        if !self.has_transaction(id)? {
+            return Ok(None);
+        }
+        let directory = self.journal_directory(id)?;
+        let (candidate, _) = candidate_from(&directory, self, id)?;
+        if candidate
+            .delta
+            .metadata
+            .get(super::custody::CAPTURE_LINK)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        if candidate.delta.uri != uri
+            || candidate.delta.metadata.get("stashd.filesystem.source") != Some(provenance)
+        {
+            return Err(Error::msg(
+                "Sealed transaction does not belong to this Filesystem source",
+            ));
+        }
+        let completion = verified_legacy_completion(self, &directory, id)?;
+        Ok(Some(serde_json::json!({
+            "status":"preserved","transaction_id":id,"item":completion.item,
+        })))
+    }
+
+    pub(super) fn has_transaction(&self, id: &str) -> Result<bool> {
+        present(
+            &self.root,
+            &format!("extensions/stashd-transactions/{}", bucket(id)?),
+        )
+    }
+
+    pub(super) fn publish_captured(
+        &self,
+        publication: &Publication<'_>,
+        id: &str,
+        uri: &str,
+        data: BTreeMap<String, Payload>,
+        metadata: Value,
+    ) -> Result<Completion> {
+        let expected = data
+            .iter()
+            .map(|(key, payload)| match payload {
+                Payload::Acquired { evidence, .. } => Ok((key.clone(), evidence.clone())),
+                _ => Err(Error::msg(
+                    "Captured preservation requires exact accepted files",
+                )),
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        if !self.has_transaction(id)? {
+            let prepared =
+                self.stage_candidate(id.into(), uri.into(), data, metadata.clone(), Vec::new())?;
+            publication.sync()?;
+            self.accept_candidate(prepared)?;
+            publication.sync()?;
+        }
+        let directory = self.journal_directory(id)?;
+        let (saved, _) = candidate_from(&directory, self, id)?;
+        let mut metadata = metadata;
+        compatible_metadata(&mut metadata)?;
+        if saved.delta.uri != uri
+            || saved.delta.metadata != metadata
+            || saved.delta.changes.iter().count() != expected.len()
+            || saved.delta.changes.iter().any(|(key, change)| {
+                expected.get(key).is_none_or(|evidence| {
+                    (evidence.size, &evidence.digest) != (change.size, &change.digest)
+                })
+            })
+        {
+            return Err(Error::msg(
+                "Preservation candidate conflicts with accepted custody",
+            ));
+        }
+        recover(publication, id, &directory)
+    }
+
+    pub(super) fn release_captured(&self, publication: &Publication<'_>, id: &str) -> Result<()> {
+        let directory = self.journal_directory(id)?;
+        self.release_under_lock(publication, id, &directory)?;
+        publication.sync()
+    }
+
     /// Copy producer bytes into private custody and seal an immutable candidate.
     /// This does not publish any Item or Asset version.
     pub fn prepare_transaction(
@@ -431,6 +567,7 @@ impl Vault {
     /// intent without promoting, replacing, or deleting evidence.
     pub fn recover_transaction(&self, id: &str) -> Result<Completion> {
         let directory = self.journal_directory(id)?;
+        self.contain_legacy_filesystem(&directory, id)?;
         recover(&self.publication()?, id, &directory)
     }
 
@@ -439,8 +576,28 @@ impl Vault {
     /// interrupted release without requiring already removed copies.
     pub fn release_transaction_custody(&self, id: &str) -> Result<Completion> {
         let directory = self.journal_directory(id)?;
+        self.contain_legacy_filesystem(&directory, id)?;
         let publication = self.publication()?;
         self.release_under_lock(&publication, id, &directory)
+    }
+
+    fn contain_legacy_filesystem(&self, directory: &File, id: &str) -> Result<()> {
+        let (candidate, _) = candidate_from(directory, self, id)?;
+        if candidate
+            .delta
+            .metadata
+            .get("stashd.filesystem.source")
+            .is_some()
+            && candidate
+                .delta
+                .metadata
+                .get(super::custody::CAPTURE_LINK)
+                .is_none()
+            && !present(directory, "complete.json")?
+        {
+            return Err(ambiguous(id));
+        }
+        Ok(())
     }
 
     fn release_under_lock(
@@ -477,6 +634,7 @@ impl Vault {
         if !authorized {
             save_evidence(directory, "custody-release.json", &release)?;
         }
+        publication.sync()?;
         boundary("transaction-custody-authorized");
         for file in remove {
             unlinkat(directory, file, AtFlags::empty())?;
@@ -550,73 +708,56 @@ impl Vault {
         }
         for id in relevant {
             let directory = self.journal_directory(&id)?;
+            self.contain_legacy_filesystem(&directory, &id)?;
             recover(publication, &id, &directory)?;
             self.release_under_lock(publication, &id, &directory)?;
         }
         Ok(claims)
     }
+}
 
-    /// Preserve one Filesystem acquisition or independently verify unchanged content.
-    /// The admitted transaction ID is stable across Operations Attempts.
-    pub(crate) fn prepare_filesystem(
-        &self,
-        transaction: &str,
-        uri: String,
-        source: impl FnOnce() -> Result<PathBuf>,
-        provenance: Value,
-    ) -> Result<FilesystemPreparation> {
-        let mut metadata = serde_json::json!({ "stashd.filesystem.source": provenance });
-        compatible_metadata(&mut metadata)?;
-        let journal_path = format!("extensions/stashd-transactions/{}", bucket(transaction)?);
-        if present(&self.root, &journal_path)? {
-            let directory = self.journal_directory(transaction)?;
-            let (candidate, _) = candidate_from(&directory, self, transaction)?;
-            if candidate.delta.uri != uri || candidate.delta.metadata != metadata {
-                return Err(Error::msg(
-                    "Sealed transaction does not belong to this Filesystem source",
-                ));
-            }
-            return Ok(FilesystemPreparation::Settled(
-                self.finalize_filesystem(transaction)?,
-            ));
-        }
-        let path = source()?;
-        let acquired = Payload::acquire(&path)?;
-        let id = item_id(&uri)?;
-        if let Some(head) = self.verified_head(&id)? {
-            let (_, item) = self.read_item(&id, Some(head))?;
-            let original = asset_id(&uri, "original")?;
-            if item.metadata.get("stashd.filesystem.source")
-                == metadata.get("stashd.filesystem.source")
-                && let Some(pin) = item.pins.iter().find(|pin| pin.object_id == original)
-            {
-                verify_pin(self, &uri, pin)?;
-                let asset = self.read_asset(&pin.object_id, pin.version)?;
-                if asset.files.get("data.bin") == Some(acquired.evidence()?) {
-                    return Ok(FilesystemPreparation::Settled(serde_json::json!({
-                        "status":"unchanged", "transaction_id":transaction,
-                        "item":{"object_id":id,"version":head}, "pin":pin,
-                    })));
-                }
-            }
-        }
-        let prepared = self.stage_candidate(
-            transaction.into(),
-            uri,
-            BTreeMap::from([("original".into(), acquired)]),
-            metadata,
-            Vec::new(),
-        )?;
-        Ok(FilesystemPreparation::Custody(self.lock_custody(prepared)?))
-    }
+fn ambiguous(id: &str) -> Error {
+    Error::msg(format!(
+        "Ambiguous legacy acquisition seal {id}; evidence retained for reconciliation"
+    ))
+}
 
-    pub(crate) fn finalize_filesystem(&self, transaction: &str) -> Result<Value> {
-        let completion = self.recover_transaction(transaction)?;
-        self.release_transaction_custody(transaction)?;
-        Ok(serde_json::json!({
-            "status":"preserved", "transaction_id":completion.transaction_id, "item":completion.item,
-        }))
+fn verified_legacy_completion(vault: &Vault, directory: &File, id: &str) -> Result<Completion> {
+    if !present(directory, "complete.json")? {
+        return Err(ambiguous(id));
     }
+    let (candidate, digest) = candidate_from(directory, vault, id)?;
+    let (plan, plan_digest) = evidence::<Plan>(directory, "plan.json")?;
+    if plan.candidate != digest {
+        return Err(Error::msg(
+            "Completed legacy plan contradicts its candidate",
+        ));
+    }
+    validate_plan(vault, &candidate, &plan)?;
+    let binding = TransactionBinding {
+        id: id.into(),
+        candidate: digest,
+        plan: plan_digest,
+    };
+    for ((key, change), (_, step)) in candidate.delta.changes.iter().zip(plan.assets.iter()) {
+        verify_asset(vault, &candidate, key, change, step, &binding)?;
+    }
+    verify_item(vault, &plan, &binding)?;
+    let expected = Completion {
+        status: "complete".into(),
+        transaction_id: id.into(),
+        item: Pin {
+            object_id: plan.item.object_id,
+            version: plan.item.version,
+        },
+    };
+    let (saved, _) = evidence::<Completion>(directory, "complete.json")?;
+    if saved != expected {
+        return Err(Error::msg(
+            "Completed legacy evidence contradicts its exact publication",
+        ));
+    }
+    Ok(saved)
 }
 
 fn bucket(id: &str) -> Result<String> {
@@ -656,6 +797,7 @@ fn recover(publication: &Publication<'_>, id: &str, directory: &File) -> Result<
         }
         let plan = create_plan(vault, &candidate, &candidate_digest, directory)?;
         let digest = save_evidence(directory, "plan.json", &plan)?;
+        publication.sync()?;
         boundary("transaction-plan-saved");
         (plan, digest)
     };
@@ -742,6 +884,7 @@ fn recover(publication: &Publication<'_>, id: &str, directory: &File) -> Result<
     }
     if !completion_exists {
         save_evidence(directory, "complete.json", &completion)?;
+        publication.sync()?;
         boundary("transaction-complete");
     }
     Ok(completion)

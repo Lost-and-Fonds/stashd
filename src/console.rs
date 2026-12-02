@@ -506,6 +506,15 @@ async fn drain_work(
             }
         }
         .await;
+        if attempt.job_type() == crate::integration::ACQUISITION
+            && let Ok(Outcome::Succeeded(published)) = &result
+        {
+            crate::records_and_archives::publication_boundary("acquisition-before-projection");
+            operations::finish_published(&attempt, published).await?;
+            console.line(serde_json::json!({ "assignment_id": attempt.assignment() }).to_string());
+            executed += 1;
+            continue;
+        }
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error)
@@ -519,6 +528,20 @@ async fn drain_work(
                 if error
                     .downcast_ref::<crate::plugins::CapacityBusy>()
                     .is_some() =>
+            {
+                Outcome::Deferred
+            }
+            Err(error)
+                if matches!(
+                    crate::integration::custody_failure_kind(&error),
+                    Some(
+                        crate::records_and_archives::custody::FailureKind::Busy
+                            | crate::records_and_archives::custody::FailureKind::Capacity
+                            | crate::records_and_archives::custody::FailureKind::Unavailable
+                            | crate::records_and_archives::custody::FailureKind::Uncertain
+                            | crate::records_and_archives::custody::FailureKind::StaleAuthority
+                    )
+                ) =>
             {
                 Outcome::Deferred
             }
@@ -817,7 +840,12 @@ async fn resume_assignment(assignment: Uuid) -> Result<()> {
 
 /// Cancel discovery or fixity without removing accepted observations or archives.
 #[command("operations:cancel")]
-async fn cancel_assignment(assignment: Uuid) -> Result<()> {
+async fn cancel_assignment(assignment: Uuid, config: Section<ArchiveConfig>) -> Result<()> {
+    if let Some(root) = &config.root
+        && crate::integration::reconcile_filesystem(assignment.into(), root.into(), true).await?
+    {
+        return Ok(());
+    }
     operations::cancel(assignment.into(), async |tx, kind| match kind {
         VERIFY_OBJECT => Ok(()),
         crate::integration::DISCOVERY | crate::integration::EXTERNAL_DISCOVERY => {
@@ -828,6 +856,34 @@ async fn cancel_assignment(assignment: Uuid) -> Result<()> {
         )),
     })
     .await
+}
+
+/// Finish publication and rebuild the SQL receipt for accepted acquisition custody.
+#[command("input:reconcile-acquisition")]
+async fn reconcile_acquisition(assignment: Uuid, config: Section<ArchiveConfig>) -> Result<()> {
+    if !crate::integration::reconcile_filesystem(assignment.into(), config.root()?, false).await? {
+        return Err(Error::msg("Unknown custody-backed acquisition Assignment"));
+    }
+    Ok(())
+}
+
+/// Retain an exact unplanned legacy seal after quiescing all acquisition writers.
+#[command("vault:retain-legacy-acquisition")]
+async fn retain_legacy_acquisition(
+    transaction: Uuid,
+    candidate_sha512: String,
+    #[arg(long)] quiesced: bool,
+    config: Section<ArchiveConfig>,
+) -> Result<()> {
+    if !quiesced {
+        return Err(Error::msg("Quiesce all legacy workers and pass --quiesced"));
+    }
+    let root = config.root()?;
+    task::spawn_blocking(move || {
+        Vault::open(&root)?
+            .retain_ambiguous_acquisition(&transaction.to_string(), &candidate_sha512)
+    })
+    .await?
 }
 
 #[derive(Clone, Section)]

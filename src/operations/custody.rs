@@ -374,7 +374,7 @@ pub(crate) async fn reconcile(
     Ok(facts)
 }
 
-async fn observe_teardown(assignment: AssignmentId, cancelled: bool) -> Result<()> {
+pub(super) async fn observe_teardown(assignment: AssignmentId, cancelled: bool) -> Result<()> {
     let demand_ids = Demand::query()
         .filter(Demand::assignment_id.eq(assignment))
         .select_column(Demand::id);
