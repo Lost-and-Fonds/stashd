@@ -314,7 +314,7 @@ pub fn text_literal(value: &str) -> Result<Expr> {
     Ok(db::raw!(connection.escape(value)?).into())
 }
 
-/// Extract a JSON object field as text without normalizing the document to JSONB.
+/// Extract a JSON object field as text from a binding-free expression.
 pub fn json_field(value: impl IntoExpr, field: &str) -> Result<Expr> {
     let mut sql = Sql::default();
     sql.push("(");

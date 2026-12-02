@@ -99,6 +99,13 @@ async fn structured_clauses() -> laravel::Result<()> {
             assert_eq!(update.on(&mut tx)?.update().await?, 1);
             tx.rollback().await?;
             assert_eq!(Item::query().find(id).await?.unwrap().revision, 3);
+
+            let key = "document '$1'";
+            let document = pg::json_object([(key, pg::text_literal(name)?)])?;
+            let extracted = pg::select([pg::json_field(document, key)?.alias("extracted")])?;
+            assert!(extracted.sql().contains(" ->> "));
+            assert!(extracted.bindings().is_empty());
+            assert_eq!(extracted.query()?.scalar::<String>().await?.as_deref(), Some(name));
             Ok(())
         })
         .await
