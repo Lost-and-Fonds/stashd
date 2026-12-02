@@ -33,11 +33,11 @@ impl From<Uuid> for AssignmentId {
 
 /// An opaque, department-owned persisted JSON envelope. The Operations
 /// ledger must preserve exact JSON bytes, including number spelling.
-pub(super) type Document = Json<Box<RawValue>>;
+pub(crate) type Document = Json<Box<RawValue>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, laravel::Newtype)]
 #[serde(transparent)]
-pub(super) struct JobType(pub(super) String);
+pub(crate) struct JobType(pub(crate) String);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "i16", try_from = "i16")]
@@ -84,14 +84,14 @@ impl<'a> From<&Priority> for Value<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Pause {
+pub(crate) enum Pause {
     Requested,
     Paused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum AttemptOutcome {
+pub(crate) enum AttemptOutcome {
     Succeeded,
     Interrupted,
     Failed,
@@ -103,13 +103,13 @@ pub(super) enum AttemptOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum FailureKind {
+pub(crate) enum FailureKind {
     Permanent,
     Retryable,
 }
 
 #[model(table = "assignments")]
-pub(super) struct Assignment {
+pub(crate) struct Assignment {
     pub id: AssignmentId,
     pub job_type: JobType,
     pub work_key: WorkKey,
@@ -129,7 +129,7 @@ pub(super) struct Assignment {
 }
 
 #[model(table = "demands")]
-pub(super) struct Demand {
+pub(crate) struct Demand {
     pub id: DemandId,
     pub assignment_id: AssignmentId,
     pub observation: String,
@@ -147,7 +147,7 @@ pub(super) struct Demand {
 }
 
 #[model(table = "attempts")]
-pub(super) struct AttemptRecord {
+pub(crate) struct AttemptRecord {
     pub id: AttemptId,
     pub demand_id: DemandId,
     pub started_at: Timestamp,
@@ -164,7 +164,7 @@ pub(super) struct AttemptRecord {
 }
 
 #[model(table = "workers")]
-pub(super) struct Worker {
+pub(crate) struct Worker {
     pub id: WorkerId,
     pub pid_namespace: String,
     pub pid: i32,

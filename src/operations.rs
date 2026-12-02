@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 mod admission;
 pub(crate) mod custody;
 mod execution;
-mod models;
+pub(crate) mod models;
 mod status;
 mod workers;
 

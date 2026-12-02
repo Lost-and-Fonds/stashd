@@ -9,20 +9,6 @@
       "e4b1b94a7fb730889aabd819b2add76cf71cc48d7c473d9f89aedc19f9a1965b": 1,
       "f17cfdacc2baabdb1c3780a4b52210f380fb3b11b128617825a9df5f962d9ab0": 1
     },
-    "src/integration/acquisition.rs": {
-      "2cdf71befa5681e7056145ef3d52d4c88b4498c28ad33a32e849e1f29832dcc8": 1,
-      "5e9306c7e16f84933a92fa708f49b0793ccac50a2259d265e49c7c76c83ed043": 1,
-      "645413428a0b811e45200557cb6a968bddb43003cc661658ca9c37d11e7debae": 1,
-      "64ad0b1c2832619bc8f70ebd7c70b9b5fcc221efb67b5d832f6bfbc557adbf01": 1,
-      "6fe177941f0f2919d161c0c9306522fe33cca3955e0764818a18c9c85f557509": 1,
-      "81990402f30c85d5977c3096fdf63be1cf7c720ddb403fc5a26825e1c1fe5b47": 1,
-      "84d5aa805fb263a26af88e36e3bc290724143de6479aae1cadb8566d7a941d2a": 1,
-      "b755fbcfa4103e0181235350ce2809448f4b649b02ee86d1c058dcca3d1154f1": 1,
-      "e23f6dbdf7cc458c0bf326e5316c9cc6bb582afd1fb83d33b6aea4f1a0d2651c": 1,
-      "e249363f04ebb1b7b265af56d12395cb0bbed0297b53d3d5d3d4853230e40366": 1,
-      "e74808cf12e29b854274dd8efd3a0ff430f2b3f5c4115d67782751c5460915bb": 1,
-      "edcde6cb8ee652b75b2b6fb14b1046553d86e9bf3a3069ce56cf2be6ea731b6c": 1
-    },
     "src/integration/broadcast.rs": {
       "014dcb18cf38d063d2b40dfe9677519850482e245ed943456a596aa27120da35": 1,
       "164975474d8b052efbb03720202a5a0fff87d299a83d033eab88549a553a6aeb": 1,
@@ -90,7 +76,6 @@
     }
   },
   "unmodeled_tables": [
-    "acquisitions",
     "archive_incidents",
     "archive_items",
     "archive_pins",
@@ -98,11 +83,7 @@
     "broadcast_names",
     "broadcast_selections",
     "broadcasts",
-    "catalogue_sources",
-    "discovery_items",
-    "discovery_runs",
     "external_input_pins",
-    "inputs",
     "provider_cooldowns",
     "stash_inputs",
     "stashes"

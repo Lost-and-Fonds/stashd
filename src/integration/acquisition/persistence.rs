@@ -1,0 +1,445 @@
+use laravel::db::{self, AnyTransaction, IntoExpr, col, excluded, exists, union_all};
+use laravel::model::{BelongsTo, HasMany, model};
+use laravel::{Error, Result};
+use laravel_postgres::{self as pg, Insert, ProjectExt, SelectExt, Update, Wait};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::operations::models::{Assignment, AssignmentId, Demand, Document};
+
+macro_rules! uuid_id {
+    ($($name:ident),+) => {$(
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, laravel::Newtype)]
+        #[serde(transparent)]
+        pub(super) struct $name(pub(super) Uuid);
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+        }
+    )+};
+}
+uuid_id!(InputId, RunId, TransactionId, SourceRowId, ObservationId);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, laravel::Newtype)]
+#[serde(transparent)]
+pub(super) struct SourceId(pub(super) String);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, laravel::Enum)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Component {
+    Filesystem,
+    External,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, laravel::Enum)]
+#[serde(rename_all = "lowercase")]
+enum Intent {
+    Complete,
+    Refresh,
+}
+
+#[model(table = "inputs")]
+struct Input {
+    pub id: InputId,
+    pub component: Component,
+    pub root: Option<String>,
+    #[has_many]
+    pub runs: HasMany<DiscoveryRun>,
+}
+
+#[model(table = "discovery_runs")]
+struct DiscoveryRun {
+    pub id: RunId,
+    pub input_id: InputId,
+    pub assignment_id: AssignmentId,
+    pub continuation: Option<String>,
+    pub coverage: Option<Document>,
+    pub batches: i32,
+    pub intent: Intent,
+    pub abandoned_at: Option<laravel::time::Timestamp>,
+    #[belongs_to]
+    pub input: BelongsTo<Input>,
+    #[belongs_to]
+    pub assignment: BelongsTo<Assignment>,
+    #[has_many(foreign_key = "run_id")]
+    pub observations: HasMany<DiscoveryItem>,
+}
+
+#[model(table = "discovery_items")]
+struct DiscoveryItem {
+    #[key]
+    pub model_id: ObservationId,
+    pub run_id: RunId,
+    pub input_id: InputId,
+    pub source_id: SourceId,
+    pub observation: Document,
+    #[belongs_to(foreign_key = "run_id")]
+    pub run: BelongsTo<DiscoveryRun>,
+}
+
+#[model(table = "catalogue_sources")]
+struct CatalogueSource {
+    #[key]
+    pub model_id: SourceRowId,
+    pub input_id: InputId,
+    pub source_id: SourceId,
+    pub item_uri: String,
+    #[belongs_to]
+    pub input: BelongsTo<Input>,
+}
+
+#[model(table = "acquisitions")]
+struct AcquisitionRow {
+    #[key]
+    pub transaction_id: TransactionId,
+    pub run_id: RunId,
+    pub source_id: SourceId,
+    pub assignment_id: AssignmentId,
+    #[belongs_to(foreign_key = "run_id")]
+    pub run: BelongsTo<DiscoveryRun>,
+    #[belongs_to]
+    pub assignment: BelongsTo<Assignment>,
+}
+
+#[derive(db::FromRow)]
+pub(super) struct Admission {
+    pub input_id: InputId,
+    pub component: Component,
+}
+
+pub(super) async fn admission(
+    tx: &mut AnyTransaction<'_>,
+    run: RunId,
+    vault: &str,
+) -> Result<(Admission, Vec<Candidate>)> {
+    let input: Admission = Input::query()
+        .join("discovery_runs", DiscoveryRun::input_id.eq(Input::id))
+        .filter(DiscoveryRun::id.eq(run))
+        .filter(DiscoveryRun::coverage.is_not_null())
+        .project((Input::id.expr().alias("input_id"), Input::component))
+        .no_key_update_of("inputs", Wait::Block)?
+        .on(tx)?
+        .select_one_as()
+        .await?
+        .ok_or_else(|| Error::msg("Finish discovery before admitting acquisition"))?;
+    let active = AcquisitionRow::query().join(
+        "demands",
+        Demand::assignment_id.eq(AcquisitionRow::assignment_id),
+    );
+    if pg::select([exists(
+        active
+            .clone()
+            .filter(AcquisitionRow::run_id.eq(run))
+            .filter(pg::json_field(Demand::input, "vault")?.is_distinct_from(vault)),
+    )
+    .into_expr()])?
+    .on(tx)?
+    .scalar::<bool>()
+    .await?
+        == Some(true)
+    {
+        return Err(Error::msg(
+            "Configured Vault differs from the Run's admitted acquisitions",
+        ));
+    }
+    if pg::select([exists(
+        active
+            .clone()
+            .join(
+                "discovery_runs",
+                DiscoveryRun::id.eq(AcquisitionRow::run_id),
+            )
+            .filter(DiscoveryRun::input_id.eq(input.input_id))
+            .filter(AcquisitionRow::run_id.ne(run))
+            .filter(Demand::result.is_null()),
+    )
+    .into_expr()])?
+    .on(tx)?
+    .scalar::<bool>()
+    .await?
+        == Some(true)
+    {
+        return Err(Error::msg(
+            "Resolve the other unfinished acquisition run for this Input first",
+        ));
+    }
+    let count = active
+        .filter(AcquisitionRow::run_id.eq(run))
+        .filter(Demand::result.is_null())
+        .project([col("*").count()]);
+    let outstanding = pg::compile(&count)?
+        .on(tx)?
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    let fresh = (super::MAX_OUTSTANDING - outstanding).max(0) as u64;
+    let rows = with_catalogue(DiscoveryItem::query().filter(DiscoveryItem::run_id.eq(run)))
+        .left_join("acquisitions", observation_join());
+    let retries = rows
+        .clone()
+        .left_join(
+            "assignments",
+            Assignment::id.eq(AcquisitionRow::assignment_id),
+        )
+        .left_join("demands", Demand::assignment_id.eq(Assignment::id))
+        .filter(Assignment::ended_at.is_not_null())
+        .filter(Demand::error.is_not_null())
+        .project((
+            CatalogueSource::source_id,
+            CatalogueSource::item_uri,
+            AcquisitionRow::transaction_id,
+            AcquisitionRow::assignment_id,
+        ));
+    let unadmitted = rows
+        .filter(AcquisitionRow::assignment_id.expr().is_null())
+        .order_by(CatalogueSource::source_id.asc())
+        .limit(fresh)
+        .project((
+            CatalogueSource::source_id,
+            CatalogueSource::item_uri,
+            pg::null().alias("transaction_id"),
+            pg::null().alias("assignment_id"),
+        ));
+    Ok((
+        input,
+        pg::compile(&union_all([retries, unadmitted]))?
+            .on(tx)?
+            .select_as()
+            .await?,
+    ))
+}
+
+#[derive(db::FromRow)]
+pub(super) struct Candidate {
+    pub source_id: SourceId,
+    pub item_uri: String,
+    pub transaction_id: Option<TransactionId>,
+    pub assignment_id: Option<AssignmentId>,
+}
+
+fn observation_join() -> db::Condition {
+    AcquisitionRow::run_id.eq(DiscoveryItem::run_id)
+        & AcquisitionRow::source_id.eq(DiscoveryItem::source_id)
+}
+
+fn with_catalogue<M>(query: db::Builder<M>) -> db::Builder<M> {
+    query.join(
+        "catalogue_sources",
+        CatalogueSource::input_id.eq(DiscoveryItem::input_id)
+            & CatalogueSource::source_id.eq(DiscoveryItem::source_id),
+    )
+}
+
+pub(super) async fn save(
+    tx: &mut AnyTransaction<'_>,
+    job: &super::Acquisition,
+    assignment: AssignmentId,
+) -> Result<()> {
+    Insert::new()
+        .value(AcquisitionRow::run_id, job.run)
+        .value(AcquisitionRow::source_id, &job.source)
+        .value(AcquisitionRow::transaction_id, job.transaction)
+        .value(AcquisitionRow::assignment_id, assignment)
+        .conflict_update(
+            &["run_id", "source_id"],
+            None,
+            Update::new().expression(AcquisitionRow::assignment_id, excluded("assignment_id")),
+            [AcquisitionRow::transaction_id],
+        )?
+        .on(tx)?
+        .scalar::<TransactionId>()
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn first(tx: &mut AnyTransaction<'_>, run: RunId) -> Result<Option<AssignmentId>> {
+    let query = AcquisitionRow::query()
+        .filter(AcquisitionRow::run_id.eq(run))
+        .order_by(AcquisitionRow::source_id.asc())
+        .limit(1)
+        .select_column(AcquisitionRow::assignment_id);
+    pg::compile(&query)?.on(tx)?.scalar().await
+}
+
+fn saved(job: &super::Acquisition, assignment: AssignmentId) -> db::Builder<DiscoveryItem> {
+    with_catalogue(
+        DiscoveryItem::query()
+            .join("acquisitions", observation_join())
+            .join(
+                "discovery_runs",
+                DiscoveryRun::id.eq(AcquisitionRow::run_id),
+            ),
+    )
+    .filter(AcquisitionRow::run_id.eq(job.run))
+    .filter(AcquisitionRow::source_id.eq(&job.source))
+    .filter(AcquisitionRow::transaction_id.eq(job.transaction))
+    .filter(AcquisitionRow::assignment_id.eq(assignment))
+    .filter(DiscoveryRun::coverage.is_not_null())
+}
+
+#[derive(db::FromRow)]
+pub(super) struct Filesystem {
+    pub input_id: InputId,
+    pub root: String,
+    pub item_uri: String,
+    pub relative_path: String,
+}
+
+pub(super) async fn filesystem(
+    job: &super::Acquisition,
+    assignment: AssignmentId,
+) -> Result<Filesystem> {
+    saved(job, assignment)
+        .join("inputs", Input::id.eq(DiscoveryRun::input_id))
+        .filter(Input::component.eq(Component::Filesystem))
+        .project((
+            DiscoveryRun::input_id,
+            Input::root,
+            CatalogueSource::item_uri,
+            pg::json_field(DiscoveryItem::observation, "relative_path")?.alias("relative_path"),
+        ))
+        .into_query()
+        .select_one_as()
+        .await?
+        .ok_or_else(|| Error::msg("Acquisition does not belong to the saved Demand"))
+}
+
+#[derive(db::FromRow)]
+pub(super) struct External {
+    pub discovery: Document,
+    pub observation: Document,
+    pub item_uri: String,
+}
+
+pub(super) async fn external(
+    job: &super::Acquisition,
+    assignment: AssignmentId,
+) -> Result<External> {
+    saved(job, assignment)
+        .join(
+            "demands",
+            Demand::assignment_id.eq(DiscoveryRun::assignment_id),
+        )
+        .project((
+            Demand::input.expr().alias("discovery"),
+            DiscoveryItem::observation,
+            CatalogueSource::item_uri,
+        ))
+        .into_query()
+        .select_one_as()
+        .await?
+        .ok_or_else(|| Error::msg("External acquisition does not belong to the saved Demand"))
+}
+
+#[derive(db::FromRow, Serialize)]
+struct Totals {
+    run_id: RunId,
+    total: i64,
+    admitted: i64,
+    settled: i64,
+    failed: i64,
+    partial: i64,
+    discovering: bool,
+}
+
+pub(super) async fn status(run: RunId) -> Result<String> {
+    let partial = pg::case(
+        pg::json_field(Demand::result, "status")?.eq(pg::text_literal("partial")?),
+        pg::integer(1),
+        pg::null(),
+    )?;
+    let row: Totals = DiscoveryRun::query()
+        .left_join(
+            "discovery_items",
+            DiscoveryItem::run_id.eq(DiscoveryRun::id),
+        )
+        .left_join("acquisitions", observation_join())
+        .left_join(
+            "demands",
+            Demand::assignment_id.eq(AcquisitionRow::assignment_id),
+        )
+        .filter(DiscoveryRun::id.eq(run))
+        .group_by([DiscoveryRun::id])
+        .project((
+            DiscoveryRun::id.expr().alias("run_id"),
+            DiscoveryItem::source_id.count().alias("total"),
+            AcquisitionRow::source_id.count().alias("admitted"),
+            Demand::result.count().alias("settled"),
+            Demand::error.count().alias("failed"),
+            partial.count().alias("partial"),
+            DiscoveryRun::coverage
+                .is_null()
+                .into_expr()
+                .alias("discovering"),
+        ))
+        .into_query()
+        .select_one_as()
+        .await?
+        .ok_or_else(|| Error::msg("Discovery Run not found"))?;
+    let status = if row.discovering {
+        "discovering"
+    } else if row.failed > 0 {
+        "failed"
+    } else if row.total != row.settled {
+        "pending"
+    } else if row.partial > 0 {
+        "partial"
+    } else {
+        "complete"
+    };
+    Ok(
+        serde_json::json!({"run_id":row.run_id,"total":row.total,"admitted":row.admitted,
+        "settled":row.settled,"outstanding":row.admitted-row.settled,"failed":row.failed,
+        "partial":row.partial,"status":status})
+        .to_string(),
+    )
+}
+
+#[derive(db::FromRow)]
+struct AcquisitionReceipt {
+    source_id: SourceId,
+    id: TransactionId,
+    assignment_id: AssignmentId,
+    result: Option<Document>,
+    error: Option<String>,
+}
+
+pub(super) async fn acquisitions(run: RunId, after: &str) -> Result<serde_json::Value> {
+    let rows: Vec<AcquisitionReceipt> = AcquisitionRow::query()
+        .join(
+            "demands",
+            Demand::assignment_id.eq(AcquisitionRow::assignment_id),
+        )
+        .filter(AcquisitionRow::run_id.eq(run))
+        .filter(AcquisitionRow::source_id.expr().gt(after))
+        .order_by(AcquisitionRow::source_id.asc())
+        .limit(101)
+        .project((
+            AcquisitionRow::source_id,
+            AcquisitionRow::transaction_id.expr().alias("id"),
+            AcquisitionRow::assignment_id,
+            Demand::result,
+            Demand::error,
+        ))
+        .into_query()
+        .select_as()
+        .await?;
+    let next = (rows.len() > 100).then(|| rows[99].source_id.clone());
+    let items = rows
+        .into_iter()
+        .take(100)
+        .map(|row| {
+            let result = row
+                .result
+                .map(|doc| serde_json::from_str::<serde_json::Value>(doc.0.get()))
+                .transpose()?;
+            let status = match (&row.error, &result) {
+                (Some(_), _) => Some("failed"),
+                (_, None) => Some("pending"),
+                (_, Some(result)) => result["status"].as_str(),
+            };
+            Ok::<_, Error>(serde_json::json!({"source_id":row.source_id,"id":row.id,
+            "assignment_id":row.assignment_id,"status":status,"result":result,"error":row.error}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({"items":items,"next":next}))
+}

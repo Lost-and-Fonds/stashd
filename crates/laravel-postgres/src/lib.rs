@@ -314,6 +314,17 @@ pub fn text_literal(value: &str) -> Result<Expr> {
     Ok(db::raw!(connection.escape(value)?).into())
 }
 
+/// Extract a JSON object field as text without normalizing the document to JSONB.
+pub fn json_field(value: impl IntoExpr, field: &str) -> Result<Expr> {
+    let mut sql = Sql::default();
+    sql.push("(");
+    sql.expression(value)?;
+    sql.push(" ->> ");
+    sql.expression(text_literal(field)?)?;
+    sql.push(")");
+    Ok(raw_unbound(sql)?.into())
+}
+
 /// A `json_build_object` with literal keys and binding-free Laravel expressions.
 pub fn json_object<const N: usize>(fields: [(&str, Expr); N]) -> Result<Expr> {
     let connection = db::default_connection()?;
