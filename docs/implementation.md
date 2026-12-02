@@ -85,7 +85,8 @@ specifications distinguishable from verified behaviour.
 5. **Broaden and challenge — external discovery verified.** Durable external
    discovery uses the published wire contract and same discovery fence as
    Filesystem. Complete and Refresh are admitted independently and serialize
-   on the same Input. Continue with external acquisition as specified,
+   on the same Input. Typed retryable failures resume durable checkpoints under
+   one finite automatic budget. Continue with external acquisition as specified,
    remaining domain/public/administration paths, Event Management, workload and
    resource/failure rules. Repeat the existing pinned 100/1,000/10,000-Item
    round trip, including unchanged archives and output inodes, independent

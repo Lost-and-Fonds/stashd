@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::operations::{self, Attempt};
+use crate::operations::{self, Attempt, Outcome};
 use crate::plugins::{
     CommitDiscovery, DiscoveryBatch, DiscoveryProgress, InputMethod, MAX_DISCOVERIES, Packages,
     invoke, run_input,
@@ -120,7 +120,7 @@ pub(super) async fn job(
 pub async fn discover_external(
     attempt: &Attempt,
     store: impl FnOnce() -> Result<PathBuf>,
-) -> Result<Value> {
+) -> Result<Outcome<Value>> {
     let job: Job = serde_json::from_str(attempt.input())?;
     let run = &job.run;
     let assignment = attempt.assignment();
@@ -129,7 +129,9 @@ pub async fn discover_external(
     ).select_one_as::<(Option<String>, Option<String>)>().await?
         .ok_or_else(|| Error::msg("External Discovery Run no longer belongs to this Assignment"))?;
     if let Some(coverage) = coverage {
-        return Ok(json!({"run_id":run,"coverage":serde_json::from_str::<Value>(&coverage)?}));
+        return Ok(Outcome::Succeeded(
+            json!({"run_id":run,"coverage":serde_json::from_str::<Value>(&coverage)?}),
+        ));
     }
     let request = json!({"request":{
         "input-id":job.resolved,"intent":job.intent,"options":[],
@@ -166,11 +168,20 @@ pub async fn discover_external(
                 "External invocation ended after durable terminal discovery"
             );
         }
-        return Ok(json!({"run_id":run,"coverage":serde_json::from_str::<Value>(&terminal)?}));
+        return Ok(Outcome::Succeeded(
+            json!({"run_id":run,"coverage":serde_json::from_str::<Value>(&terminal)?}),
+        ));
     }
     let result = result?;
     if let Some(tag) = result["result"]["error"]["tag"].as_str() {
-        return Err(Error::msg(format!("External discovery returned {tag}")));
+        let reason = format!("External discovery returned {tag}");
+        return Ok(
+            if result["result"]["error"]["value"]["retryable"].as_bool() == Some(true) {
+                Outcome::Retryable(reason)
+            } else {
+                Outcome::Failed(reason)
+            },
+        );
     }
     Err(Error::msg(
         "External discovery ended without accepted terminal coverage",

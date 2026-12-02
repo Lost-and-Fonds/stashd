@@ -45,9 +45,20 @@ A Tokio task owns ephemeral work; no task handle, channel or semaphore is
 durable authority. The current one-at-a-time worker bounds in-process load,
 not the number of processes another operator starts. Remaining design work:
 departmental desired state, per-target admission policies, general fenced
-checkpoints, retry budgets, host capacity, durable pause/cancel and worker
+checkpoints, provider cooldowns, host capacity, durable pause/cancel and worker
 supervision. Cross-Object publication and custody require separate Vault
 authority and recovery evidence; an SQL fence grants neither.
+
+External Discovery classifies validated `plugin-error-detail.retryable`
+as a retryable invocation failure. The initial policy waits 2, 4 and 8 seconds
+with up to 25% positive jitter, then reaches Needs Attention on the fourth
+failure. Delay, consumed allowance and failure record commit under the same
+Attempt fence. A manual retry renews the allowance on the same Demand and
+promotes its Assignment, preserving prior Attempts and acknowledged position.
+Process interruption is separate from a classified failure. Only canonical
+failure tags enter the operational journal from the plugin error; plugin
+error messages are not retry policy. Host/transport failures still use the
+existing failed path; provider-level coordination is pending.
 
 Reevaluate native workflow/queue if a supported API can persist the runnable
 intent and priority in the caller's transaction and join the publication

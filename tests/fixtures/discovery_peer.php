@@ -82,6 +82,15 @@ if ($mode === 'over-limit') {
     need($request['refresh-state'] === null);
     $intent = $request['intent'];
     need($commit([array_replace($item, ['id' => $intent])], $finish($variant('exhaustive', ['value' => $intent]))) === ['ok' => null]);
+} elseif ($mode === 'retry-budget') {
+    $page = (int) ($request['continuation']['value'] ?? '0') + 1;
+    $row = array_replace($item, ['id' => 'page-' . $page]);
+    if ($page <= 4) {
+        need($commit([$row], $variant('more', ['value' => (string) $page])) === ['ok' => null]);
+        $reply(['error' => $variant('unavailable', ['message' => 'fixture raw diagnostic', 'retryable' => true])]);
+        exit;
+    }
+    need($commit([$row], $finish($variant('exhaustive', null))) === ['ok' => null]);
 } elseif ($mode === 'refresh') {
     $baseline = $request['refresh-state']['value'] ?? null;
     $message('progress-host.report-progress', ['progress' => ['stage' => 'discovering', 'fraction' => null]]);

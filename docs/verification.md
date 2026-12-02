@@ -126,6 +126,13 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   predecessor eligibility check admitted that forbidden Refresh Attempt and
   failed the test; restoring the check passed. The test kills Complete and
   checks both retained Work keys, observations, and the final baseline in SQL.
+- The external wire fixture also commits four successive `more` batches,
+  returning typed retryable failures. SQL verifies delays, durable
+  continuation, four failed Attempts, and no runnable work after exhaustion
+  even when made time-eligible. A manual retry uses the same Assignment,
+  Demand, Run and pin, keeps all four failures and accepts the fifth page.
+  The test advances later retry deadlines after checking the stored backoff;
+  it does not measure a provider cooldown or wall-clock retry scheduler.
 
 ## Reproduce the preservation checks
 

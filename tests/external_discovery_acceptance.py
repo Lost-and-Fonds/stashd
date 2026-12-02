@@ -122,6 +122,7 @@ def contract(workspace, fixture, url, sql):
         assert pages(env, "input:discoveries", base["run_id"]) == pages(env, "input:discoveries", partial["run_id"])
     assert json.loads(sql(f"SELECT refresh_state FROM external_input_pins WHERE input_id='{refresh}'")) == "\0baselineλ"
     discovery_modes(env, configure("distinct-work"), configure("independent-work"), url, sql)
+    retry_budget(env, configure("retry-budget"), sql)
     print("External discovery: unmodified SDK restart, exact pin, rejected batches, lost terminal acknowledgment and refresh baselines passed", flush=True)
 
 
@@ -205,6 +206,48 @@ def discovery_modes(env, input_id, independent_input, url, sql):
         assert sql(f"SELECT coverage->>'refresh_state' FROM discovery_runs WHERE id='{run}'") == intent
     assert sql(f"SELECT refresh_state FROM external_input_pins WHERE input_id='{input_id}'") == '"refresh"'
     print("Complete and Refresh retain distinct Work through an overlapping admission and interrupted execution", flush=True)
+
+
+def retry_budget(env, input_id, sql):
+    receipt = reply(env, "input:discover", input_id)
+    run = receipt["run_id"]
+    assignment = receipt["assignment_id"]
+    key = f"assignment_id='{assignment}'"
+    for failure in range(1, 5):
+        assert reply(env, "operations:work")["assignment_id"] == assignment
+        pending = reply(env, "operations:status", assignment)
+        assert pending["state"] == ("retry_delayed" if failure < 4 else "needs_attention")
+        assert pending["demands"][0]["retry_failures"] == failure
+        assert pending["demands"][0]["last_failure"]["kind"] == "retryable"
+        assert sql(f"""
+            SELECT (retry_failures={failure} AND finished_at IS NULL AND result IS NULL AND error IS NULL)::int
+            FROM demands WHERE {key}
+        """) == "1"
+        backoff = float(sql(f"""
+            SELECT extract(epoch FROM d.available_at-t.ended_at)
+            FROM demands d JOIN attempts t ON t.demand_id=d.id WHERE d.{key}
+            ORDER BY t.id DESC LIMIT 1
+        """))
+        assert (2**failure - 0.1) < backoff < (2**failure * 1.25)
+        assert cli(env, "operations:work").stdout == ""
+        assert sql(f"SELECT continuation FROM discovery_runs WHERE id='{run}'") == json.dumps(str(failure))
+        sql(f"UPDATE demands SET available_at=clock_timestamp() WHERE {key}")
+
+    assert cli(env, "operations:work").stdout == ""
+    assert reply(env, "input:discover", input_id) == receipt
+    cli(env, "operations:retry", assignment)
+    assert cli(env, "operations:retry", assignment, check=False).returncode != 0
+    assert reply(env, "operations:work")["assignment_id"] == assignment
+    history = sql(f"""
+        SELECT string_agg(coalesce(t.failure_kind,t.outcome),',' ORDER BY t.id)
+        FROM attempts t JOIN demands d ON d.id=t.demand_id WHERE d.{key}
+    """)
+    assert history == "retryable,retryable,retryable,retryable,succeeded"
+    assert sql("SELECT count(*) FROM attempts WHERE failure LIKE '%fixture raw diagnostic%'") == "0"
+    assert sql(f"SELECT coverage->>'kind' FROM discovery_runs WHERE id='{run}'") == "exhaustive"
+    assert sql(f"SELECT count(*) FROM discovery_items WHERE run_id='{run}'") == "5"
+    assert reply(env, "operations:status", assignment)["state"] == "completed"
+    print("Typed retry, finite automatic budget, and same-Assignment continuation after manual retry: passed", flush=True)
 
 
 def main():

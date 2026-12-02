@@ -47,6 +47,8 @@ Commands implemented so far:
 - `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
 - `operations:work [--once] [--limit <attempts>]` runs eligible fixity and discovery work.
 - `operations:status <assignment-uuid>` reads operational results.
+- `operations:retry <assignment-uuid>` resumes the same Assignment after its
+  automatic retry allowance is exhausted.
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
 - `input:restore-filesystem <original-input-id> <confirmed-absolute-root>` restores a known Input and its verified source associations in a replacement database. Run it with the old application stopped and the original Vault configured, before starting discovery in the replacement database.
 - `input:create-external <plugin> <revision> <component> <reference>` resolves a source against one installed package. `input:discover <id> --intent refresh` uses the last exhaustive baseline for an external Input.

@@ -6,6 +6,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub(crate) const ATTEMPT_LEASE: Duration = Duration::from_secs(30);
+pub(crate) const RETRY_FAILURE_LIMIT: i32 = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Priority {
@@ -117,6 +118,7 @@ impl Attempt {
 
 pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
     let millis = lease_millis(lease)?;
+    let retry_limit = RETRY_FAILURE_LIMIT;
     db::transaction(async |tx| {
         // The oldest unfinished Demand stays first, including during retry or recovery.
         let Some((assignment, demand, job_type, input)) = query!(
@@ -124,12 +126,13 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
             "SELECT a.id::text, d.id::text, a.job_type, d.input::text
              FROM assignments a
              CROSS JOIN LATERAL (
-                 SELECT id, available_at, input FROM demands
+                 SELECT id, available_at, input, retry_failures FROM demands
                  WHERE assignment_id = a.id AND finished_at IS NULL
                  ORDER BY id LIMIT 1
              ) d
               WHERE a.ended_at IS NULL
                 AND d.available_at <= clock_timestamp()
+                AND d.retry_failures < {retry_limit}
                 AND NOT EXISTS (
                     SELECT 1 FROM assignments p WHERE p.id = a.predecessor AND p.ended_at IS NULL
                 )
@@ -161,7 +164,8 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
              SELECT d.id, clock_timestamp() + {millis} * interval '1 millisecond'
              FROM demands d
              WHERE d.id = {demand}::text::uuid AND d.finished_at IS NULL
-               AND d.available_at <= clock_timestamp()
+                AND d.available_at <= clock_timestamp()
+                AND d.retry_failures < {retry_limit}
                AND NOT EXISTS (
                    SELECT 1 FROM attempts t WHERE t.demand_id = d.id AND t.ended_at IS NULL
                )
@@ -196,14 +200,19 @@ pub(crate) async fn checkpoint<T>(
 
 /// Lock in the same order as claim and admission. Keep the transaction short.
 async fn lock_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<()> {
-    let assignment = &attempt.assignment;
+    lock_assignment(tx, &attempt.assignment).await?;
+    check_authority(tx, attempt).await
+}
+
+async fn lock_assignment(tx: &mut AnyTransaction<'_>, assignment: &str) -> laravel::Result<()> {
     query!(
         tx,
         "SELECT id::text FROM assignments WHERE id = {assignment}::text::uuid FOR NO KEY UPDATE"
     )
     .scalar::<String>()
-    .await?;
-    check_authority(tx, attempt).await
+    .await?
+    .ok_or_else(|| Error::msg("Assignment not found"))?;
+    Ok(())
 }
 
 async fn check_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<()> {
@@ -246,26 +255,41 @@ pub async fn renew(attempt: &Attempt, lease: Duration) -> laravel::Result<()> {
 pub enum Outcome<T> {
     Succeeded(T),
     Failed(String),
-    RetryAfter(Duration),
+    Retryable(String),
 }
 
 /// Publish the result and the closing fence together. An expired Attempt
 /// cannot mark even its own Demand failed, nor can it acknowledge a retry.
 pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> laravel::Result<()> {
-    let (state, result, error, delay) = match outcome {
-        Outcome::Succeeded(result) => ("succeeded", Some(serde_json::to_string(&result)?), None, 0),
-        Outcome::Failed(error) => ("failed", None, Some(error), 0),
-        Outcome::RetryAfter(delay) => ("failed", None, None, lease_millis(delay)?),
+    let (state, result, failure_kind, failure) = match outcome {
+        Outcome::Succeeded(result) => (
+            "succeeded",
+            Some(serde_json::to_string(&result)?),
+            None,
+            None,
+        ),
+        Outcome::Failed(error) => ("failed", None, Some("permanent"), Some(error)),
+        Outcome::Retryable(error) => ("failed", None, Some("retryable"), Some(error)),
     };
     let demand = &attempt.demand;
     let assignment = &attempt.assignment;
     let id = &attempt.id;
     db::transaction(async |tx| {
         lock_authority(tx, attempt).await?;
-        if result.is_some() || error.is_some() {
+        if failure_kind == Some("retryable") {
             query!(
                 tx,
-                "UPDATE demands SET finished_at = clock_timestamp(), result = {result}::text::json, error = {error}
+                "UPDATE demands SET retry_failures = retry_failures + 1,
+                     available_at = clock_timestamp() + power(2.0::float8, retry_failures + 1)
+                                    * (1.0 + random() * 0.25) * interval '1 second'
+                 WHERE id = {demand}::text::uuid"
+            )
+            .update()
+            .await?;
+        } else {
+            query!(
+                tx,
+                "UPDATE demands SET finished_at = clock_timestamp(), result = {result}::text::json, error = {failure}
                  WHERE id = {demand}::text::uuid"
             )
             .update()
@@ -279,18 +303,11 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
             )
             .update()
             .await?;
-        } else {
-            query!(
-                tx,
-                "UPDATE demands SET available_at = clock_timestamp() + {delay} * interval '1 millisecond'
-                 WHERE id = {demand}::text::uuid"
-            )
-            .update()
-            .await?;
         }
         let changed = query!(
             tx,
-            "UPDATE attempts SET ended_at = clock_timestamp(), outcome = {state}
+            "UPDATE attempts SET ended_at = clock_timestamp(), outcome = {state},
+                 failure_kind = {failure_kind}, failure = {failure}
              WHERE id = {id}::text::uuid AND ended_at IS NULL AND lease_until > clock_timestamp()"
         )
         .update()
@@ -299,6 +316,26 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
             return Err(Error::msg("Attempt lost publication authority before closing"));
         }
         Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn retry(assignment: &str) -> laravel::Result<()> {
+    let retry_limit = RETRY_FAILURE_LIMIT;
+    db::transaction(async |tx| {
+        lock_assignment(tx, assignment).await?;
+        let changed = query!(
+            tx,
+            "UPDATE demands SET retry_failures = 0, available_at = clock_timestamp()
+             WHERE assignment_id = {assignment}::text::uuid AND finished_at IS NULL
+               AND retry_failures >= {retry_limit}"
+        )
+        .update()
+        .await?;
+        if changed != 1 {
+            return Err(Error::msg("Assignment is not awaiting a manual retry"));
+        }
+        promote(tx, assignment, Priority::Interactive).await
     })
     .await
 }

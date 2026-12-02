@@ -326,8 +326,10 @@ async fn work(
             match attempt.job_type() {
                 VERIFY_OBJECT => verify_work(&attempt, config.root()?)
                     .await
-                    .and_then(|result| Ok(serde_json::to_value(result)?)),
-                crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
+                    .and_then(|result| Ok(Outcome::Succeeded(serde_json::to_value(result)?))),
+                crate::integration::DISCOVERY => crate::integration::discover(&attempt)
+                    .await
+                    .map(Outcome::Succeeded),
                 crate::integration::EXTERNAL_DISCOVERY => {
                     crate::integration::discover_external(&attempt, || {
                         laravel::config().section::<PluginConfig>().root()
@@ -335,17 +337,21 @@ async fn work(
                     .await
                 }
                 crate::integration::ACQUISITION => {
-                    crate::integration::acquire(&attempt, config.root()?).await
+                    crate::integration::acquire(&attempt, config.root()?)
+                        .await
+                        .map(Outcome::Succeeded)
                 }
                 crate::integration::BROADCAST => {
-                    crate::integration::build(&attempt, config.root()?).await
+                    crate::integration::build(&attempt, config.root()?)
+                        .await
+                        .map(Outcome::Succeeded)
                 }
                 _ => Err(Error::msg("No executor installed for the Job type")),
             }
         }
         .await;
         let outcome = match result {
-            Ok(result) => Outcome::Succeeded(result),
+            Ok(outcome) => outcome,
             Err(error) => Outcome::Failed(error.to_string()),
         };
         operations::finish(&attempt, outcome).await?;
@@ -601,9 +607,10 @@ async fn stash_items(
 #[command("operations:status")]
 async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
     let assignment = assignment.to_string();
+    let retry_limit = operations::RETRY_FAILURE_LIMIT;
     let json = db::query!(
         "SELECT json_build_object(
-            'assignment_id', a.id, 'priority', a.priority,
+            'assignment_id', a.id, 'priority', a.priority, 'work_key', a.work_key, 'job_type', a.job_type,
             'state', CASE
                 WHEN a.ended_at IS NOT NULL AND EXISTS (
                     SELECT 1 FROM demands WHERE assignment_id = a.id AND error IS NOT NULL
@@ -617,22 +624,40 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                     WHERE d.assignment_id = a.id AND t.ended_at IS NULL
                       AND t.lease_until > clock_timestamp()
                 ) THEN 'running'
+                WHEN pending.retry_failures >= {retry_limit} THEN 'needs_attention'
+                WHEN pending.available_at > clock_timestamp() THEN 'retry_delayed'
                 ELSE 'queued' END, 'predecessor', a.predecessor,
             'demands', (
                 SELECT json_agg(json_build_object(
-                    'id', d.id, 'result', d.result, 'error', d.error, 'attempts', (
+                    'id', d.id, 'result', d.result, 'error', d.error,
+                    'retry_failures', d.retry_failures, 'available_at', d.available_at, 'attempts', (
                         SELECT count(*) FROM attempts t WHERE t.demand_id = d.id
+                    ), 'last_failure', (
+                        SELECT json_build_object('kind', t.failure_kind, 'message', t.failure, 'ended_at', t.ended_at)
+                        FROM attempts t WHERE t.demand_id = d.id AND t.failure_kind IS NOT NULL
+                        ORDER BY t.id DESC LIMIT 1
                     )
                 ) ORDER BY d.id) FROM demands d WHERE d.assignment_id = a.id
             )
         )::text
-        FROM assignments a WHERE a.id = {assignment}::text::uuid"
+        FROM assignments a
+        LEFT JOIN LATERAL (
+            SELECT retry_failures, available_at FROM demands WHERE assignment_id=a.id AND finished_at IS NULL
+            ORDER BY id LIMIT 1
+        ) pending ON true
+        WHERE a.id = {assignment}::text::uuid"
     )
     .scalar::<String>()
     .await?
     .ok_or_else(|| Error::msg("Assignment not found"))?;
     console.line(json);
     Ok(())
+}
+
+/// Resume an Assignment whose automatic retry budget is exhausted.
+#[command("operations:retry")]
+async fn retry_assignment(assignment: Uuid) -> Result<()> {
+    operations::retry(&assignment.to_string()).await
 }
 
 #[derive(Clone, Section)]
