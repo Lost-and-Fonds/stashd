@@ -1,12 +1,13 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use laravel::db::{self, AnyTransaction, query};
 use laravel::{Error, Result, task};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 
 use super::{Pin, Vault, Version, confined_open, directory_names, is_urn, object_path, read_small};
 
@@ -47,7 +48,7 @@ pub async fn rebuild_projection(root: PathBuf) -> Result<Report> {
     let (lock, report, spool) = task::spawn_blocking(move || {
         let vault = Vault::open(&root)?;
         let lock = vault.lock_publication()?;
-        let (report, spool) = scan(vault)?;
+        let (report, spool) = scan(&vault)?;
         Ok::<_, Error>((lock, report, spool))
     })
     .await??;
@@ -121,7 +122,99 @@ async fn write_projection(tx: &mut AnyTransaction<'_>, vault_id: &str, entry: En
     Ok(())
 }
 
-fn scan(vault: Vault) -> Result<(Report, File)> {
+impl Vault {
+    pub(crate) fn restore_filesystem_claims(
+        &self,
+        input: &str,
+        valid_path: fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, String>> {
+        let publication = self.publication()?;
+        let expected = self.recover_filesystem_journals(&publication, input, valid_path)?;
+        let relevant = expected
+            .values()
+            .map(|uri| super::item_id(uri))
+            .collect::<Result<HashSet<_>>>()?;
+        let (_, spool) = scan(self)?;
+        let mut claims = BTreeMap::new();
+        for line in BufReader::new(spool).lines() {
+            match serde_json::from_str::<Entry>(&line?)? {
+                Entry::Item(item) => {
+                    let metadata = crate::json::decode(item.metadata.get().as_bytes())?;
+                    if let Some(path) = filesystem_path(&metadata, input, valid_path)? {
+                        insert_source_claim(&mut claims, path, &item.uri)?;
+                    }
+                }
+                Entry::Incident(incident)
+                    if incident
+                        .object_id
+                        .as_ref()
+                        .is_some_and(|id| relevant.contains(id)) =>
+                {
+                    return Err(Error::msg(
+                        "Relevant Filesystem history could not be verified",
+                    ));
+                }
+                Entry::Incident(_) => {}
+            }
+        }
+        if expected
+            .iter()
+            .any(|(path, uri)| claims.get(path) != Some(uri))
+        {
+            return Err(Error::msg(
+                "Recovered Filesystem journals lack matching canonical provenance",
+            ));
+        }
+        if claims.is_empty() {
+            return Err(Error::msg(
+                "Vault has no verified source claims for this Input",
+            ));
+        }
+        Ok(claims)
+    }
+}
+
+pub(super) fn filesystem_path<'a>(
+    metadata: &'a Value,
+    input: &str,
+    valid_path: fn(&str) -> bool,
+) -> Result<Option<&'a str>> {
+    let source = &metadata["stashd.filesystem.source"];
+    if source["input_id"].as_str() != Some(input) {
+        return Ok(None);
+    }
+    let path = source["path"].as_str().filter(|path| valid_path(path));
+    match path {
+        Some(path)
+            if source["version"].as_u64() == Some(1)
+                && source["root"]
+                    .as_str()
+                    .is_some_and(|root| Path::new(root).is_absolute())
+                && source["outcome"].as_str() == Some("complete") =>
+        {
+            Ok(Some(path))
+        }
+        _ => Err(Error::msg(
+            "Relevant archived Filesystem provenance is malformed",
+        )),
+    }
+}
+
+pub(super) fn insert_source_claim(
+    claims: &mut BTreeMap<String, String>,
+    path: &str,
+    uri: &str,
+) -> Result<()> {
+    if claims.get(path).is_some_and(|saved| saved != uri) {
+        return Err(Error::msg(
+            "Conflicting canonical claims for a Filesystem source path",
+        ));
+    }
+    claims.insert(path.into(), uri.into());
+    Ok(())
+}
+
+fn scan(vault: &Vault) -> Result<(Report, File)> {
     let mut report = Report {
         vault_id: vault.identity().urn().into(),
         items: 0,
@@ -167,7 +260,7 @@ fn scan(vault: Vault) -> Result<(Report, File)> {
             ..Default::default()
         };
         let items = match witness.object_id.clone() {
-            Some(id) => item_history(&vault, &id, &mut witness),
+            Some(id) => item_history(vault, &id, &mut witness),
             None => Err(Error::msg("Cannot identify Object at its layout path")),
         };
         match items {
@@ -276,12 +369,10 @@ fn item_history(vault: &Vault, id: &str, witness: &mut Incident) -> Result<Vec<I
 }
 
 fn unavailable(error: &Error) -> bool {
-    error.downcast_ref::<io::Error>().is_some_and(|error| {
-        !matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData,
-        )
-    }) || error.downcast_ref::<walkdir::Error>().is_some()
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(unavailable_io)
+        || error.downcast_ref::<walkdir::Error>().is_some()
         || error
             .downcast_ref::<rustix::io::Errno>()
             .is_some_and(|error| {
@@ -290,4 +381,11 @@ fn unavailable(error: &Error) -> bool {
                     rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP,
                 )
             })
+}
+
+pub(super) fn unavailable_io(error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData,
+    )
 }

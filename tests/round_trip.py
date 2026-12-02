@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import time
 
-from acceptance import BIN, PROJECT, application, database, reply
+import acceptance
+from acceptance import PROJECT, application, database, reply
 from discovery_acceptance import pages
 from publication_acceptance import physical
 
@@ -29,7 +30,7 @@ def measure(phases, name, call):
 
 def command(env, *args, timeout=150):
     result = subprocess.run(
-        [str(BIN), *args], cwd=PROJECT, env=env, capture_output=True, text=True, timeout=timeout,
+        [str(acceptance.BIN), *args], cwd=PROJECT, env=env, capture_output=True, text=True, timeout=timeout,
     )
     assert result.returncode == 0, (args, result.stdout[-2000:], result.stderr)
     return result.stdout
@@ -160,7 +161,10 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--binary", type=Path, default=acceptance.BIN,
+                        help="Use a saved executable so rebuilds cannot affect the measurement")
     args = parser.parse_args()
+    acceptance.BIN = args.binary.resolve(strict=True)
     local = PROJECT / ".local"
     local.mkdir(exist_ok=True)
     assert not args.report.exists()

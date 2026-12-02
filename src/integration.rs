@@ -22,12 +22,35 @@ use crate::operations::{self, Attempt, Priority, WorkKey};
 
 pub const DISCOVERY: &str = "integration.filesystem-discovery.v1";
 
-pub async fn create_filesystem_input(root: PathBuf, vault: PathBuf) -> Result<Value> {
-    let (root, vault) = task::spawn_blocking(move || {
+pub async fn create_filesystem_input(
+    root: PathBuf,
+    vault: PathBuf,
+    restore: Option<Uuid>,
+) -> Result<Value> {
+    if let Some(id) = restore {
+        let id = id.to_string();
+        if query!("SELECT EXISTS(SELECT 1 FROM inputs WHERE id={id}::text::uuid)")
+            .scalar::<bool>()
+            .await?
+            == Some(true)
+        {
+            return Err(Error::msg("This Filesystem Input is already configured"));
+        }
+    }
+    let restored_id = restore.map(|id| id.to_string());
+    let identity = restored_id.clone();
+    let (root, vault, claims) = task::spawn_blocking(move || {
         let root = filesystem::root_path(root, false)?;
         let vault = filesystem::root_path(vault, true)?;
         separate(&root, &vault)?;
-        Ok::<_, Error>((root, vault))
+        let claims = identity
+            .as_deref()
+            .map(|id| {
+                crate::records_and_archives::Vault::open(&vault)?
+                    .restore_filesystem_claims(id, filesystem::valid_relative)
+            })
+            .transpose()?;
+        Ok::<_, Error>((root, vault, claims))
     })
     .await??;
     let root_text = root
@@ -43,6 +66,13 @@ pub async fn create_filesystem_input(root: PathBuf, vault: PathBuf) -> Result<Va
         {
             separate(&root, Path::new(&other))?;
             separate(&vault, Path::new(&other))?;
+        }
+        if let Some((id, claims)) = restored_id.as_ref().zip(claims.as_ref()) {
+            query!(tx,
+                "INSERT INTO inputs (id,component,root) VALUES ({id}::text::uuid,'filesystem',{root_text})"
+            ).insert().await?;
+            catalogue::restore_filesystem(tx, id, claims).await?;
+            return Ok(id.clone());
         }
         query!(
             tx,

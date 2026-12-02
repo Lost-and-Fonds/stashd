@@ -79,7 +79,8 @@ specifications distinguishable from verified behaviour.
 4. **One end-to-end Filesystem slice verified.** Catalogue/Stash linkage,
    bounded per-file acquisition and custody, exact-version Broadcast after
    source deletion and recovery across output publication are exercised.
-   Broader reconciliation across restarts and SQL loss is still open.
+   A replacement database can reclaim a known Input UUID and its canonical
+   source associations, including recoverable custody for that Input.
 5. **Broaden and challenge — external discovery verified.** Durable external
    discovery uses the published wire contract and same discovery fence as
    Filesystem. Continue with external acquisition as specified,

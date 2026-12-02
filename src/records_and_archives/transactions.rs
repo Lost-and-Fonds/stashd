@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use super::ocfl::{Payload, Publication, boundary, sha512};
 use super::records::{TransactionBinding, escaped_json};
 use super::{
-    Evidence, Pin, Vault, Version, asset_id, confined_open, descriptor_path, item_id, open_regular,
-    read_small,
+    Evidence, Pin, Vault, Version, asset_id, confined_open, descriptor_path, directory_names,
+    item_id, open_regular, read_small,
 };
 
 const MAX_JOURNAL: u64 = 16 * 1024 * 1024;
@@ -311,37 +311,46 @@ impl Vault {
     pub fn release_transaction_custody(&self, id: &str) -> Result<Completion> {
         let directory = self.journal_directory(id)?;
         let publication = self.publication()?;
-        if !present(&directory, "complete.json")? {
+        self.release_under_lock(&publication, id, &directory)
+    }
+
+    fn release_under_lock(
+        &self,
+        publication: &Publication<'_>,
+        id: &str,
+        directory: &File,
+    ) -> Result<Completion> {
+        if !present(directory, "complete.json")? {
             return Err(Error::msg(
                 "Cannot release custody before verified completion",
             ));
         }
-        let completion = recover(&publication, id, &directory)?;
-        let (candidate, digest) = candidate_from(&directory, self, id)?;
+        let completion = recover(publication, id, directory)?;
+        let (candidate, digest) = candidate_from(directory, self, id)?;
         let release = Release {
             completion,
             candidate: digest,
         };
-        let authorized = present(&directory, "custody-release.json")?;
-        if authorized && evidence::<Release>(&directory, "custody-release.json")?.0 != release {
+        let authorized = present(directory, "custody-release.json")?;
+        if authorized && evidence::<Release>(directory, "custody-release.json")?.0 != release {
             return Err(Error::msg("Custody release contradicts completed evidence"));
         }
         let mut remove = Vec::new();
         for (_, change) in candidate.delta.changes.iter() {
             validate_custody_name(&change.file)?;
-            if present(&directory, &change.file)? {
-                verify_custody(&directory, change)?;
+            if present(directory, &change.file)? {
+                verify_custody(directory, change)?;
                 remove.push(change.file.as_str());
             } else if !authorized {
                 return Err(Error::msg("Missing custody requires containment"));
             }
         }
         if !authorized {
-            save_evidence(&directory, "custody-release.json", &release)?;
+            save_evidence(directory, "custody-release.json", &release)?;
         }
         boundary("transaction-custody-authorized");
         for file in remove {
-            unlinkat(&directory, file, AtFlags::empty())?;
+            unlinkat(directory, file, AtFlags::empty())?;
             boundary("transaction-custody-unlinked");
         }
         Ok(Completion {
@@ -353,6 +362,69 @@ impl Vault {
     fn journal_directory(&self, id: &str) -> Result<File> {
         let path = format!("extensions/stashd-transactions/{}", bucket(id)?);
         Ok(confined_open(&self.root, &path, OFlags::DIRECTORY)?)
+    }
+
+    pub(super) fn recover_filesystem_journals(
+        &self,
+        publication: &Publication<'_>,
+        input: &str,
+        valid_path: fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, String>> {
+        use super::projection::{filesystem_path, insert_source_claim, unavailable_io};
+
+        let journals = self.transaction_directory()?;
+        let mut claims = BTreeMap::new();
+        let mut relevant = Vec::new();
+        for name in directory_names(&journals)? {
+            if name.len() != 64 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            let directory = match confined_open(&journals, &name, OFlags::DIRECTORY) {
+                Ok(directory) => directory,
+                Err(error)
+                    if !unavailable_io(&error) || error.raw_os_error() == Some(libc::ELOOP) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let bytes = match read_small(&directory, "candidate.json", MAX_JOURNAL) {
+                Ok(bytes) => bytes,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let Ok(witness) = crate::json::decode(&bytes) else {
+                // Unreadable bytes cannot establish which Input owns this journal.
+                continue;
+            };
+            let Some(path) = filesystem_path(&witness["delta"]["metadata"], input, valid_path)?
+            else {
+                continue;
+            };
+            let candidate: Candidate = decode(&bytes)?;
+            let id = candidate.delta.id;
+            if bucket(&id)? != name {
+                return Err(Error::msg(
+                    "Relevant transaction journal is in the wrong bucket",
+                ));
+            }
+            candidate_from(&directory, self, &id)?;
+            insert_source_claim(&mut claims, path, &candidate.delta.uri)?;
+            relevant.push(id);
+        }
+        for id in relevant {
+            let directory = self.journal_directory(&id)?;
+            recover(publication, &id, &directory)?;
+            self.release_under_lock(publication, &id, &directory)?;
+        }
+        Ok(claims)
     }
 
     /// Preserve one Filesystem acquisition or independently verify unchanged content.

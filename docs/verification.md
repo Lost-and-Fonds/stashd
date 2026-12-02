@@ -99,6 +99,13 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   The bounded peer also exercised a greater-than-3-KiB opaque Item ID, embedded
   NULs, `u64::MAX` and partial refresh retaining the complete baseline.
   Reproduce with `python3 -B tests/external_discovery_acceptance.py .local/sdk-proof/fixture`.
+- 2026-12-02: Filesystem restoration was verified in a replacement PostgreSQL
+  server with no copied operational records. A sealed candidate completed after
+  SIGKILL and source-file removal. The unrelated sealed transaction remained
+  untouched. A damaged relevant seal and conflicting verified claims were
+  rejected. A deferred SQL trigger rolled back configuration and source claims
+  together; retry recovered both exact original URIs without changing the Vault.
+  Reproduce with `python3 -B tests/filesystem_restore_acceptance.py .local/stashd-core-fault`.
 
 ## Reproduce the preservation checks
 
@@ -159,3 +166,52 @@ commits/cleanliness. The full test uses production commands; `ps`, `/proc` and
 a live loopback listener independently observe behavior. The PID observations
 are scoped to a uniquely named temporary fixture. No use of installed production
 plugins, global Composer configuration, or existing Vaults is necessary.
+
+## Measured Filesystem round trip
+
+2026-12-02, local debug builds on isolated PostgreSQL 18.7. Every size passed:
+bounded acquisition, exact canonical Item/Asset histories and SHA-256 payload
+checks, unchanged rescan with no new versions, two Vault-only publications after
+removing the source, identical repeat inodes, and independent rejection of a
+corrupted output. The 10,000-Item manifest matched the pinned PHP reference.
+
+| Local observation | 100 | 1,000 | 10,000 |
+|---|---:|---:|---:|
+| First / unchanged ingestion, s | 4.613 / 2.590 | 40.627 / 22.772 | 403.864 / 229.268 |
+| First / repeat Broadcast, s | 1.474 / 1.557 | 10.703 / 10.575 | 98.447 / 98.786 |
+| Sum of measured intervals, s | 10.885 | 88.028 | 862.113 |
+| Maximum RSS of a waited child, KiB | 57,928 | 56,052 | 185,592 |
+| PostgreSQL database size, bytes | 9,852,607 | 16,094,911 | 70,399,679 |
+| Vault logical / allocated file bytes | 770,271 / 7,385,088 | 7,701,511 / 73,740,288 | 77,011,454 / 737,292,288 |
+| Verified canonical Item and Asset versions | 200 | 2,000 | 20,000 |
+| Saved Attempts | 204 | 2,004 | 20,004 |
+
+The PHP `4f8c835` evidence reports 118.091 / 755.158 / 4,899.837 seconds of
+timed phases for the same corpus sizes. The harnesses, machines, worker
+boundaries, and RSS methods differ. The Rust measurements exclude some
+fixture and database administration time; the RSS measure can include helper
+process maxima, excludes PostgreSQL, and is not the PHP report's summed
+process-tree peak. The shared Rust debug binary was rebuilt during the
+10,000-Item run, so that result is a behavioural proof across builds rather
+than a per-commit benchmark or a speedup claim.
+
+Raw JSON reports are under `.local/microtext/`:
+
+| Report | SHA-256 |
+|---|---|
+| `100.json` | `b96be899bde307c7f9eecbcbfe4511c6f80159798fc50d61442a69c1ac1d42da` |
+| `1000.json` | `7cb63f6a8142d857134e7d6c516fbe44d3150a930ec76d28d730f0c73f8d9417` |
+| `10000.json` | `70015405a8cbcc3a87782f0f401c8bf2c3c69696bc2fc8352c59894607f15375` |
+
+```sh
+mkdir -p .local/microtext
+git -C ../core show 4f8c835:tools/fixtures/microtext.py > .local/microtext/microtext.py
+git -C ../core show 4f8c835:tests/fixtures/microtext/reference-v1.json > .local/microtext/reference-v1.json
+cargo build --locked
+cp target/debug/stashd-core .local/microtext/stashd-core
+for count in 100 1000 10000; do
+  python3 -B tests/round_trip.py "$count" .local/microtext/microtext.py \
+    .local/microtext/reference-v1.json ".local/microtext/recheck-$count.json" \
+    --binary .local/microtext/stashd-core
+done
+```

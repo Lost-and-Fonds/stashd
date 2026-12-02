@@ -390,7 +390,20 @@ async fn create_input(
             "The configured Input must use the Filesystem component",
         ));
     }
-    let input = crate::integration::create_filesystem_input(root, config.root()?).await?;
+    let input = crate::integration::create_filesystem_input(root, config.root()?, None).await?;
+    console.line(input.to_string());
+    Ok(())
+}
+
+/// Restore a known Filesystem Input and its verified Catalogue identities in a replacement database.
+#[command("input:restore-filesystem")]
+async fn restore_input(
+    id: Uuid,
+    root: PathBuf,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let input = crate::integration::create_filesystem_input(root, config.root()?, Some(id)).await?;
     console.line(input.to_string());
     Ok(())
 }

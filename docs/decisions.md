@@ -168,8 +168,7 @@ deficiency does not delete earlier observations or preserved Items.
 
 Stash membership in this slice derives from existing Input attachments and
 stable source associations; it does not need a duplicate membership write for
-each discovery callback. Editorial membership, external discovery and Vault
-reassociation after total operational database loss require further work.
+each discovery callback. Editorial membership requires further work.
 
 ## 005: Filesystem Broadcast stages anonymous destination inodes
 
@@ -208,3 +207,20 @@ legal embedded NUL characters despite PostgreSQL text restrictions. External
 source links use the SHA-256 of the exact opaque ID as a bounded index key; the
 complete discovered Item, including that ID and reference, is kept in its
 accepted observation for a later independent lifecycle call.
+
+## 007: Recover known Filesystem identities explicitly after database loss
+
+An operator supplies the originally configured Input UUID and confirms the
+current root before admission in the replacement database. Recover eligible
+sealed journals only for that Input under the Vault's publication lock. Read
+verified canonical Item history, checking its exact pins, and derive source
+associations from its provenance. A conflicting claim, damaged relevant
+journal or mismatch with verified history prevents configuration acceptance.
+Unknown damaged evidence cannot identify an Input; restore that evidence
+from backup when it is needed. This scan is an offline administrative
+operation and holds the Vault lock across verification.
+
+Configuration and restored Catalogue rows are accepted together in SQL. A
+failed SQL commit can be retried using the same Vault evidence, including
+any physical replay already completed. Stash attachments and previous
+operational runs are not reconstructed from the Vault.

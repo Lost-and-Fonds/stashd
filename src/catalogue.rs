@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use laravel::db::{self, AnyTransaction, query};
 use laravel::{Error, Result};
 use serde::Serialize;
+use serde_json::json;
 
 use crate::records_and_archives::item_id;
 
@@ -41,6 +44,31 @@ pub async fn observe(tx: &mut AnyTransaction<'_>, input: &str, batch: &str) -> R
     )
     .insert()
     .await?;
+    Ok(())
+}
+
+pub async fn restore_filesystem(
+    tx: &mut AnyTransaction<'_>,
+    input: &str,
+    claims: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut rows = Vec::with_capacity(100);
+    let mut remaining = claims.iter().peekable();
+    while let Some((path, uri)) = remaining.next() {
+        rows.push(json!({"path":path,"uri":uri}));
+        if rows.len() == 100 || remaining.peek().is_none() {
+            let batch = serde_json::to_string(&rows)?;
+            query!(
+                tx,
+                "INSERT INTO catalogue_sources (input_id,source_id,item_uri)
+                 SELECT {input}::text::uuid, encode(sha256(convert_to(c.path,'UTF8')),'hex'), c.uri
+                 FROM json_to_recordset({batch}::text::json) AS c(path text, uri text)"
+            )
+            .insert()
+            .await?;
+            rows.clear();
+        }
+    }
     Ok(())
 }
 
