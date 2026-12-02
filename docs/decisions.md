@@ -210,9 +210,8 @@ manifest, wire or package artifact formats. No tag fallback is permitted.
 
 Use close-on-exec on inherited descriptors before `prlimit`/Bubblewrap,
 `kill_on_drop` for Tokio ownership and explicit supervisor cleanup for normal,
-timed-out, cancelled and failed exchanges. There is no OCI distribution path
-or credential grant. Probe grants no
-callbacks; resolve grants at most 100 diagnostic callbacks and logs only
+timed-out, cancelled and failed exchanges. There is no OCI distribution path.
+Probe grants no callbacks; resolve grants at most 100 diagnostic callbacks and logs only
 host-owned correlation fields.
 
 The trusted Bubblewrap launch reports its namespace-init PID over a private
@@ -231,6 +230,16 @@ CLI processes. Contention defers the same Demand without a retry debit.
 The profile uses kernel ceilings and does not use OOM or fork failure as
 its admission policy. See [plugin deployment capacity](storage.md#plugin-deployment-capacity)
 for deployment assumptions and limits beyond this profile.
+
+Opt-in Input HTTP grants attach to the exact installed revision and component.
+The sandbox remains offline; only the host opens a connection to the approved
+origin and numeric address. Recheck the grant and any approved bearer token
+when used. No raw credential is granted, and a changed policy requires a new
+invocation. Use the already-locked reqwest transport for TLS and HTTP framing;
+disable its redirect, proxy and retry policies. The invocation owns every
+handle, transfers a request body once even on typed denial, and exposes a
+response body through the existing frame-sized reader from an anonymous file.
+See [deployment policy](storage.md#plugin-http-grants) for scope and limits.
 
 Use the framework's logging for safe metadata and typed event dispatch when
 Event Management has emitted facts. Do not equate an app dispatch, queue or
@@ -331,8 +340,9 @@ client projection.
 ## 009: External acquisition adopts artifacts only with their outcome
 
 The worker gets the complete saved observation and the pin from the Run's
-immutable Discovery Demand. It invokes the package with local staging, no
-network or credential grants, and a 16 MiB cumulative staged-byte allowance.
+immutable Discovery Demand. It invokes the package with local staging and a
+16 MiB cumulative staged-byte allowance. Any HTTP grant is evaluated afresh
+and is independent of that storage allowance.
 Resources and completed receipts are invocation-scoped. Host-supplied size,
 media type and opaque facets must match on use and on successful adoption.
 Errors and invalid successes adopt nothing; unreturned output is discarded.

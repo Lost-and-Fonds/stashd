@@ -35,6 +35,13 @@ struct Manifest {
 struct Component {
     world: String,
     artifact: String,
+    #[serde(default)]
+    credential_slots: BTreeMap<String, CredentialSlot>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CredentialSlot {
+    pub required: bool,
 }
 
 #[derive(Serialize)]
@@ -48,6 +55,7 @@ pub struct Installed {
 pub(super) struct Input {
     pub root: PathBuf,
     pub executable: PathBuf,
+    pub credential_slots: BTreeMap<String, CredentialSlot>,
 }
 
 pub(crate) struct Packages(PathBuf);
@@ -104,15 +112,16 @@ impl Packages {
 
     pub(super) fn input(&self, plugin: &str, revision: &str, component: &str) -> Result<Input> {
         let root = self.verified(revision)?;
-        let manifest = load_manifest(&root)?;
+        let mut manifest = load_manifest(&root)?;
         let component = manifest
             .components
-            .get(component)
+            .remove(component)
             .filter(|entry| entry.world == "input-world");
         match component {
             Some(entry) if manifest.id == plugin => Ok(Input {
                 executable: executable(&root, &entry.artifact)?,
                 root,
+                credential_slots: entry.credential_slots,
             }),
             _ => Err(Error::msg(
                 "This revision does not contain the selected Input component",

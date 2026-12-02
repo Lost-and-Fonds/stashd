@@ -158,6 +158,18 @@ The test advances later retry deadlines after checking the stored backoff;
   Once the cancelled namespace is reaped, the separate Assignment completes.
   This is a single-host process/placement proof, not an adaptive host or
   storage-governor demonstration.
+- `cargo build --locked && python3 -B tests/plugin_http_acceptance.py` uses a
+  disposable TLS server and generated private CA, a separate local redirect
+  and proxy trap, PostgreSQL and a new Vault. The server independently sees
+  the exact authority, conditional/range headers, a WebDAV method, binary
+  upload and the authorized bearer values before and after rotation. It
+  sees no refused requests. Existing invocations observe token removal and
+  policy revocation. A no-policy-check mutation failed the revocation test;
+  the check was restored and the test passed. Oversized and truncated
+  bodies fail; reusing a rejected request's consumed stream leaves the Vault
+  unchanged. A separate successful acquisition is verified by hashes and
+  exact Item/Asset contents after publication. The fixture uses a PHP wire
+  peer, separate from the unchanged published SDK acceptance tests.
 
 ## Reproduce the preservation checks
 

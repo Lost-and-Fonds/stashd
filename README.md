@@ -80,3 +80,5 @@ Use the exact `revision` in the install receipt. The host requires Bubblewrap;
 see the [published SDK acceptance checks](docs/verification.md#reproduce-the-plugin-checks).
 See [plugin deployment capacity](docs/storage.md#plugin-deployment-capacity)
 for kernel-backed process, memory and CPU limits across processes.
+See [plugin HTTP grants](docs/storage.md#plugin-http-grants) to authorize a
+fixed endpoint and optional mediated bearer credential for an exact Input pin.

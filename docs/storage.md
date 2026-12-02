@@ -81,3 +81,47 @@ systemd-run --user --unit "stashd-capacity-$RANDOM" --wait --pipe --collect \
   --property=WorkingDirectory="$PWD" \
   /usr/bin/python3 -B tests/plugin_capacity_acceptance.py
 ```
+
+## Plugin HTTP grants
+
+Plugins have no direct network access. Set `STASHD_PLUGIN_HTTP_GRANTS` to an
+absolute, private service-account directory. For each authorized Input
+revision and component, create `<revision>/<component>/http.json`, mode
+`0600`, owned by the Core service account:
+
+```json
+{
+  "origin": "https://provider.example",
+  "address": "192.0.2.24",
+  "credential": {"slot": "session", "id": "opaque-credential-reference"}
+}
+```
+
+Use the literal address the operator wants Core to connect to. TLS still
+verifies the DNS name. Optional `ca_pem` replaces system roots with one
+explicit CA certificate. Plain HTTP is limited to anonymous requests to an
+explicitly configured loopback address. The scope is one exact origin
+(scheme, DNS name and port) per revision and component across that
+component's Inputs. An unset or absent policy grants no HTTP requests.
+
+Omit `credential` for anonymous access. For a bearer credential, the
+component must declare the named slot in its manifest. Store the current
+token in `<revision>/<component>/<slot>.token`, mode `0600`, and replace it
+atomically to rotate. Core sends only the reference to the plugin and only
+sends the token to the configured HTTPS origin. Use a trusted endpoint; it
+controls its responses. Removing the token makes it unavailable for the next
+request; removing or changing the policy revokes existing invocations'
+ability to make subsequent requests. Dispatched requests may already have
+taken effect at the endpoint. A credentialless routing probe accesses neither
+policy nor credentials. Raw access is denied. A missing required binding
+prevents resolve, discover, or acquire from starting.
+
+Core follows zero redirects and returns the 3xx response for the plugin to
+inspect. Any subsequent request is checked independently. Ambient proxies,
+automatic retries, CONNECT, plugin-supplied credentials and hop-by-hop
+framing overrides are disabled. The request deadline is at most 10 seconds
+and also bounded by the invocation deadline. A 16 MiB cumulative HTTP body
+allowance includes uploaded and downloaded bytes. Bounded uploads are
+buffered in Core; downloaded data is spooled to anonymous temporary files
+before the plugin receives its stream. No retry or provider cooldown policy
+is inferred from HTTP status alone.

@@ -18,6 +18,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
 use super::capacity::{Admission, CapacityConfig};
+use super::http::{Http, HttpConfig};
 use super::packages::{Input, Packages};
 use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
@@ -152,7 +153,7 @@ async fn invoke(
     packages: Packages,
     (plugin, revision, component): (String, String, String),
     method: InputMethod,
-    params: Value,
+    mut params: Value,
     deadline: Duration,
     services: Services<'_, impl CommitDiscovery + Send>,
     stop: impl Future<Output = Result<()>> + Send,
@@ -162,11 +163,24 @@ async fn invoke(
     }
     let selected = revision.clone();
     let capacity = laravel::config().section::<CapacityConfig>().clone();
-    let (input, admission) = task::spawn_blocking(move || {
+    let http_config = laravel::config().section::<HttpConfig>().clone();
+    let (input, admission, mut http) = task::spawn_blocking(move || {
         let input = packages.input(&plugin, &selected, &component)?;
-        Ok::<_, Error>((input, capacity.reserve(&plugin)?))
+        let http = if method == InputMethod::CanResolve {
+            None
+        } else {
+            http_config.grant(&input, &selected, &component)?
+        };
+        Ok::<_, Error>((input, capacity.reserve(&plugin)?, http))
     })
     .await??;
+    if let Some(http) = &http {
+        let bindings = http.credentials();
+        match method {
+            InputMethod::Acquire => params["options"]["credentials"] = bindings,
+            _ => params["credentials"] = bindings,
+        }
+    }
     let mut console_signals = if matches!(method, InputMethod::CanResolve | InputMethod::Resolve) {
         Some((
             signal(SignalKind::terminate())?,
@@ -197,7 +211,7 @@ async fn invoke(
     drop(ready);
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services)) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut())) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = async {
@@ -430,6 +444,7 @@ async fn exchange(
     params: Value,
     invocation: &str,
     mut services: Services<'_, impl CommitDiscovery + Send>,
+    mut http: Option<&mut Http>,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -478,6 +493,7 @@ async fn exchange(
     .await?;
     let mut callbacks = HashSet::new();
     let mut diagnostics = 0;
+    let mut io = Staging::default();
     loop {
         match serde_json::from_value(read_frame(&mut recv, RECEIVE_LIMIT).await?)? {
             Incoming::Response {
@@ -547,15 +563,27 @@ async fn exchange(
                             .commit(record(&params, &["batch"])?["batch"].clone())
                             .await?
                     }
-                    (InputMethod::Acquire, capability) => {
+                    (
+                        InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,
+                        capability,
+                    ) => {
                         let empty = callback(&id, invocation, json!({"ok":[]}));
                         let boundary = serde_json::to_vec(&empty)?.len();
                         // Each encoded u8 costs at most three digits and a comma.
                         let bytes_limit = (limit as usize).saturating_sub(boundary) / 4;
-                        let Services::Staging(staging) = &mut services else {
-                            return Err(Error::msg("No invocation staging"));
+                        let staging = match &mut services {
+                            Services::Staging(staging) => staging,
+                            _ => &mut io,
                         };
-                        let result = staging.call(capability, params, bytes_limit).await?;
+                        let result = staging
+                            .call(
+                                capability,
+                                params,
+                                bytes_limit,
+                                http.as_deref_mut(),
+                                method == InputMethod::Acquire,
+                            )
+                            .await?;
                         match result {
                             Response::Json(value) => {
                                 write_frame(&mut send, limit, callback(&id, invocation, value))

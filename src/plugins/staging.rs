@@ -9,11 +9,13 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use super::discovery::{deficiencies, metadata};
+use super::http::{self, Http};
 use super::rpc::{canonical_u64, record};
 
 const AREA: &str = "stashd:plugin/io-host.staging-area";
 const WRITER: &str = "stashd:plugin/io-host.staged-writer";
 const STREAM: &str = "stashd:plugin/io-host.byte-stream";
+const HTTP_CLIENT: &str = "stashd:plugin/http-host.http-client";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESOURCES: usize = 64;
 
@@ -28,6 +30,7 @@ enum Resource {
     Area,
     Writer(Option<Box<Writer>>),
     Stream(Stream),
+    HttpClient,
 }
 
 struct Writer {
@@ -82,16 +85,33 @@ impl Staging {
         method: &str,
         params: Value,
         bytes_limit: usize,
+        http: Option<&mut Http>,
+        acquisition: bool,
     ) -> Result<Response> {
         let result = match method {
-            "stashd:plugin/io-host.open-staging-area" => {
+            "stashd:plugin/http-host.open-http-client" => {
+                record(&params, &[])?;
+                if self.resources.len() >= MAX_RESOURCES {
+                    return Err(Error::msg("Invocation resource limit exceeded"));
+                }
+                self.allocate(HTTP_CLIENT, Resource::HttpClient)
+            }
+            "stashd:plugin/http-host.http-client.request" => {
+                self.http_request(params, http).await?
+            }
+            "stashd:plugin/input-host.open-credential" => {
+                let reference = &record(&params, &["reference"])?["reference"];
+                http::text(&record(reference, &["id"])?["id"])?;
+                json!({"error":"denied"})
+            }
+            "stashd:plugin/io-host.open-staging-area" if acquisition => {
                 record(&params, &[])?;
                 if self.resources.len() >= MAX_RESOURCES {
                     return Err(Error::msg("Invocation resource limit exceeded"));
                 }
                 self.allocate(AREA, Resource::Area)
             }
-            "stashd:plugin/io-host.staging-area.create" => {
+            "stashd:plugin/io-host.staging-area.create" if acquisition => {
                 let fields = record(&params, &["self", "media-type", "metadata"])?;
                 self.resource(&fields["self"], AREA)?;
                 if !fields["media-type"].is_null() && !fields["media-type"].is_string() {
@@ -113,7 +133,7 @@ impl Staging {
                     Err(_) => failed("Staging storage unavailable"),
                 }
             }
-            "stashd:plugin/io-host.staged-writer.write" => {
+            "stashd:plugin/io-host.staged-writer.write" if acquisition => {
                 let fields = record(&params, &["self", "bytes"])?;
                 let bytes = fields["bytes"]
                     .as_array()
@@ -143,7 +163,7 @@ impl Staging {
                     json!({"ok":null})
                 }
             }
-            "stashd:plugin/io-host.staged-writer.finish" => {
+            "stashd:plugin/io-host.staged-writer.finish" if acquisition => {
                 let fields = record(&params, &["self"])?;
                 let can_finish = self.finished.len() < MAX_RESOURCES;
                 let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
@@ -171,7 +191,7 @@ impl Staging {
                     json!({"ok":receipt})
                 }
             }
-            "stashd:plugin/io-host.open-staged-artifact" => self.open(params)?,
+            "stashd:plugin/io-host.open-staged-artifact" if acquisition => self.open(params)?,
             "stashd:plugin/io-host.byte-stream.read" => {
                 let fields = record(&params, &["self"])?;
                 let Resource::Stream(stream) = self.resource(&fields["self"], STREAM)? else {
@@ -189,6 +209,67 @@ impl Staging {
             _ => return Err(Error::msg("Capability is not granted to this invocation")),
         };
         Ok(Response::Json(result))
+    }
+
+    async fn http_request(&mut self, params: Value, http: Option<&mut Http>) -> Result<Value> {
+        let fields = record(&params, &["self", "request"])?;
+        self.resource(&fields["self"], HTTP_CLIENT)?;
+        let request = record(
+            &fields["request"],
+            &["method", "url", "credential", "headers", "body"],
+        )?;
+        let outgoing = http::Request::parse(request)?;
+        let body = if request["body"].is_null() {
+            None
+        } else {
+            let body = &request["body"];
+            self.resource(body, STREAM)?;
+            let (_, id) = handle(body)?;
+            let Some(Resource::Stream(stream)) = self.resources.remove(id) else {
+                unreachable!()
+            };
+            Some(stream)
+        };
+        let Some(http) = http else {
+            return Ok(json!({"error":"denied"}));
+        };
+        if self.resources.len() >= MAX_RESOURCES {
+            return Ok(failed("Invocation resource limit exceeded"));
+        }
+        let body = match body {
+            Some(stream) => {
+                if !http.charge(stream.remaining) {
+                    return Ok(http::failure(
+                        "body-failed",
+                        "HTTP transfer budget exhausted",
+                    ));
+                }
+                match task::spawn_blocking(move || {
+                    let mut bytes = vec![0; stream.remaining as usize];
+                    stream.file.read_exact_at(&mut bytes, stream.position)?;
+                    Ok::<_, std::io::Error>(bytes)
+                })
+                .await?
+                {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => return Ok(http::failure("body-failed", "Request body unavailable")),
+                }
+            }
+            None => None,
+        };
+        let received = match http.request(outgoing, body).await {
+            Ok(received) => received,
+            Err(error) => return Ok(error),
+        };
+        let body = self.allocate(
+            STREAM,
+            Resource::Stream(Stream {
+                file: Arc::new(received.file),
+                position: 0,
+                remaining: received.size,
+            }),
+        );
+        Ok(json!({"ok":{"status":received.status,"headers":received.headers,"body":body}}))
     }
 
     fn open(&mut self, params: Value) -> Result<Value> {
@@ -270,6 +351,7 @@ impl Resource {
             Self::Area => AREA,
             Self::Writer(_) => WRITER,
             Self::Stream(_) => STREAM,
+            Self::HttpClient => HTTP_CLIENT,
         }
     }
 }

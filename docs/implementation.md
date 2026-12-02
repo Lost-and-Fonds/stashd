@@ -84,23 +84,26 @@ specifications distinguishable from verified behaviour.
    source deletion and recovery across output publication are exercised.
    A replacement database can reclaim a known Input UUID and its canonical
    source associations, including recoverable custody for that Input.
-5. **Broaden and challenge — external discovery verified.** Durable external
+5. **Broaden and challenge — external Input verified.** Durable external
    discovery uses the published wire contract and same discovery fence as
    Filesystem. Complete and Refresh are admitted independently and serialize
    on the same Input. Typed retryable failures resume durable checkpoints under
    one finite automatic budget. External acquisition now preserves staging-only
-   plugins through exact pins and fenced, replayable custody. Continue with
-   credential/network grants, aggregate capacity, acquisition reconciliation,
-   remaining domain/public/administration paths, Event Management, workload and
-   resource/failure rules. Repeat the existing pinned 100/1,000/10,000-Item
+    plugins through exact pins and fenced, replayable custody. Bounded
+    Discovery cancellation, single-host plugin capacity, and pinned HTTP
+    with one mediated credential slot now have independent runtime evidence.
+    Continue with acquisition reconciliation, remaining departmental and
+    public paths, Event Management, workload and resource/failure rules.
+    Repeat the existing pinned 100/1,000/10,000-Item
    round trip, including unchanged archives and output inodes, independent
    corruption detection, resource data, and recovery evidence.
 
 The [coverage matrix](coverage.md) distinguishes current Rust evidence from
 reference results. A milestone commits only coherent implemented behaviour.
 
-The next enabling work is durable pause/cancel and deployment-wide capacity,
-provider/network grants, and reconciliation of damaged archival evidence.
+The next enabling work includes same-key intent reconciliation, provider
+cooldowns, and reconciliation of damaged archival evidence. Helpers,
+custody-bearing cancellation, and whole-deployment budgets remain open.
 The [storage qualification](storage.md) records what local deployment
 assumptions are proven. [Migration readiness](migration.md) identifies state
 that needs operational export/import rather than Vault reconstruction.

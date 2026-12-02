@@ -17,6 +17,7 @@ laravel-rust = { version = "=0.1.4", default-features = false, features = ["data
 jiff = { version = "0.2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false }
 libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

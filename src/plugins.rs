@@ -1,5 +1,6 @@
 mod capacity;
 mod discovery;
+mod http;
 mod packages;
 mod rpc;
 mod staging;
