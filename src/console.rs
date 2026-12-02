@@ -354,18 +354,22 @@ async fn work(
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stopping = AtomicBool::new(false);
     let maximum = limit.unwrap_or(if once || watch { u32::MAX } else { 1 });
-    let drain = drain_work(maximum, watch, &stopping, config, console);
+    let worker = operations::register_worker().await?;
+    let drain = drain_work(&worker, maximum, watch, &stopping, config, console);
     tokio::pin!(drain);
-    tokio::select! {
+    let result = tokio::select! {
         result = &mut drain => result,
         _ = async { tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} } } => {
             stopping.store(true, Ordering::Relaxed);
             drain.await
         }
-    }
+    };
+    let stopped = operations::stop_worker(&worker).await;
+    result.and(stopped)
 }
 
 async fn drain_work(
+    worker: &str,
     limit: u32,
     watch: bool,
     stopping: &std::sync::atomic::AtomicBool,
@@ -374,7 +378,7 @@ async fn drain_work(
 ) -> Result<()> {
     let mut executed = 0;
     while executed < limit && !stopping.load(std::sync::atomic::Ordering::Relaxed) {
-        let Some(attempt) = operations::claim(LEASE).await? else {
+        let Some(attempt) = operations::claim(worker, LEASE).await? else {
             if watch {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 continue;
@@ -687,32 +691,10 @@ async fn stash_items(
 #[command("operations:status")]
 async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
     let assignment = assignment.to_string();
-    let retry_limit = operations::RETRY_FAILURE_LIMIT;
     let json = db::query!(
         "SELECT json_build_object(
             'assignment_id', a.id, 'priority', a.priority, 'work_key', a.work_key, 'job_type', a.job_type,
-            'state', CASE
-                WHEN a.cancelled_at IS NOT NULL THEN 'cancelled'
-                WHEN a.cancel_requested_at IS NOT NULL THEN 'cancelling'
-                WHEN a.ended_at IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM demands WHERE assignment_id = a.id AND error IS NOT NULL
-                ) THEN 'failed'
-                WHEN a.ended_at IS NOT NULL THEN 'completed'
-                WHEN a.pause = 'requested' THEN 'pausing'
-                WHEN a.pause = 'paused' THEN 'paused'
-                WHEN EXISTS (
-                    SELECT 1 FROM assignments p WHERE p.id=a.predecessor AND p.ended_at IS NULL
-                ) THEN 'blocked'
-                WHEN EXISTS (
-                    SELECT 1 FROM demands d JOIN attempts t ON t.demand_id = d.id
-                    WHERE d.assignment_id = a.id AND t.ended_at IS NULL
-                      AND t.lease_until > clock_timestamp()
-                ) THEN 'running'
-                WHEN pending.retry_failures >= {retry_limit} THEN 'needs_attention'
-                WHEN pending.available_at > clock_timestamp() AND pending.outcome = 'deferred' THEN 'waiting_capacity'
-                WHEN pending.available_at > clock_timestamp() AND pending.outcome = 'provider_wait' THEN 'waiting_provider'
-                WHEN pending.available_at > clock_timestamp() THEN 'retry_delayed'
-                ELSE 'queued' END, 'predecessor', a.predecessor,
+            'state', states.phase, 'predecessor', a.predecessor,
             'cancel_requested_at', a.cancel_requested_at, 'cancelled_at', a.cancelled_at,
             'follow_up_watermark', CASE WHEN a.follow_up IS NOT NULL THEN a.observed_watermark END,
             'demands', (
@@ -720,7 +702,11 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                     'id', d.id, 'result', d.result, 'error', d.error, 'cancelled_at', d.cancelled_at,
                     'retry_failures', d.retry_failures, 'available_at', d.available_at, 'attempts', (
                         SELECT count(*) FROM attempts t WHERE t.demand_id = d.id
-                    ), 'last_failure', (
+                     ), 'open_attempt', (
+                         SELECT json_build_object('id', t.id, 'worker_id', t.worker_id,
+                             'started_at', t.started_at, 'lease_until', t.lease_until)
+                         FROM attempts t WHERE t.demand_id=d.id AND t.ended_at IS NULL
+                     ), 'last_failure', (
                         SELECT json_build_object('kind', t.failure_kind, 'message', t.failure, 'ended_at', t.ended_at)
                         FROM attempts t WHERE t.demand_id = d.id AND t.failure_kind IS NOT NULL
                         ORDER BY t.id DESC LIMIT 1
@@ -728,19 +714,30 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                 ) ORDER BY d.id) FROM demands d WHERE d.assignment_id = a.id
             )
         )::text
-        FROM assignments a
-        LEFT JOIN LATERAL (
-              SELECT d.retry_failures, d.available_at, (
-                  SELECT outcome FROM attempts WHERE demand_id=d.id ORDER BY id DESC LIMIT 1
-              ) outcome FROM demands d WHERE assignment_id=a.id AND finished_at IS NULL
-             ORDER BY d.id LIMIT 1
-        ) pending ON true
+        FROM assignments a JOIN operation_assignment_states states USING (id)
         WHERE a.id = {assignment}::text::uuid"
     )
     .scalar::<String>()
     .await?
     .ok_or_else(|| Error::msg("Assignment not found"))?;
     console.line(json);
+    Ok(())
+}
+
+/// Report durable Job phases, leased Attempts and independently observed local workers.
+#[command("operations:summary")]
+async fn operations_summary(console: &mut Console) -> Result<()> {
+    let ledger = db::query!(
+        "SELECT json_build_object(
+             'assignments', (SELECT coalesce(json_object_agg(phase,total),json_build_object())
+              FROM (SELECT phase,count(*) total FROM operation_assignment_states GROUP BY phase) totals),
+             'leased_attempts', (SELECT count(*) FROM attempts WHERE ended_at IS NULL AND lease_until>statement_timestamp()),
+             'expired_attempts', (SELECT count(*) FROM attempts WHERE ended_at IS NULL AND lease_until<=statement_timestamp())
+         )::text"
+    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Operations ledger is unavailable"))?;
+    let mut summary: serde_json::Value = serde_json::from_str(&ledger)?;
+    summary["processes"] = operations::observe_workers().await?;
+    console.line(summary.to_string());
     Ok(())
 }
 

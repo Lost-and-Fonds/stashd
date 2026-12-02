@@ -64,6 +64,14 @@ Attempt finish; neither signal is user cancellation. Worker plugin invocations
 therefore drain with the Attempt; a directly invoked probe/resolve still has
 its own signal-driven cleanup. Process death continues to use lease takeover.
 
+Each Core worker records its Linux boot/PID namespace identity, PID and
+start time, and links its new Attempts to that record. Status treats leases
+and these process observations separately. A dead process with an unexpired
+lease still has leased work; a process in a different namespace is unknown
+to the local observer. Status is read-only and never grants or revokes a lease
+from process evidence. A graceful exit records its stop; a dead unclosed
+registration remains visible pending later administrative reconciliation.
+
 A pause request is an Assignment control value in the claim database. Work
 with no unclosed Attempt pauses immediately. Active Filesystem Discovery
 can acknowledge pause at an accepted nonterminal batch; other active

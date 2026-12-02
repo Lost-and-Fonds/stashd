@@ -1,12 +1,15 @@
 use std::time::Duration;
 
 use laravel::Error;
+use laravel::Result;
 use laravel::db::{self, AnyTransaction, query};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub(crate) const ATTEMPT_LEASE: Duration = Duration::from_secs(30);
-pub(crate) const RETRY_FAILURE_LIMIT: i32 = 4;
+
+mod workers;
+pub(crate) use workers::{observe_workers, register_worker, stop_worker};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Priority {
@@ -174,9 +177,8 @@ impl Attempt {
     }
 }
 
-pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
+pub(crate) async fn claim(worker: &str, lease: Duration) -> Result<Option<Attempt>> {
     let millis = lease_millis(lease)?;
-    let retry_limit = RETRY_FAILURE_LIMIT;
     db::transaction(async |tx| {
         // The oldest unfinished Demand stays first, including during retry or recovery.
         let Some((assignment, demand, job_type, input)) = query!(
@@ -192,7 +194,7 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
                 AND a.pause IS NULL
                 AND a.cancel_requested_at IS NULL
                 AND d.available_at <= clock_timestamp()
-                AND d.retry_failures < {retry_limit}
+                 AND d.retry_failures < operation_retry_limit()
                 AND NOT EXISTS (
                     SELECT 1 FROM assignments p WHERE p.id = a.predecessor AND p.ended_at IS NULL
                 )
@@ -220,14 +222,14 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
         .await?;
         let id = query!(
             tx,
-            "INSERT INTO attempts (demand_id, lease_until)
-             SELECT d.id, clock_timestamp() + {millis} * interval '1 millisecond'
+            "INSERT INTO attempts (demand_id, lease_until, worker_id)
+             SELECT d.id, clock_timestamp() + {millis} * interval '1 millisecond', {worker}::text::uuid
               FROM demands d JOIN assignments a ON a.id = d.assignment_id
               WHERE d.id = {demand}::text::uuid AND d.finished_at IS NULL
                 AND a.pause IS NULL
                 AND a.cancel_requested_at IS NULL
                 AND d.available_at <= clock_timestamp()
-                AND d.retry_failures < {retry_limit}
+                 AND d.retry_failures < operation_retry_limit()
                AND NOT EXISTS (
                    SELECT 1 FROM attempts t WHERE t.demand_id = d.id AND t.ended_at IS NULL
                )
@@ -585,7 +587,6 @@ async fn settle_cancellation(tx: &mut AnyTransaction<'_>, assignment: &str) -> l
 }
 
 pub(crate) async fn retry(assignment: &str) -> laravel::Result<()> {
-    let retry_limit = RETRY_FAILURE_LIMIT;
     db::transaction(async |tx| {
         let (cancelling, _) = lock_assignment(tx, assignment).await?;
         if cancelling {
@@ -595,7 +596,7 @@ pub(crate) async fn retry(assignment: &str) -> laravel::Result<()> {
             tx,
             "UPDATE demands SET retry_failures = 0, available_at = clock_timestamp()
              WHERE assignment_id = {assignment}::text::uuid AND finished_at IS NULL
-               AND retry_failures >= {retry_limit}"
+                AND retry_failures >= operation_retry_limit()"
         )
         .update()
         .await?;

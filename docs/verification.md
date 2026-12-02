@@ -189,6 +189,16 @@ The test advances later retry deadlines after checking the stored backoff;
   comparison, advanced the disposable deadlines, and verified resumption and
   exact OCFL bytes for the original deferred Demand. This test is not an
   elapsed-minute or scaled backlog measurement.
+- `operations_observability_acceptance.py .local/stashd-core-consolidation-fault`
+  uses an 80,000-Assignment fixture (79,998 bulk SQL inserts and two production
+  requests). It observes an idle watcher, two stopped workers with live
+  leases, one real SIGKILL, and a fresh worker taking over the same Assignment
+  while the second process remains alive. PostgreSQL, `/proc`, and summary
+  agree on the counts; the final run's two stopped debug workers sampled 99,076 KiB
+  summed RSS. Omitting the process-start comparison caused a deliberately
+  wrong registration for a live PID to count as observed and failed the
+  small negative control. This is a backlog and process-observation proof,
+  not an enqueue-throughput or peak-memory benchmark.
 
 ## Reproduce the preservation checks
 

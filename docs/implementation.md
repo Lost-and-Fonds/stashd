@@ -104,7 +104,9 @@ The [coverage matrix](coverage.md) distinguishes current Rust evidence from
 reference results. A milestone commits only coherent implemented behaviour.
 
 Scheduled HTTP Input work now shares a durable origin-wide cooldown and can
-resume the same Demand without a retry debit. The next enabling work includes
+resume the same Demand without a retry debit. Operations can distinguish
+actual local worker processes from database leases with 80,000 durable jobs.
+The next enabling work includes
 Discovery/acquisition reconciliation and damaged archival evidence. Helpers,
 custody-bearing cancellation, and whole-deployment budgets remain open.
 The [storage qualification](storage.md) records what local deployment
