@@ -75,8 +75,10 @@ specifications distinguishable from verified behaviour.
    and custody release use the PHP-compatible archival format. Bidirectional
    local fixture reads and replay are verified. First publication now exposes
    only a complete v1, with independently observed process-death and short-write
-   evidence. Remaining gaps include damaged-journal enumeration, update
-   reconciliation and storage/repair coverage.
+   evidence. Sealed updates can finish exact detached successors, and
+   journal audit contains damaged evidence without writing. Remaining gaps
+   include legacy interrupted versions without matching intent and
+   storage/repair coverage.
 4. **One end-to-end Filesystem slice verified.** Catalogue/Stash linkage,
    bounded per-file acquisition and custody, exact-version Broadcast after
    source deletion and recovery across output publication are exercised.
@@ -98,7 +100,7 @@ The [coverage matrix](coverage.md) distinguishes current Rust evidence from
 reference results. A milestone commits only coherent implemented behaviour.
 
 The next enabling work is durable pause/cancel and deployment-wide capacity,
-provider/network grants, and reconciliation of damaged or interrupted Object
-updates. The [storage qualification](storage.md) records what local deployment
+provider/network grants, and reconciliation of damaged archival evidence.
+The [storage qualification](storage.md) records what local deployment
 assumptions are proven. [Migration readiness](migration.md) identifies state
 that needs operational export/import rather than Vault reconstruction.

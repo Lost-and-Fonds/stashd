@@ -7,9 +7,9 @@ use rustix::fs::{Dir, OFlags};
 use serde_json::{Value, json};
 
 use super::{
-    Candidate, Completion, MAX_JOURNAL, Plan, Release, TransactionBinding, Vault, bucket,
-    candidate_from, confined_open, decode, evidence, item_id, present, read_small, validate_plan,
-    verify_asset, verify_custody, verify_item,
+    Candidate, Completion, MAX_JOURNAL, Plan, Release, StepProgress, TransactionBinding, Vault,
+    asset_progress, bucket, candidate_from, confined_open, decode, evidence, item_id,
+    item_progress, present, read_small, validate_plan, verify_custody,
 };
 use crate::records_and_archives::Pin;
 
@@ -121,24 +121,25 @@ impl Vault {
                 plan: plan_digest,
             };
             let mut outstanding_assets = false;
+            let mut detached = false;
             for ((key, change), (_, step)) in candidate.delta.changes.iter().zip(plan.assets.iter())
             {
-                if step.published(self)? {
-                    verify_asset(self, &candidate, key, change, step, &binding)?;
-                } else {
-                    outstanding_assets = true;
-                }
+                let progress = asset_progress(self, &candidate, key, change, step, &binding)?;
+                outstanding_assets |= !matches!(progress, StepProgress::Published);
+                detached |= matches!(progress, StepProgress::Detached(_));
             }
-            let item_published = plan.item.published(self)?;
-            if (item_published && outstanding_assets) || (complete && !item_published) {
+            let item = item_progress(self, &plan, &binding, outstanding_assets)?;
+            if complete && !matches!(item, StepProgress::Published) {
                 return Err(Error::msg(
                     "Expected publication does not match verified Object evidence",
                 ));
             }
-            if item_published {
-                verify_item(self, &plan, &binding)?;
-            }
-            state = "planned";
+            detached |= matches!(item, StepProgress::Detached(_));
+            state = if detached {
+                "acknowledgement_pending"
+            } else {
+                "planned"
+            };
             if complete {
                 let completion = evidence::<Completion>(&directory, "complete.json")?.0;
                 if completion.status != "complete"

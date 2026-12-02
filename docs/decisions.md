@@ -124,6 +124,15 @@ slot under the Vault lock; it is never custody, a journal or a published
 Object. The rename requires the staging and object parent to share a mount.
 Legacy incomplete canonical Objects still require explicit reconciliation;
 existing acknowledged Objects retain the root-sidecar update boundary.
+For a sealed transaction that appends to an existing Object, Rust uses the
+same private scratch for transient writes. After the version directory has
+been renamed, replay can acknowledge that exact detached version without
+reconstructing or replacing it. The retained plan, candidate, custody,
+predecessor inventory histories, exact binding, payloads and pins must
+agree before advancing the root pair. A wrong or ambiguous successor and
+a root inventory inconsistent with both the acknowledged and planned
+versions are contained. Direct append commands without a plan continue to
+refuse interrupted canonical Objects. None of this changes the archive format.
 
 `vault:rebuild-projection` holds the same publication lock from physical
 scan through SQL replacement. Per-Item failures discard that Item's
@@ -152,6 +161,7 @@ manifest/inventory and resource bounds still need the full contract review.
 `vault:audit-transactions` reads one journal at a time from a consistent
 offline snapshot, spools the evidence report and never recovers or removes
 content. It distinguishes unsealed scratch, sealed candidates, valid plans,
+verified detached successors pending acknowledgement,
 completion, interrupted release, released custody and unverified evidence.
 A plan with contradictory versions or invalid hashes does not authorize
 automatic recovery. The operator can replay an identified transaction with

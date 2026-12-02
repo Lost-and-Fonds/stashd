@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::ocfl::{Payload, Publication, boundary, sha512};
-use super::records::{TransactionBinding, escaped_json};
+use super::ocfl::{Payload, PlannedPublication, Publication, boundary, sha512};
+use super::records::{
+    AssetRecord, ItemRecord, TransactionBinding, escaped_json, verified_asset, verified_item,
+};
 use super::{
     Evidence, Pin, Vault, Version, asset_id, confined_open, descriptor_path, directory_names,
     item_id, open_regular, read_small,
@@ -129,16 +131,15 @@ impl Step {
         Ok(())
     }
 
-    fn published(&self, vault: &Vault) -> Result<bool> {
-        let head = vault.verified_head(&self.object_id)?;
-        if head.is_some_and(|head| head >= self.version) {
-            return Ok(true);
-        }
-        if head != self.before {
-            return Err(Error::msg("Publication predecessor changed"));
-        }
-        Ok(false)
+    fn progress(&self, vault: &Vault) -> Result<PlannedPublication> {
+        vault.planned_publication(&self.object_id, self.before, self.version)
     }
+}
+
+enum StepProgress {
+    Unstarted,
+    Detached(String),
+    Published,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -694,45 +695,50 @@ fn recover(publication: &Publication<'_>, id: &str, directory: &File) -> Result<
         } else {
             Some(verify_custody(directory, change)?)
         };
-        if step.published(vault)? {
-            verify_asset(vault, &candidate, key, change, step, &binding)?;
-        } else {
+        let progress = asset_progress(vault, &candidate, key, change, step, &binding)?;
+        if !matches!(progress, StepProgress::Published) {
             let custody = custody.ok_or_else(|| {
-                Error::msg("Completed transaction lost an archived Asset version")
+                Error::msg("Completed transaction lost an acknowledged Asset version")
             })?;
-            pending_assets.insert(key, (step, change, custody));
+            pending_assets.insert(key, (step, change, custody, progress));
         }
     }
-    let item_published = plan.item.published(vault)?;
-    if item_published {
-        if !pending_assets.is_empty() {
-            return Err(Error::msg("Item was published without all required Assets"));
-        }
-        verify_item(vault, &plan, &binding)?;
-    } else if completion_exists {
+    let item = item_progress(vault, &plan, &binding, !pending_assets.is_empty())?;
+    if completion_exists && !matches!(item, StepProgress::Published) {
         return Err(Error::msg(
-            "Completed transaction lost its archived Item version",
+            "Completed transaction lost its acknowledged Item version",
         ));
     }
-    for (key, (step, change, payload)) in pending_assets {
-        publication.publish_asset(
-            candidate.delta.uri.clone(),
-            key.clone(),
-            BTreeMap::from([("data.bin".into(), payload)]),
-            Some(binding.clone()),
-        )?;
+    for (key, (step, change, payload, progress)) in pending_assets {
+        if let StepProgress::Detached(digest) = progress {
+            publication.acknowledge_detached(&step.object_id, step.version, &digest)?;
+        } else {
+            publication.publish_asset(
+                candidate.delta.uri.clone(),
+                key.clone(),
+                BTreeMap::from([("data.bin".into(), payload)]),
+                Some(binding.clone()),
+            )?;
+        }
         verify_asset(vault, &candidate, key, change, step, &binding)?;
         boundary("transaction-asset-verified");
     }
-    if !item_published {
-        publication.publish_item(
-            candidate.delta.uri.clone(),
-            plan.metadata.clone(),
-            plan.pins.clone(),
-            Some(binding.clone()),
-        )?;
-        boundary("transaction-item-published");
-        verify_item(vault, &plan, &binding)?;
+    match item {
+        StepProgress::Published => {}
+        StepProgress::Detached(digest) => {
+            publication.acknowledge_detached(&plan.item.object_id, plan.item.version, &digest)?;
+            verify_item(vault, &plan, &binding)?;
+        }
+        StepProgress::Unstarted => {
+            publication.publish_item(
+                candidate.delta.uri.clone(),
+                plan.metadata.clone(),
+                plan.pins.clone(),
+                Some(binding.clone()),
+            )?;
+            boundary("transaction-item-published");
+            verify_item(vault, &plan, &binding)?;
+        }
     }
     if !completion_exists {
         save_evidence(directory, "complete.json", &completion)?;
@@ -954,6 +960,66 @@ fn verify_asset(
     binding: &TransactionBinding,
 ) -> Result<()> {
     let asset = vault.read_asset(&step.object_id, step.version)?;
+    verify_asset_record(&asset, candidate, key, change, binding)
+}
+
+fn asset_progress(
+    vault: &Vault,
+    candidate: &Candidate,
+    key: &str,
+    change: &Change,
+    step: &Step,
+    binding: &TransactionBinding,
+) -> Result<StepProgress> {
+    Ok(match step.progress(vault)? {
+        PlannedPublication::Unstarted => StepProgress::Unstarted,
+        PlannedPublication::Published => {
+            verify_asset(vault, candidate, key, change, step, binding)?;
+            StepProgress::Published
+        }
+        PlannedPublication::Detached(snapshot, digest) => {
+            let (record, _) = verified_asset(&step.object_id, *snapshot, None)?;
+            verify_asset_record(&record, candidate, key, change, binding)?;
+            StepProgress::Detached(digest)
+        }
+    })
+}
+
+fn item_progress(
+    vault: &Vault,
+    plan: &Plan,
+    binding: &TransactionBinding,
+    outstanding_assets: bool,
+) -> Result<StepProgress> {
+    Ok(match plan.item.progress(vault)? {
+        PlannedPublication::Unstarted => StepProgress::Unstarted,
+        _ if outstanding_assets => {
+            return Err(Error::msg("Item was published without all required Assets"));
+        }
+        PlannedPublication::Published => {
+            verify_item(vault, plan, binding)?;
+            StepProgress::Published
+        }
+        PlannedPublication::Detached(snapshot, digest) => {
+            if snapshot.state.len() != 1 {
+                return Err(Error::msg(
+                    "Detached Item contains unexpected logical files",
+                ));
+            }
+            let (_, record) = verified_item(&plan.item.object_id, *snapshot)?;
+            verify_item_record(vault, &record, plan, binding)?;
+            StepProgress::Detached(digest)
+        }
+    })
+}
+
+fn verify_asset_record(
+    asset: &AssetRecord,
+    candidate: &Candidate,
+    key: &str,
+    change: &Change,
+    binding: &TransactionBinding,
+) -> Result<()> {
     if asset.transaction.as_ref() != Some(binding)
         || asset.item_uri != candidate.delta.uri
         || asset.asset_key != key
@@ -972,6 +1038,15 @@ fn verify_asset(
 
 fn verify_item(vault: &Vault, plan: &Plan, binding: &TransactionBinding) -> Result<()> {
     let (_, item) = vault.read_item(&plan.item.object_id, Some(plan.item.version))?;
+    verify_item_record(vault, &item, plan, binding)
+}
+
+fn verify_item_record(
+    vault: &Vault,
+    item: &ItemRecord,
+    plan: &Plan,
+    binding: &TransactionBinding,
+) -> Result<()> {
     if item.transaction.as_ref() != Some(binding)
         || item.pins != plan.pins
         || item.metadata != plan.metadata
@@ -987,7 +1062,6 @@ fn verify_item(vault: &Vault, plan: &Plan, binding: &TransactionBinding) -> Resu
 }
 
 fn verify_pin(vault: &Vault, uri: &str, pin: &Pin) -> Result<()> {
-    vault.verified_head(&pin.object_id)?;
     if vault.read_asset(&pin.object_id, pin.version)?.item_uri != uri {
         return Err(Error::msg("Pinned Asset belongs to a different Item"));
     }

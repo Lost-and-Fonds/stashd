@@ -118,6 +118,7 @@ impl Publication<'_> {
         &self,
         id: &str,
         files: BTreeMap<String, Payload>,
+        recoverable: bool,
         validate_previous: impl FnOnce(Option<Version>) -> Result<()>,
     ) -> Result<Version> {
         let object = object_path(id)?;
@@ -139,16 +140,7 @@ impl Publication<'_> {
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     validate_previous(None)?;
-                    let staging =
-                        directory(&self.vault.transaction_directory()?, "first-publication")?;
-                    // The Vault lock excludes other Rust publishers. This private slot
-                    // contains only unpublished output, never custody or acknowledged bytes.
-                    match fs::remove_dir_all(descriptor_path(&staging).join("pending")) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                    mkdirat(&staging, "pending", Mode::RWXU)?;
+                    let staging = self.scratch()?;
                     let pending = confined_open(&staging, "pending", OFlags::DIRECTORY)?;
                     fs::write(
                         descriptor_path(&pending).join(OBJECT_MARKER),
@@ -172,9 +164,16 @@ impl Publication<'_> {
         inventory.head = version.to_string();
 
         let root = descriptor_path(&directory_handle);
+        let scratch = (first.is_none() && recoverable)
+            .then(|| self.scratch())
+            .transpose()?;
+        let staging_root = scratch
+            .as_ref()
+            .map(|directory| descriptor_path(directory).join("pending"));
+        let staging_root = staging_root.as_deref().unwrap_or(&root);
         let stage = tempfile::Builder::new()
             .prefix(&format!("{version}.tmp-"))
-            .tempdir_in(&root)?;
+            .tempdir_in(staging_root)?;
         let stage_handle = File::open(stage.path())?;
         let mut state = BTreeMap::<String, Vec<String>>::new();
         for (logical, payload) in files {
@@ -229,10 +228,7 @@ impl Publication<'_> {
         )?;
         boundary("version-renamed");
 
-        replace(&root, INVENTORY, &bytes, "root-inventory-staged")?;
-        boundary("root-inventory-renamed");
-        replace(&root, SIDECAR, sidecar.as_bytes(), "root-sidecar-staged")?;
-        boundary("root-sidecar-renamed");
+        write_root_pair(&root, staging_root, &bytes, &sidecar)?;
 
         let (published, issues) = acknowledged(id, &directory_handle)?;
         if published.head != version.to_string() || !issues.is_empty() {
@@ -243,7 +239,50 @@ impl Publication<'_> {
             renameat_with(&staging, "pending", &parent, name, RenameFlags::NOREPLACE)?;
             boundary("object-renamed");
         }
+        if let Some(scratch) = scratch {
+            fs::remove_dir_all(descriptor_path(&scratch).join("pending"))?;
+        }
         Ok(version)
+    }
+
+    pub(in crate::records_and_archives) fn acknowledge_detached(
+        &self,
+        id: &str,
+        version: Version,
+        digest: &str,
+    ) -> Result<()> {
+        let directory = self.vault.object_directory(id)?;
+        let bytes = super::read_small(
+            &directory,
+            &format!("{version}/{INVENTORY}"),
+            INVENTORY_LIMIT,
+        )?;
+        if sha512(&bytes) != digest {
+            return Err(Error::msg("Detached inventory changed after preflight"));
+        }
+        let scratch = self.scratch()?;
+        let pending = descriptor_path(&scratch).join("pending");
+        write_root_pair(
+            &descriptor_path(&directory),
+            &pending,
+            &bytes,
+            &format!("{digest} {INVENTORY}\n"),
+        )?;
+        fs::remove_dir_all(pending)?;
+        Ok(())
+    }
+
+    fn scratch(&self) -> Result<File> {
+        let staging = directory(&self.vault.transaction_directory()?, "first-publication")?;
+        // The Vault lock excludes other Rust publishers. Scratch never holds
+        // custody or acknowledged bytes and is safe to replace after death.
+        match fs::remove_dir_all(descriptor_path(&staging).join("pending")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        mkdirat(&staging, "pending", Mode::RWXU)?;
+        Ok(staging)
     }
 }
 
@@ -256,10 +295,30 @@ fn directory(parent: &File, name: &str) -> Result<File> {
     }
 }
 
-fn replace(directory: &Path, name: &str, bytes: &[u8], staged_boundary: &str) -> Result<()> {
+fn write_root_pair(root: &Path, stage: &Path, bytes: &[u8], sidecar: &str) -> Result<()> {
+    replace(root, stage, INVENTORY, bytes, "root-inventory-staged")?;
+    boundary("root-inventory-renamed");
+    replace(
+        root,
+        stage,
+        SIDECAR,
+        sidecar.as_bytes(),
+        "root-sidecar-staged",
+    )?;
+    boundary("root-sidecar-renamed");
+    Ok(())
+}
+
+fn replace(
+    directory: &Path,
+    stage: &Path,
+    name: &str,
+    bytes: &[u8],
+    staged_boundary: &str,
+) -> Result<()> {
     let mut temporary = tempfile::Builder::new()
         .prefix(&format!("{name}.tmp-"))
-        .tempfile_in(directory)?;
+        .tempfile_in(stage)?;
     temporary.write_all(bytes)?;
     boundary(staged_boundary);
     temporary.persist(directory.join(name))?;

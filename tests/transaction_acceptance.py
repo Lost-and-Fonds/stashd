@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 from acceptance import PROJECT, application, await_state, cli, extract_reference, reply, snapshot
-from publication_acceptance import identities, object_path, physical
+from publication_acceptance import identities, kill_at, object_path, physical
 
 
 ID = "independent-3534a4c"
@@ -222,6 +222,97 @@ def fresh_transaction(workspace, php_core, adapter, fault_binary):
     print("Rust custody sealing, restart from a durable new plan, exact numeric types and PHP replay: passed", flush=True)
 
 
+def interrupted_update(workspace, php_core, adapter, fault_binary):
+    template = workspace / "update-template"
+    template.mkdir()
+    env = application(template)
+    reply(env, "vault:init")
+    source = workspace / "update-source"
+    source.write_bytes(b"previous bytes")
+    uri = "urn:example:transaction:interrupted-update"
+    item, asset = identities(uri, "master")
+    delta = json.dumps({"master": str(source)})
+    reply(env, "vault:prepare-transaction", "base", uri, delta)
+    reply(env, "vault:recover-transaction", "base")
+    reply(env, "vault:release-custody", "base")
+    source.write_bytes(b"\0accepted successor\xff")
+    reply(env, "vault:prepare-transaction", "update", uri, delta, "--metadata", '{"update":true}')
+    foreign = workspace / "update-foreign"
+    shutil.copytree(template, foreign)
+    foreign_env = application(foreign)
+    reply(foreign_env, "vault:prepare-transaction", "another-update", uri, delta, "--metadata", '{"update":true}')
+    reply(foreign_env, "vault:recover-transaction", "another-update")
+    source.unlink()
+    for point in (
+        "staged-content", "staged-inventory", "version-renamed", "root-inventory-staged",
+        "root-inventory-renamed", "root-sidecar-staged",
+    ):
+        detached = not point.startswith("staged-")
+        root = workspace / f"update-{point}"
+        shutil.copytree(template, root)
+        env = application(root)
+        command = ["vault:recover-transaction", "update"]
+        originals = {obj: snapshot(object_path(root, obj) / "v1") for obj in (item, asset)}
+        kill_at(fault_binary, env, command, point)
+        version = object_path(root, asset) / "v2"
+        assert version.exists() == detached
+        predecessor = reply(env, "vault:inspect-object", asset)
+        assert predecessor["head"] == "v1"
+        assert not (journal(root, "update") / "complete.json").exists()
+        if detached:
+            retained = (version.stat().st_ino, snapshot(version))
+            audit = audited(root)
+            assert audit[journal(root, "update").name]["state"] == "acknowledgement_pending"
+            assert audit[journal(root, "base").name]["state"] == "released"
+        if point == "version-renamed":
+            damaged = workspace / "update-damaged"
+            shutil.copytree(root, damaged)
+            (object_path(damaged, asset) / "v2/content/data.bin").write_bytes(b"changed retained payload")
+            before = snapshot(damaged)
+            assert cli(application(damaged), *command, check=False).returncode != 0
+            assert snapshot(damaged) == before
+            refuse = workspace / "update-wrong-owner"
+            shutil.copytree(root, refuse)
+            wrong = object_path(refuse, asset) / "v2"
+            shutil.rmtree(wrong)
+            shutil.copytree(object_path(foreign, asset) / "v2", wrong)
+            before = snapshot(refuse)
+            failure = cli(application(refuse), *command, check=False)
+            assert failure.returncode != 0 and "transaction binding" in failure.stdout + failure.stderr
+            assert snapshot(refuse) == before
+        result = reply(env, *command)
+        assert result["item"] == {"object_id": item, "version": "v2"}
+        if detached:
+            assert (version.stat().st_ino, snapshot(version)) == retained
+        for obj in (item, asset):
+            assert snapshot(object_path(root, obj) / "v1") == originals[obj]
+            assert set(physical(root, obj, "v2")["versions"]) == {"v1", "v2"}
+        assert (version / "content/data.bin").read_bytes() == b"\0accepted successor\xff"
+        before = snapshot(root)
+        assert php_validate(php_core, adapter, root, "update") == result
+        assert snapshot(root) == before
+
+    # A metadata-only successor has no Asset operation ahead of the Item. Kill
+    # it again during root-pair replay and observe the same detached inode.
+    root = workspace / "update-item-only"
+    shutil.copytree(workspace / "update-version-renamed", root)
+    env = application(root)
+    reply(env, "vault:prepare-transaction", "item-update", uri, "{}", "--metadata", '{"new":true}')
+    command = ["vault:recover-transaction", "item-update"]
+    kill_at(fault_binary, env, command, "version-renamed")
+    directory = object_path(root, item)
+    retained = ((directory / "v3").stat().st_ino, snapshot(directory / "v3"))
+    assert reply(env, "vault:inspect-object", item)["head"] == "v2"
+    kill_at(fault_binary, env, command, "root-inventory-renamed")
+    assert reply(env, "vault:inspect-object", item)["head"] == "v2"
+    result = reply(env, *command)
+    assert result["item"] == {"object_id": item, "version": "v3"}
+    assert ((directory / "v3").stat().st_ino, snapshot(directory / "v3")) == retained
+    assert set(physical(root, item, "v3")["versions"]) == {"v1", "v2", "v3"}
+    assert php_validate(php_core, adapter, root, "item-update") == result
+    print("Interrupted existing-Object updates resume from sealed intent and exact retained bytes: passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("php_evidence", type=Path)
@@ -237,6 +328,7 @@ def main():
             args.php_adapter.resolve(), args.fault_binary.resolve(),
         )
         fresh_transaction(Path(folder), args.php_core.resolve(), args.php_adapter.resolve(), args.fault_binary.resolve())
+        interrupted_update(Path(folder), args.php_core.resolve(), args.php_adapter.resolve(), args.fault_binary.resolve())
 
 
 if __name__ == "__main__":

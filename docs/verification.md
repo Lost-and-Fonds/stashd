@@ -194,6 +194,18 @@ below) proves the original pinned PHP writer's Vault, configured Input UUID,
 source key and Item URI reopen on clean Rust PostgreSQL. Rediscovery and
 unchanged reacquisition preserve the same exact bytes and v1 publications.
 
+Interrupted append investigation: against `891fa59`, the extended transaction
+test failed at the first killed staging boundary with “Object publication
+requires reconciliation.” It now kills six times across Asset staging and
+root acknowledgement (one isolated copy per boundary), and twice during one
+Item append/replay. Python checks original inventories, exact new payload,
+retained detached inode, absence of a premature completion record and no
+extra versions. Pinned PHP independently verifies the completed transaction.
+A physically sound v2 produced by a different transaction using the same
+payload and predecessor is refused, as is a detached payload with bad fixity.
+Temporarily omitting the binding check let the foreign v2 through and failed
+the acceptance test. The restored build passes.
+
 ## Reproduce the plugin checks
 
 Keep tooling and files in an unused private `.local` directory. The reference

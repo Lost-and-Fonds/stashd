@@ -157,15 +157,7 @@ impl Vault {
         object_id: &str,
         version: Option<Version>,
     ) -> Result<(Version, ItemRecord)> {
-        let snapshot = self.snapshot(object_id, version)?;
-        let mut value = crate::json::decode(&snapshot.read_json(ITEM_RECORD)?)?;
-        // Keep opaque values in their decoded form; serde's Value deserializer
-        // can reinterpret an object that spells its private number marker.
-        let metadata = value.get_mut("metadata").map(Value::take);
-        let mut record: ItemRecord = serde_json::from_value(value)?;
-        record.metadata = metadata.ok_or_else(|| Error::msg("Missing Item metadata"))?;
-        validate_item(&record, object_id)?;
-        Ok((snapshot.version, record))
+        verified_item(object_id, self.snapshot(object_id, version)?)
     }
 }
 
@@ -204,15 +196,22 @@ impl Publication<'_> {
             ASSET_RECORD.into(),
             Payload::Record(serde_json::to_vec(&record)?),
         );
-        let version = self.write_snapshot(&record.object_id, payloads, |previous| {
-            if let Some(previous) = previous {
-                let archived = self.vault.read_asset(&record.object_id, previous)?;
-                if archived.item_uri != record.item_uri || archived.asset_key != record.asset_key {
-                    return Err(Error::msg("Existing Asset belongs to a different identity"));
+        let version = self.write_snapshot(
+            &record.object_id,
+            payloads,
+            record.transaction.is_some(),
+            |previous| {
+                if let Some(previous) = previous {
+                    let archived = self.vault.read_asset(&record.object_id, previous)?;
+                    if archived.item_uri != record.item_uri
+                        || archived.asset_key != record.asset_key
+                    {
+                        return Err(Error::msg("Existing Asset belongs to a different identity"));
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         let receipt = self.vault.read_asset(&record.object_id, version)?;
         if receipt.files != record.files {
             return Err(Error::msg("Archived Asset differs from acquired bytes"));
@@ -248,17 +247,22 @@ impl Publication<'_> {
             ITEM_RECORD.into(),
             Payload::Record(serde_json::to_vec(&record)?),
         )]);
-        let version = self.write_snapshot(&record.object_id, payloads, |previous| {
-            if let Some(previous) = previous {
-                let (_, archived) = self.vault.read_item(&record.object_id, Some(previous))?;
-                if archived.uri != record.uri {
-                    return Err(Error::msg(
-                        "Existing Item belongs to a different canonical URI",
-                    ));
+        let version = self.write_snapshot(
+            &record.object_id,
+            payloads,
+            record.transaction.is_some(),
+            |previous| {
+                if let Some(previous) = previous {
+                    let (_, archived) = self.vault.read_item(&record.object_id, Some(previous))?;
+                    if archived.uri != record.uri {
+                        return Err(Error::msg(
+                            "Existing Item belongs to a different canonical URI",
+                        ));
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         self.vault.read_item(&record.object_id, Some(version))
     }
 }
@@ -267,7 +271,17 @@ fn asset_path(value: &str) -> bool {
     safe_path(value) && value != ".stashd" && !value.starts_with(".stashd/")
 }
 
-fn verified_asset(
+pub(super) fn verified_item(object_id: &str, snapshot: Snapshot) -> Result<(Version, ItemRecord)> {
+    let mut value = crate::json::decode(&snapshot.read_json(ITEM_RECORD)?)?;
+    // Preserve opaque objects that spell serde's private number marker.
+    let metadata = value.get_mut("metadata").map(Value::take);
+    let mut record: ItemRecord = serde_json::from_value(value)?;
+    record.metadata = metadata.ok_or_else(|| Error::msg("Missing Item metadata"))?;
+    validate_item(&record, object_id)?;
+    Ok((snapshot.version, record))
+}
+
+pub(super) fn verified_asset(
     id: &str,
     snapshot: Snapshot,
     logical: Option<&str>,

@@ -114,12 +114,31 @@ pub struct Inspection {
     pub issues: Vec<String>,
 }
 
+pub(super) enum PlannedPublication {
+    Unstarted,
+    Published,
+    Detached(Box<Snapshot>, String),
+}
+
 impl Vault {
     pub(super) fn verified_head(&self, id: &str) -> Result<Option<Version>> {
         self.object_head(id, true)
     }
 
     pub(super) fn object_head(&self, id: &str, verify_payloads: bool) -> Result<Option<Version>> {
+        let Some((directory, inventory, issues)) = self.acknowledged_object(id)? else {
+            return Ok(None);
+        };
+        if !issues.is_empty() {
+            return Err(Error::msg("Object publication requires reconciliation"));
+        }
+        if verify_payloads {
+            verify_manifest(&directory, &inventory)?;
+        }
+        Ok(Some(inventory.head.parse()?))
+    }
+
+    fn acknowledged_object(&self, id: &str) -> Result<Option<(File, Inventory, Vec<String>)>> {
         let directory = match self.object_directory(id) {
             Ok(directory) => directory,
             Err(error)
@@ -139,13 +158,7 @@ impl Vault {
             return Ok(None);
         }
         let (inventory, issues) = acknowledged(id, &directory)?;
-        if !issues.is_empty() {
-            return Err(Error::msg("Object publication requires reconciliation"));
-        }
-        if verify_payloads {
-            verify_manifest(&directory, &inventory)?;
-        }
-        Ok(Some(inventory.head.parse()?))
+        Ok(Some((directory, inventory, issues)))
     }
 
     /// Inspect the acknowledged OCFL snapshot and hash its archived payloads.
@@ -173,23 +186,105 @@ impl Vault {
         let directory = self.object_directory(id)?;
         let (inventory, _) = acknowledged(id, &directory)?;
         let version = version.unwrap_or(inventory.head.parse()?);
-        let state = inventory
-            .versions
-            .get(&version.to_string())
-            .ok_or_else(|| Error::msg("Requested version is not acknowledged"))?
-            .state
-            .iter()
-            .flat_map(|(digest, paths)| {
-                paths.iter().map(move |path| (path.clone(), digest.clone()))
-            })
-            .collect();
-        Ok(Snapshot {
-            directory,
-            inventory,
-            version,
-            state,
-        })
+        Snapshot::new(directory, inventory, version)
     }
+
+    /// Return a fully verified, detached successor only for the exact planned
+    /// predecessor. The caller still has to verify its Stashd transaction binding.
+    pub(super) fn planned_publication(
+        &self,
+        id: &str,
+        before: Option<Version>,
+        version: Version,
+    ) -> Result<PlannedPublication> {
+        if let Some((directory, ack, issues)) = self.acknowledged_object(id)? {
+            let head = ack.head.parse::<Version>()?;
+            if head >= version {
+                return Ok(PlannedPublication::Published);
+            }
+            if Some(head) != before {
+                return Err(Error::msg("Publication predecessor changed"));
+            }
+            if !issues.is_empty() {
+                let (snapshot, digest) = detached(id, directory, ack, issues, version)?;
+                return Ok(PlannedPublication::Detached(Box::new(snapshot), digest));
+            }
+            verify_manifest(&directory, &ack)?;
+        } else if before.is_some() {
+            return Err(Error::msg("Publication predecessor changed"));
+        }
+        Ok(PlannedPublication::Unstarted)
+    }
+}
+
+fn detached(
+    id: &str,
+    directory: File,
+    ack: Inventory,
+    issues: Vec<String>,
+    version: Version,
+) -> Result<(Snapshot, String)> {
+    let next = version.to_string();
+    let bytes = read_small(&directory, &format!("{next}/{INVENTORY}"), INVENTORY_LIMIT)?;
+    let digest = sha512(&bytes);
+    if sidecar(&directory, &format!("{next}/{SIDECAR}"))? != digest {
+        return Err(Error::msg("Detached inventory checksum mismatch"));
+    }
+    let root = read_small(&directory, INVENTORY, INVENTORY_LIMIT)?;
+    let root_advanced = root == bytes;
+    if (!root_advanced && sha512(&root) != sidecar(&directory, SIDECAR)?)
+        || issues.len() != 1 + usize::from(root_advanced)
+        || !issues.contains(&format!("Unacknowledged Object entry: {next}"))
+    {
+        return Err(Error::msg("Ambiguous detached Object publication"));
+    }
+    let inventory: Inventory = serde_json::from_slice(&bytes)?;
+    if validate_inventory(id, &inventory)? != version
+        || !ack.extra.is_empty()
+        || !inventory.extra.is_empty()
+        || ack
+            .versions
+            .iter()
+            .any(|(key, entry)| inventory.versions.get(key) != Some(entry))
+    {
+        return Err(Error::msg(
+            "Detached version disagrees with acknowledged history",
+        ));
+    }
+    let mut historical_paths = BTreeMap::new();
+    let mut next_paths = BTreeSet::new();
+    for (digest, paths) in &inventory.manifest {
+        for path in paths {
+            if physical_version(path, &inventory.content_directory)? < version {
+                historical_paths
+                    .entry(digest)
+                    .or_insert_with(Vec::new)
+                    .push(path);
+            } else {
+                if ack.manifest.contains_key(digest)
+                    || !next_paths.insert(digest)
+                    || !inventory.versions[&next].state.contains_key(digest)
+                {
+                    return Err(Error::msg(
+                        "Detached version has unexpected new physical content",
+                    ));
+                }
+            }
+        }
+    }
+    if historical_paths.len() != ack.manifest.len()
+        || ack.manifest.iter().any(|(digest, paths)| {
+            historical_paths
+                .get(digest)
+                .is_none_or(|old| !old.iter().copied().eq(paths))
+        })
+    {
+        return Err(Error::msg(
+            "Detached version changes the historical manifest",
+        ));
+    }
+    verify_manifest(&directory, &inventory)?;
+    Ok((Snapshot::new(directory, inventory, version)?, digest))
 }
 
 pub(crate) use publication::boundary;
@@ -203,6 +298,24 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn new(directory: File, inventory: Inventory, version: Version) -> Result<Self> {
+        let state = inventory
+            .versions
+            .get(&version.to_string())
+            .ok_or_else(|| Error::msg("Requested version is not acknowledged"))?
+            .state
+            .iter()
+            .flat_map(|(digest, paths)| {
+                paths.iter().map(move |path| (path.clone(), digest.clone()))
+            })
+            .collect();
+        Ok(Self {
+            directory,
+            inventory,
+            version,
+            state,
+        })
+    }
     pub fn read_file(&self, logical_path: &str) -> Result<(File, Evidence)> {
         let digest = self
             .state
