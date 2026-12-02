@@ -31,7 +31,7 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
         let input = query!(tx,
             "SELECT i.id::text FROM inputs i JOIN discovery_runs r ON r.input_id=i.id
              WHERE r.id={run}::text::uuid AND r.coverage IS NOT NULL AND i.component='filesystem'
-             FOR UPDATE OF i"
+             FOR NO KEY UPDATE OF i"
         ).scalar::<String>().await?.ok_or_else(|| Error::msg("Finish Filesystem discovery before admitting acquisition"))?;
         if query!(tx,
             "SELECT EXISTS (

@@ -191,3 +191,20 @@ operations beyond Laravel Storage. Final files can outlive a lost SQL report;
 fresh Attempts verify and reuse equal outputs. Provisional reports are visible
 only after Operations result acceptance. This does not provide filesystem
 rollback, hostile writers, remote storage or distributed destination locks.
+
+## 006: External discovery uses the same PostgreSQL checkpoint
+
+The Demand freezes the package pin, resolved Input ID, intent and initial
+refresh baseline. Active requests rejoin that Assignment without submitting
+new input; explicit readmission after an interrupted failure retains the
+original Demand bytes and Run. RPC acknowledges a batch only after the
+observations, Catalogue associations and progress commit under the Attempt
+fence. A lost terminal response cannot reopen a committed run. Baseline
+replacement is part of exhaustive acceptance; partial and indeterminate
+coverage preserve it.
+
+Opaque observations travel to SQL inside an escaped JSON envelope, preserving
+legal embedded NUL characters despite PostgreSQL text restrictions. External
+source links use the SHA-256 of the exact opaque ID as a bounded index key; the
+complete discovered Item, including that ID and reference, is kept in its
+accepted observation for a later independent lifecycle call.

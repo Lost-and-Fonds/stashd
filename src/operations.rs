@@ -35,6 +35,16 @@ pub async fn admit(
     priority: Priority,
 ) -> laravel::Result<String> {
     let input = serde_json::to_string(input)?;
+    admit_saved(tx, job_type, work_key, &input, priority).await
+}
+
+pub(crate) async fn admit_saved(
+    tx: &mut AnyTransaction<'_>,
+    job_type: &str,
+    work_key: &WorkKey,
+    input: &str,
+    priority: Priority,
+) -> laravel::Result<String> {
     let observation = format!("{:x}", Sha256::digest(input.as_bytes()));
     let work_key = &work_key.0;
     let priority = priority as i16;
@@ -63,6 +73,22 @@ pub async fn admit(
         return Err(Error::msg("Observation already identifies different input"));
     }
     Ok(assignment)
+}
+
+pub(crate) async fn promote(
+    tx: &mut AnyTransaction<'_>,
+    assignment: &str,
+    priority: Priority,
+) -> laravel::Result<()> {
+    let priority = priority as i16;
+    query!(
+        tx,
+        "UPDATE assignments SET priority = {priority}
+         WHERE id = {assignment}::text::uuid AND ended_at IS NULL AND priority < {priority}"
+    )
+    .update()
+    .await?;
+    Ok(())
 }
 
 #[derive(Debug)]

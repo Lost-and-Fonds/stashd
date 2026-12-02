@@ -80,7 +80,9 @@ specifications distinguishable from verified behaviour.
    bounded per-file acquisition and custody, exact-version Broadcast after
    source deletion and recovery across output publication are exercised.
    Broader reconciliation across restarts and SQL loss is still open.
-5. **Broaden and challenge.** External discovery/acquisition as specified,
+5. **Broaden and challenge — external discovery verified.** Durable external
+   discovery uses the published wire contract and same discovery fence as
+   Filesystem. Continue with external acquisition as specified,
    remaining domain/public/administration paths, Event Management, workload and
    resource/failure rules. Repeat the existing pinned 100/1,000/10,000-Item
    round trip, including unchanged archives and output inodes, independent

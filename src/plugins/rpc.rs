@@ -20,10 +20,21 @@ const HELLO_LIMIT: u32 = 4096;
 const RECEIVE_LIMIT: u32 = 1_048_576;
 const MAX_DIAGNOSTICS: usize = 100;
 
+pub(crate) trait CommitDiscovery {
+    fn commit(&mut self, batch: Value) -> impl Future<Output = Result<Value>> + Send;
+}
+
+impl CommitDiscovery for () {
+    async fn commit(&mut self, _: Value) -> Result<Value> {
+        Err(Error::msg("Discovery requires an active Run"))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputMethod {
     CanResolve,
     Resolve,
+    Discover,
 }
 
 impl FromStr for InputMethod {
@@ -47,6 +58,31 @@ pub(crate) async fn run_input(
     reference: String,
     deadline: Duration,
 ) -> Result<Value> {
+    let source = json!({ "reference": reference, "values": [] });
+    let args = match method {
+        InputMethod::CanResolve => json!({"source": source}),
+        InputMethod::Resolve => json!({"source": source, "credentials": []}),
+        InputMethod::Discover => return Err(Error::msg("Discovery requires an active Run")),
+    };
+    invoke(
+        packages,
+        (plugin, revision, component),
+        method,
+        args,
+        deadline,
+        (),
+    )
+    .await
+}
+
+pub(crate) async fn invoke(
+    packages: Packages,
+    (plugin, revision, component): (String, String, String),
+    method: InputMethod,
+    params: Value,
+    deadline: Duration,
+    commit: impl CommitDiscovery + Send,
+) -> Result<Value> {
     if deadline.is_zero() || deadline > Duration::from_secs(60) {
         return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
     }
@@ -58,7 +94,7 @@ pub(crate) async fn run_input(
     let mut child = sandbox(input)?;
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, reference, &invocation)) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, commit)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = terminated.recv() => Err(Error::msg("Plugin invocation cancelled")),
@@ -189,8 +225,9 @@ enum Incoming {
 async fn exchange(
     child: &mut Child,
     method: InputMethod,
-    reference: String,
+    params: Value,
     invocation: &str,
+    mut commit: impl CommitDiscovery + Send,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -221,16 +258,10 @@ async fn exchange(
     )
     .await?;
     let limit = hello.params.max_frame_bytes;
-    let source = json!({ "reference": reference, "values": [] });
-    let (name, params) = match method {
-        InputMethod::CanResolve => (
-            "stashd:plugin/input-plugin.can-resolve",
-            json!({"source": source}),
-        ),
-        InputMethod::Resolve => (
-            "stashd:plugin/input-plugin.resolve",
-            json!({"source": source, "credentials": []}),
-        ),
+    let name = match method {
+        InputMethod::CanResolve => "stashd:plugin/input-plugin.can-resolve",
+        InputMethod::Resolve => "stashd:plugin/input-plugin.resolve",
+        InputMethod::Discover => "stashd:plugin/input-plugin.discover",
     };
     let request_id = "input";
     write_frame(
@@ -243,6 +274,7 @@ async fn exchange(
     )
     .await?;
     let mut callbacks = HashSet::new();
+    let mut diagnostics = 0;
     loop {
         match serde_json::from_value(read_frame(&mut recv, RECEIVE_LIMIT).await?)? {
             Incoming::Response {
@@ -266,25 +298,57 @@ async fn exchange(
                 params,
             } => {
                 validate_invocation(protocol, &peer, invocation)?;
-                if method != InputMethod::Resolve
-                    || capability != "stashd:plugin/logging-host.log"
-                    || id.is_empty()
+                if id.is_empty()
                     || id == request_id
-                    || callbacks.len() >= MAX_DIAGNOSTICS
+                    || callbacks.len() >= 16_384
+                    || id.len() > 256
                     || !callbacks.insert(id.clone())
                 {
                     return Err(Error::msg("Unexpected or excessive RPC capability call"));
                 }
-                if !record(&params, &["message"])?["message"].is_string() {
-                    return Err(Error::msg("Invalid RPC diagnostic"));
-                }
-                tracing::info!(invocation, "External Input reported a diagnostic");
+                let result = match (method, capability.as_str()) {
+                    (
+                        InputMethod::Resolve | InputMethod::Discover,
+                        "stashd:plugin/logging-host.log",
+                    ) if diagnostics < MAX_DIAGNOSTICS => {
+                        if !record(&params, &["message"])?["message"].is_string() {
+                            return Err(Error::msg("Invalid RPC diagnostic"));
+                        }
+                        diagnostics += 1;
+                        tracing::info!(invocation, "External Input reported a diagnostic");
+                        Value::Null
+                    }
+                    (InputMethod::Discover, "stashd:plugin/progress-host.report-progress")
+                        if diagnostics < MAX_DIAGNOSTICS =>
+                    {
+                        let progress = record(
+                            &record(&params, &["progress"])?["progress"],
+                            &["stage", "fraction"],
+                        )?;
+                        if !progress["stage"].is_string()
+                            || !(progress["fraction"].is_null()
+                                || progress["fraction"]
+                                    .as_f64()
+                                    .is_some_and(|value| (0.0..=1.0).contains(&value)))
+                        {
+                            return Err(Error::msg("Invalid Input discovery progress"));
+                        }
+                        diagnostics += 1;
+                        Value::Null
+                    }
+                    (InputMethod::Discover, "stashd:plugin/input-host.commit-discovery-batch") => {
+                        commit
+                            .commit(record(&params, &["batch"])?["batch"].clone())
+                            .await?
+                    }
+                    _ => return Err(Error::msg("Unexpected or excessive RPC capability call")),
+                };
                 write_frame(
                     &mut send,
                     limit,
                     json!({
                         "protocol": 1, "kind": "response", "id": id,
-                        "invocation": invocation, "result": null
+                        "invocation": invocation, "result": result
                     }),
                 )
                 .await?;
@@ -331,6 +395,13 @@ fn validate_result(method: InputMethod, result: &Value) -> Result<()> {
             return Err(Error::msg("Invalid Input resolution error"));
         }
         return Ok(());
+    }
+    if method == InputMethod::Discover {
+        return if record(result, &["ok"])?["ok"].is_null() {
+            Ok(())
+        } else {
+            Err(Error::msg("Invalid discovery lifecycle success"))
+        };
     }
     let input = record(
         &record(result, &["ok"])?["ok"],
@@ -379,7 +450,7 @@ fn validate_result(method: InputMethod, result: &Value) -> Result<()> {
     Ok(())
 }
 
-fn canonical_u64(value: &str) -> bool {
+pub(super) fn canonical_u64(value: &str) -> bool {
     (value == "0"
         || value
             .as_bytes()
@@ -388,7 +459,7 @@ fn canonical_u64(value: &str) -> bool {
         && value.parse::<u64>().is_ok()
 }
 
-fn record<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>> {
+pub(super) fn record<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>> {
     value
         .as_object()
         .filter(|map| {

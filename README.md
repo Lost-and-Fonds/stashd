@@ -48,6 +48,7 @@ Commands implemented so far:
 - `operations:work [--once] [--limit <attempts>]` runs eligible fixity and discovery work.
 - `operations:status <assignment-uuid>` reads operational results.
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
+- `input:create-external <plugin> <revision> <component> <reference>` resolves a source against one installed package. `input:discover <id> --intent refresh` uses the last exhaustive baseline for an external Input.
 - `input:acquire <run-id>` refills at most 100 outstanding per-file Assignments; `input:admission <run-id>` reads settlement counts.
 - `stash:create`, `stash:input:attach` and `stash:items` manage and page through discovered membership.
 - `broadcast:create filesystem <absolute-root>` configures a destination. `stash:broadcast:select <stash> <broadcast>` freezes preserved Item versions. `broadcast:build` admits the selection and `broadcast:publication` shows completed reports.

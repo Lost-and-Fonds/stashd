@@ -35,7 +35,8 @@ pub async fn observe(tx: &mut AnyTransaction<'_>, input: &str, batch: &str) -> R
     query!(
         tx,
         "INSERT INTO catalogue_sources (input_id, source_id)
-         SELECT {input}::text::uuid, item->>'id' FROM json_array_elements({batch}::text::json) item
+         SELECT {input}::text::uuid, item->>'id'
+         FROM json_array_elements({batch}::text::json) item
          ON CONFLICT DO NOTHING"
     )
     .insert()

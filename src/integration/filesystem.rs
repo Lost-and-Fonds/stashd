@@ -69,7 +69,7 @@ pub enum Progress {
 
 #[derive(Serialize)]
 pub struct Observation {
-    id: String,
+    pub(super) id: String,
     relative_path: String,
     size: u64,
     mtime: i64,

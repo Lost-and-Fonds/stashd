@@ -29,7 +29,7 @@ pub async fn create_broadcast(root: PathBuf, vault: PathBuf) -> Result<Value> {
         .ok_or_else(|| Error::msg("Broadcast root must have a UTF-8 name"))?;
     let id = db::transaction(async |tx| {
         query!(tx, "LOCK TABLE inputs, broadcasts IN SHARE ROW EXCLUSIVE MODE").statement().await?;
-        for other in query!(tx, "SELECT root FROM broadcasts WHERE root <> {root_text} UNION ALL SELECT root FROM inputs")
+        for other in query!(tx, "SELECT root FROM broadcasts WHERE root <> {root_text} UNION ALL SELECT root FROM inputs WHERE root IS NOT NULL")
             .select_as::<String>().await? {
             separate(&root, Path::new(&other))?;
             separate(&vault, Path::new(&other))?;

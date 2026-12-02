@@ -83,6 +83,16 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   hashed and an unchanged rescan added no version or custody bytes. Reproduce
   after building the fault binary below:
   `python3 -B tests/acquisition_acceptance.py .local/stashd-core-fault`.
+- 2026-12-02: external discovery passed with the unchanged published PHP SDK
+  minimal Input and a separate PHP wire peer. PostgreSQL rejected the final
+  batch at COMMIT; the first acknowledged observation and continuation survived,
+  and only the same package revision could finish the same Run. A peer exited
+  without reading terminal acknowledgement; independently read final Items and
+  coverage remained authoritative. Oversized/malformed batches, success
+  without terminal coverage, and post-terminal commits were rejected.
+  The bounded peer also exercised a greater-than-3-KiB opaque Item ID, embedded
+  NULs, `u64::MAX` and partial refresh retaining the complete baseline.
+  Reproduce with `python3 -B tests/external_discovery_acceptance.py .local/sdk-proof/fixture`.
 
 ## Reproduce the preservation checks
 

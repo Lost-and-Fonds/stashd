@@ -318,24 +318,32 @@ async fn work(
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
-    let root = config.root()?;
     for _ in 0..limit.unwrap_or(if once { u32::MAX } else { 1 }) {
         let Some(attempt) = operations::claim(LEASE).await? else {
             break;
         };
-        let result = match attempt.job_type() {
-            VERIFY_OBJECT => verify_work(&attempt, root.clone())
-                .await
-                .and_then(|result| Ok(serde_json::to_value(result)?)),
-            crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
-            crate::integration::ACQUISITION => {
-                crate::integration::acquire(&attempt, root.clone()).await
+        let result = async {
+            match attempt.job_type() {
+                VERIFY_OBJECT => verify_work(&attempt, config.root()?)
+                    .await
+                    .and_then(|result| Ok(serde_json::to_value(result)?)),
+                crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
+                crate::integration::EXTERNAL_DISCOVERY => {
+                    crate::integration::discover_external(&attempt, || {
+                        laravel::config().section::<PluginConfig>().root()
+                    })
+                    .await
+                }
+                crate::integration::ACQUISITION => {
+                    crate::integration::acquire(&attempt, config.root()?).await
+                }
+                crate::integration::BROADCAST => {
+                    crate::integration::build(&attempt, config.root()?).await
+                }
+                _ => Err(Error::msg("No executor installed for the Job type")),
             }
-            crate::integration::BROADCAST => {
-                crate::integration::build(&attempt, root.clone()).await
-            }
-            _ => Err(Error::msg("No executor installed for the Job type")),
-        };
+        }
+        .await;
         let outcome = match result {
             Ok(result) => Outcome::Succeeded(result),
             Err(error) => Outcome::Failed(error.to_string()),
@@ -387,10 +395,11 @@ async fn create_input(
     Ok(())
 }
 
-/// Admit or rejoin a complete discovery run.
+/// Admit or rejoin a discovery run.
 #[command("input:discover")]
 async fn discover_input(
     input: Uuid,
+    #[arg(long, default_value = "complete")] intent: crate::integration::Intent,
     #[arg(long)] interactive: bool,
     config: Section<ArchiveConfig>,
     console: &mut Console,
@@ -401,7 +410,8 @@ async fn discover_input(
         Priority::Routine
     };
     let result =
-        crate::integration::admit_discovery(&input.to_string(), config.root()?, priority).await?;
+        crate::integration::admit_discovery(&input.to_string(), || config.root(), intent, priority)
+            .await?;
     console.line(result.to_string());
     Ok(())
 }
@@ -606,6 +616,28 @@ impl PluginConfig {
             Error::msg("Set STASHD_PLUGIN_ROOT to the absolute path of the private plugin store")
         })
     }
+}
+
+/// Resolve and configure an external Input pinned to one installed revision.
+#[command("input:create-external")]
+async fn create_external_input(
+    plugin: String,
+    revision: String,
+    component: String,
+    reference: String,
+    config: Section<PluginConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let input = crate::integration::configure_external(
+        config.root()?,
+        plugin,
+        revision,
+        component,
+        reference,
+    )
+    .await?;
+    console.line(input.to_string());
+    Ok(())
 }
 
 /// Import an unpacked plugin package as an immutable revision.

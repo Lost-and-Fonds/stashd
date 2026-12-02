@@ -1,11 +1,13 @@
 mod acquisition;
 mod broadcast;
+mod external;
 mod filesystem;
 
 pub use acquisition::{ACQUISITION, acquire, acquisition_status, admit_acquisition};
 pub use broadcast::{
     BROADCAST, admit_broadcast, broadcast_status, build, create_broadcast, select_stash,
 };
+pub use external::{EXTERNAL_DISCOVERY, configure_external, discover_external};
 
 use std::path::{Path, PathBuf};
 
@@ -74,21 +76,87 @@ struct Discovery {
     vault: PathBuf,
 }
 
-pub async fn admit_discovery(input: &str, vault: PathBuf, priority: Priority) -> Result<Value> {
-    let key = WorkKey::new(format!("{input}/complete"))?;
+pub async fn admit_discovery(
+    input: &str,
+    vault: impl FnOnce() -> Result<PathBuf>,
+    intent: Intent,
+    priority: Priority,
+) -> Result<Value> {
     db::transaction(async |tx| {
-        let root = query!(tx, "SELECT root FROM inputs WHERE id={input}::text::uuid AND component='filesystem' FOR UPDATE")
-            .scalar::<String>().await?.ok_or_else(|| Error::msg("Filesystem Input not found"))?;
-        let run = query!(tx, "SELECT id::text FROM discovery_runs WHERE input_id={input}::text::uuid AND coverage IS NULL")
-            .scalar::<String>().await?.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let job = Discovery { run: run.clone(), input: input.into(), vault, root: root.into() };
-        let assignment = operations::admit(tx, DISCOVERY, &key, &job, priority).await?;
+        let (component, root) = query!(tx, "SELECT component, root FROM inputs WHERE id={input}::text::uuid FOR NO KEY UPDATE")
+            .select_one_as::<(String, Option<String>)>().await?.ok_or_else(|| Error::msg("Input not found"))?;
+        let existing = query!(tx,
+            "SELECT r.id::text, a.id::text, a.ended_at IS NULL, a.job_type, a.work_key,
+                    d.input::text FROM discovery_runs r
+             JOIN assignments a ON a.id=r.assignment_id JOIN demands d ON d.assignment_id=a.id
+             WHERE r.input_id={input}::text::uuid AND (r.coverage IS NULL OR a.ended_at IS NULL)"
+        ).select_one_as::<(String,String,bool,String,String,String)>().await?;
+        let (run, kind, key, job) = match existing {
+            Some((run, assignment, active, kind, key, job)) => {
+                let saved_intent = if kind == EXTERNAL_DISCOVERY {
+                    serde_json::from_str::<external::Job>(&job)?.intent
+                } else {
+                    Intent::Complete
+                };
+                if saved_intent != intent {
+                    return Err(Error::msg("Discovery intent differs from the unfinished Run"));
+                }
+                if active {
+                    operations::promote(tx, &assignment, priority).await?;
+                    return Ok(json!({ "run_id": run, "assignment_id": assignment }));
+                }
+                (run, kind, key, job)
+            }
+            None => {
+                let run = Uuid::new_v4().to_string();
+                let (kind, job) = match component.as_str() {
+                    "filesystem" => {
+                        if intent != Intent::Complete {
+                            return Err(Error::msg("Filesystem currently supports complete scans"));
+                        }
+                        let root = root.ok_or_else(|| Error::msg("Missing Filesystem root"))?;
+                        (DISCOVERY, serde_json::to_string(&Discovery { run: run.clone(), input: input.into(), vault: vault()?, root: root.into() })?)
+                    }
+                    "external" => (EXTERNAL_DISCOVERY, serde_json::to_string(&external::job(tx, input, &run, intent).await?)?),
+                    _ => return Err(Error::msg("No discovery adapter for the configured Input")),
+                };
+                (run, kind.into(), format!("{input}/{}", intent.as_str()), job)
+            }
+        };
+        let assignment = operations::admit_saved(tx, &kind, &WorkKey::new(key)?, &job, priority).await?;
         query!(tx,
             "INSERT INTO discovery_runs (id, input_id, assignment_id) VALUES ({run}::text::uuid, {input}::text::uuid, {assignment}::text::uuid)
              ON CONFLICT (id) DO UPDATE SET assignment_id=excluded.assignment_id"
         ).insert().await?;
         Ok(json!({ "run_id": run, "assignment_id": assignment }))
     }).await
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Intent {
+    Complete,
+    Refresh,
+}
+
+impl Intent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Refresh => "refresh",
+        }
+    }
+}
+
+impl std::str::FromStr for Intent {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "complete" => Ok(Self::Complete),
+            "refresh" => Ok(Self::Refresh),
+            _ => Err(Error::msg("Expected complete or refresh")),
+        }
+    }
 }
 
 pub async fn discover(attempt: &Attempt) -> Result<Value> {
@@ -127,32 +195,85 @@ pub async fn discover(attempt: &Attempt) -> Result<Value> {
                 (None, Some(serde_json::to_string(coverage)?))
             }
         };
-        let batch = serde_json::to_string(&observations)?;
+        let batch = encode_observations(observations.iter().map(|item| (&item.id, item)))?;
         let input = &job.input;
         operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
-        operations::checkpoint(attempt, async |tx| {
-            let changed = query!(tx,
-                "UPDATE discovery_runs SET continuation={continuation}, coverage={cover}::text::json, batches=batches+1
-                 WHERE id={run}::text::uuid AND assignment_id={assignment}::text::uuid
-                       AND coverage IS NULL AND continuation IS NOT DISTINCT FROM {expected}"
-            ).update().await?;
-            if changed != 1 {
-                return Err(Error::msg("Discovery batch no longer belongs to the active checkpoint"));
-            }
-            catalogue::observe(tx, input, &batch).await?;
-            query!(tx,
-                "INSERT INTO discovery_items (run_id, input_id, source_id, observation)
-                 SELECT {run}::text::uuid, {input}::text::uuid, item->>'id', item
-                 FROM json_array_elements({batch}::text::json) item
-                 ON CONFLICT (run_id, source_id) DO UPDATE SET observation=excluded.observation"
-            ).insert().await?;
-            Ok(())
-        }).await?;
+        save_batch(
+            attempt,
+            Batch {
+                run,
+                input,
+                expected: expected.as_deref(),
+                batch: &batch,
+                continuation: continuation.as_deref(),
+                coverage: cover.as_deref(),
+                refresh: None,
+            },
+        )
+        .await?;
         expected = continuation;
         if let filesystem::Progress::Finished(coverage) = progress {
             return Ok(json!({"run_id": run, "coverage": coverage}));
         }
     }
+}
+
+struct Batch<'a> {
+    run: &'a str,
+    input: &'a str,
+    expected: Option<&'a str>,
+    batch: &'a str,
+    continuation: Option<&'a str>,
+    coverage: Option<&'a str>,
+    refresh: Option<Option<&'a str>>,
+}
+
+fn encode_observations(
+    items: impl Iterator<Item = (impl AsRef<str>, impl Serialize)>,
+) -> Result<String> {
+    // PostgreSQL text cannot represent NUL. Keep the wire observation as
+    // escaped JSON in the SQL input envelope and cast it back to JSON on insert.
+    let rows = items
+        .map(|(id, item)| {
+            Ok(json!({"id": id.as_ref(), "observation": serde_json::to_string(&item)?}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::to_string(&rows)?)
+}
+
+async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
+    let Batch {
+        run,
+        input,
+        expected,
+        batch,
+        continuation,
+        coverage,
+        refresh,
+    } = update;
+    let assignment = attempt.assignment();
+    operations::checkpoint(attempt, async |tx| {
+        let changed = query!(tx,
+            "UPDATE discovery_runs SET continuation={continuation}, coverage={coverage}::text::json, batches=batches+1
+             WHERE id={run}::text::uuid AND assignment_id={assignment}::text::uuid
+                   AND coverage IS NULL AND continuation IS NOT DISTINCT FROM {expected}"
+        ).update().await?;
+        if changed != 1 {
+            return Err(Error::msg("Discovery batch no longer belongs to the active checkpoint"));
+        }
+        catalogue::observe(tx, input, batch).await?;
+        query!(tx,
+            "INSERT INTO discovery_items (run_id, input_id, source_id, observation)
+             SELECT {run}::text::uuid, {input}::text::uuid, item->>'id', (item->>'observation')::json
+             FROM json_array_elements({batch}::text::json) item
+             ON CONFLICT (run_id, source_id) DO UPDATE SET observation=excluded.observation"
+        ).insert().await?;
+        if let Some(refresh) = refresh {
+            query!(tx, "UPDATE external_input_pins SET refresh_state={refresh} WHERE input_id={input}::text::uuid")
+                .update().await?;
+        }
+        Ok(())
+    }).await
 }
 
 pub async fn discovery_status(run: &str) -> Result<String> {
