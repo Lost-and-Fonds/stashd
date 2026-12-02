@@ -252,7 +252,7 @@ impl std::str::FromStr for Intent {
 pub async fn discover(attempt: &Attempt) -> Result<Outcome<Value>> {
     let job: Discovery = serde_json::from_str(attempt.input())?;
     let run = &job.run;
-    let assignment = attempt.assignment();
+    let assignment = attempt.assignment().to_string();
     let (mut expected, coverage) = query!(
         "SELECT continuation, coverage::text FROM discovery_runs WHERE id={run}::text::uuid AND assignment_id={assignment}::text::uuid"
     ).select_one_as::<(Option<String>, Option<String>)>().await?
@@ -354,7 +354,7 @@ async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
         kind: DiscoveryCoverage,
     }
     let terminal = coverage.map(serde_json::from_str::<Coverage>).transpose()?;
-    let assignment = attempt.assignment();
+    let assignment = attempt.assignment().to_string();
     let checkpoint = operations::checkpoint(attempt, async |tx| {
         let checkpoint = query!(tx,
             "UPDATE discovery_runs SET continuation={continuation}, coverage={coverage}::text::json, batches=batches+1

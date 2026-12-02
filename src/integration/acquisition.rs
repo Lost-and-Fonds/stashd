@@ -102,7 +102,7 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
 
 pub async fn acquire(attempt: &Attempt, vault: PathBuf) -> Result<Value> {
     let job: Acquisition = serde_json::from_str(attempt.input())?;
-    let assignment = attempt.assignment();
+    let assignment = attempt.assignment().to_string();
     let run = &job.run;
     let source = &job.source;
     let transaction = &job.transaction;
@@ -164,7 +164,7 @@ pub async fn acquire_external(
     store: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Outcome<Value>> {
     let job: Acquisition = serde_json::from_str(attempt.input())?;
-    let assignment = attempt.assignment();
+    let assignment = attempt.assignment().to_string();
     let (discovery, observation, uri) = query!(
         "SELECT d.input::text, i.observation::text, s.item_uri
          FROM acquisitions c JOIN discovery_runs r ON r.id=c.run_id

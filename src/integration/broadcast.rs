@@ -114,7 +114,7 @@ pub async fn admit_broadcast(selection: &str, priority: Priority) -> Result<Valu
 pub async fn build(attempt: &Attempt, vault_root: PathBuf) -> Result<Value> {
     let job: Build = serde_json::from_str(attempt.input())?;
     let selection = &job.selection;
-    let assignment = attempt.assignment();
+    let assignment = attempt.assignment().to_string();
     let (vault_id, root) = query!(
         "SELECT s.vault_id,b.root FROM broadcast_selections s JOIN broadcasts b ON b.id=s.broadcast_id
          WHERE s.id={selection}::text::uuid AND s.assignment_id={assignment}::text::uuid"

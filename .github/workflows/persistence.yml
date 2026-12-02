@@ -1,0 +1,18 @@
+name: Persistence architecture
+
+on:
+  pull_request:
+  push:
+
+jobs:
+  persistence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          if [[ "$BASE_REVISION" =~ ^0+$ ]]; then BASE_REVISION=; fi
+          python3 -B tests/persistence_architecture.py ${BASE_REVISION:+ "$BASE_REVISION"}
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}

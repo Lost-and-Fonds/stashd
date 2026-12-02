@@ -2,55 +2,108 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use laravel::db::query;
+use laravel::db::{self, values};
 use laravel::{Error, Result, task};
-use serde_json::{Value, json};
+use laravel_postgres::{self as pg, Insert, ProjectExt};
+use serde::Serialize;
 
-pub(crate) async fn register_worker() -> Result<String> {
-    let pid = i32::try_from(std::process::id())?;
-    let (pid_namespace, start_ticks) = task::spawn_blocking(move || {
-        let start_ticks =
-            process_start(pid)?.ok_or_else(|| Error::msg("Worker process is not visible"))?;
-        Ok::<_, Error>((pid_namespace()?, start_ticks))
-    })
-    .await??;
-    query!(
-        "INSERT INTO workers (pid_namespace,pid,start_ticks)
-         VALUES ({pid_namespace},{pid},{start_ticks}) RETURNING id::text"
-    )
-    .scalar::<String>()
-    .await?
-    .ok_or_else(|| Error::msg("Worker registration failed"))
+use super::models::{Worker, WorkerId};
+
+struct ProcessIdentity {
+    namespace: String,
+    start_ticks: i64,
 }
 
-pub(crate) async fn stop_worker(worker: &str) -> Result<()> {
-    query!("UPDATE workers SET stopped_at=clock_timestamp() WHERE id={worker}::text::uuid")
-        .update()
+pub(crate) async fn register_worker() -> Result<WorkerId> {
+    let pid = i32::try_from(std::process::id())?;
+    let process = task::spawn_blocking(move || {
+        let start_ticks =
+            process_start(pid)?.ok_or_else(|| Error::msg("Worker process is not visible"))?;
+        Ok::<_, Error>(ProcessIdentity {
+            namespace: pid_namespace()?,
+            start_ticks,
+        })
+    })
+    .await??;
+    Insert::new()
+        .value(Worker::pid_namespace, process.namespace)
+        .value(Worker::pid, pid)
+        .value(Worker::start_ticks, process.start_ticks)
+        .returning([Worker::id])?
+        .query()?
+        .scalar()
+        .await?
+        .ok_or_else(|| Error::msg("Worker registration failed"))
+}
+
+pub(crate) async fn stop_worker(worker: WorkerId) -> Result<()> {
+    Worker::query()
+        .filter(Worker::id.eq(worker))
+        .update_values(values! { stopped_at: pg::clock() })
         .await?;
     Ok(())
 }
 
-pub(crate) async fn observe_workers() -> Result<Value> {
-    let workers = query!(
-        "SELECT id::text,pid_namespace,pid,start_ticks FROM workers WHERE stopped_at IS NULL ORDER BY id"
-    ).select_as::<(String, String, i32, i64)>().await?;
+#[derive(Serialize)]
+pub(super) struct ProcessSummary {
+    observed: usize,
+    workers: Vec<ObservedWorker>,
+    gone: usize,
+    unknown: usize,
+}
+
+#[derive(Serialize)]
+struct ObservedWorker {
+    id: WorkerId,
+    pid: i32,
+}
+
+pub(super) async fn observe_workers() -> Result<ProcessSummary> {
+    #[derive(db::FromRow)]
+    struct RunningWorker {
+        id: WorkerId,
+        pid_namespace: String,
+        pid: i32,
+        start_ticks: i64,
+    }
+
+    let workers = Worker::query()
+        .filter(Worker::stopped_at.is_null())
+        .order_by(Worker::id.asc())
+        .project((
+            Worker::id,
+            Worker::pid_namespace,
+            Worker::pid,
+            Worker::start_ticks,
+        ))
+        .into_query()
+        .select_as::<RunningWorker>()
+        .await?;
     task::spawn_blocking(move || {
         let local = pid_namespace()?;
         let mut observed = Vec::new();
         let mut gone = 0;
         let mut unknown = 0;
-        for (id, namespace, pid, expected) in workers {
-            if namespace != local {
+        for worker in workers {
+            if worker.pid_namespace != local {
                 unknown += 1;
                 continue;
             }
-            match process_start(pid) {
-                Ok(Some(actual)) if actual == expected => observed.push(json!({"id":id,"pid":pid})),
+            match process_start(worker.pid) {
+                Ok(Some(actual)) if actual == worker.start_ticks => observed.push(ObservedWorker {
+                    id: worker.id,
+                    pid: worker.pid,
+                }),
                 Ok(_) => gone += 1,
                 Err(_) => unknown += 1,
             }
         }
-        Ok(json!({"observed":observed.len(),"workers":observed,"gone":gone,"unknown":unknown}))
+        Ok(ProcessSummary {
+            observed: observed.len(),
+            workers: observed,
+            gone,
+            unknown,
+        })
     })
     .await?
 }
