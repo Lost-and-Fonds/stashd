@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Stdio;
 use std::str::FromStr;
 use std::time::Duration;
 
 use laravel::{Error, Result, task};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, unix::AsyncFd};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
@@ -21,6 +24,18 @@ use crate::json as strict_json;
 const HELLO_LIMIT: u32 = 4096;
 const RECEIVE_LIMIT: u32 = 1_048_576;
 const MAX_DIAGNOSTICS: usize = 100;
+const NAMESPACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+pub(crate) struct TeardownFailed;
+
+impl std::fmt::Display for TeardownFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Plugin namespace exit could not be confirmed")
+    }
+}
+
+impl std::error::Error for TeardownFailed {}
 
 pub(crate) trait CommitDiscovery {
     fn commit(&mut self, batch: Value) -> impl Future<Output = Result<Value>> + Send;
@@ -30,6 +45,12 @@ impl CommitDiscovery for () {
     async fn commit(&mut self, _: Value) -> Result<Value> {
         Err(Error::msg("Discovery requires an active Run"))
     }
+}
+
+enum Services<'a, C> {
+    None,
+    Discovery(C),
+    Staging(&'a mut Staging),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,8 +96,8 @@ pub(crate) async fn run_input(
         method,
         args,
         deadline,
-        (),
-        None,
+        Services::<()>::None,
+        std::future::pending(),
     )
     .await
 }
@@ -86,6 +107,7 @@ pub(crate) async fn invoke_acquire(
     pin: (String, String, String),
     item: Value,
     deadline: Duration,
+    stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<(Value, Vec<Adopted>)> {
     let mut staging = Staging::default();
     let reply = invoke(
@@ -94,8 +116,8 @@ pub(crate) async fn invoke_acquire(
         InputMethod::Acquire,
         json!({"item":item,"options":{"options":[],"credentials":[]}}),
         deadline,
-        (),
-        Some(&mut staging),
+        Services::<()>::Staging(&mut staging),
+        stop,
     )
     .await?;
     let artifacts = match reply["result"].get("ok") {
@@ -105,14 +127,34 @@ pub(crate) async fn invoke_acquire(
     Ok((reply, artifacts))
 }
 
-pub(crate) async fn invoke(
+pub(crate) async fn invoke_discovery(
+    packages: Packages,
+    pin: (String, String, String),
+    params: Value,
+    deadline: Duration,
+    commit: impl CommitDiscovery + Send,
+    stop: impl Future<Output = Result<()>> + Send,
+) -> Result<Value> {
+    invoke(
+        packages,
+        pin,
+        InputMethod::Discover,
+        params,
+        deadline,
+        Services::Discovery(commit),
+        stop,
+    )
+    .await
+}
+
+async fn invoke(
     packages: Packages,
     (plugin, revision, component): (String, String, String),
     method: InputMethod,
     params: Value,
     deadline: Duration,
-    commit: impl CommitDiscovery + Send,
-    staging: Option<&mut Staging>,
+    services: Services<'_, impl CommitDiscovery + Send>,
+    stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<Value> {
     if deadline.is_zero() || deadline > Duration::from_secs(60) {
         return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
@@ -129,10 +171,22 @@ pub(crate) async fn invoke(
         // The Operations worker drains its claimed Attempt at shutdown.
         None
     };
-    let mut child = sandbox(input)?;
+    let (mut child, info, ready) = sandbox(input)?;
+    let launcher = child.id().ok_or_else(|| Error::from(TeardownFailed))?;
+    let namespace =
+        match tokio::time::timeout(NAMESPACE_TIMEOUT, namespace_pidfd(info, launcher)).await {
+            Ok(Ok(namespace)) => namespace,
+            _ => {
+                stop_launcher(&mut child).await?;
+                return Err(TeardownFailed.into());
+            }
+        };
+    // Bubblewrap will not start the untrusted executable until this gate
+    // closes, by which time the trusted namespace PID is bound to a pidfd.
+    drop(ready);
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, commit, staging)) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = async {
@@ -142,17 +196,84 @@ pub(crate) async fn invoke(
                 std::future::pending::<()>().await;
             }
         } => Err(Error::msg("Plugin invocation cancelled")),
+        stopped = stop => stopped.and(Err(Error::msg("Plugin invocation authority revoked"))),
     };
-    if child.try_wait()?.is_none() {
-        child.start_kill()?;
-        tokio::time::timeout(Duration::from_secs(2), child.wait())
-            .await
-            .map_err(|_| Error::msg("Plugin namespace supervisor did not exit"))??;
-    }
+    stop_namespace(&namespace, &mut child).await?;
     Ok(json!({ "revision": revision, "invocation": invocation, "result": result? }))
 }
 
-fn sandbox(input: Input) -> Result<Child> {
+async fn namespace_pidfd(info: tokio::net::UnixStream, launcher: u32) -> Result<AsyncFd<OwnedFd>> {
+    #[derive(Deserialize)]
+    struct Namespace {
+        #[serde(rename = "child-pid")]
+        pid: i32,
+    }
+
+    let mut bytes = Vec::new();
+    info.take(u64::from(HELLO_LIMIT))
+        .read_to_end(&mut bytes)
+        .await?;
+    let raw = serde_json::from_slice::<Namespace>(&bytes)?.pid;
+    let pid = Pid::from_raw(raw)
+        .filter(|_| raw > 1)
+        .ok_or_else(|| Error::msg("Invalid sandbox namespace PID"))?;
+    let fd = pidfd_open(pid, PidfdFlags::empty())?;
+    let status = tokio::fs::read_to_string(format!("/proc/{raw}/status")).await?;
+    if !status.lines().any(|line| {
+        line.strip_prefix("PPid:")
+            .and_then(|ppid| ppid.trim().parse::<u32>().ok())
+            == Some(launcher)
+    }) {
+        return Err(Error::msg(
+            "Sandbox namespace PID does not belong to the launcher",
+        ));
+    }
+    // SAFETY: AsyncFd owns the pidfd exclusively until it is deregistered.
+    Ok(
+        unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(io::Error::from)?,
+    )
+}
+
+async fn stop_launcher(child: &mut Child) -> Result<()> {
+    if child.try_wait().map_err(|_| TeardownFailed)?.is_none() {
+        child.start_kill().map_err(|_| TeardownFailed)?;
+        tokio::time::timeout(NAMESPACE_TIMEOUT, child.wait())
+            .await
+            .map_err(|_| TeardownFailed)?
+            .map_err(|_| TeardownFailed)?;
+    }
+    Ok(())
+}
+
+async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Result<()> {
+    match pidfd_send_signal(namespace.get_ref(), Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(_) => return Err(TeardownFailed.into()),
+    }
+    // The namespace init cannot exit until Linux has killed and reaped the
+    // namespace descendants. A launcher exit alone is not this proof.
+    drop(
+        tokio::time::timeout(NAMESPACE_TIMEOUT, namespace.readable())
+            .await
+            .map_err(|_| TeardownFailed)?
+            .map_err(|_| TeardownFailed)?,
+    );
+    tokio::time::timeout(NAMESPACE_TIMEOUT, child.wait())
+        .await
+        .map_err(|_| TeardownFailed)?
+        .map_err(|_| TeardownFailed)?;
+    Ok(())
+}
+
+fn sandbox(input: Input) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let info = tokio::net::UnixStream::from_std(reader)?;
+    let info_fd = writer.as_raw_fd();
+    let (gated, ready) = UnixStream::pair()?;
+    let gate_fd = gated.as_raw_fd();
+    let parent = std::process::id() as i32;
     let mut command = Command::new("/usr/bin/prlimit");
     command
         .args([
@@ -172,6 +293,10 @@ fn sandbox(input: Input) -> Result<Child> {
             "--die-with-parent",
             "--clearenv",
         ])
+        .arg("--info-fd")
+        .arg(info_fd.to_string())
+        .arg("--block-fd")
+        .arg(gate_fd.to_string())
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -209,11 +334,16 @@ fn sandbox(input: Input) -> Result<Child> {
             "--",
         ])
         .arg(Path::new("/plugin").join(input.executable));
-    // SAFETY: only a raw async-signal-safe Linux syscall and errno handling run
-    // after fork. Keep the stdlib's error pipe usable until exec but inherit
-    // no descriptors except configured stdin/stdout/stderr in the launcher.
+    // SAFETY: only Linux syscalls and errno handling run after fork. Keep
+    // the stdlib error pipe until exec and pass only the two launcher FDs.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
             if libc::syscall(
                 libc::SYS_close_range,
                 3_u32,
@@ -223,10 +353,19 @@ fn sandbox(input: Input) -> Result<Child> {
             {
                 return Err(io::Error::last_os_error());
             }
+            // Only the trusted launcher receives these channels and closes
+            // them before running the component.
+            for fd in [info_fd, gate_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             Ok(())
         });
     }
-    Ok(command.spawn()?)
+    let child = command.spawn()?;
+    drop(writer);
+    Ok((child, info, ready))
 }
 
 #[derive(Deserialize)]
@@ -270,8 +409,7 @@ async fn exchange(
     method: InputMethod,
     params: Value,
     invocation: &str,
-    mut commit: impl CommitDiscovery + Send,
-    mut staging: Option<&mut Staging>,
+    mut services: Services<'_, impl CommitDiscovery + Send>,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -382,6 +520,9 @@ async fn exchange(
                         Value::Null
                     }
                     (InputMethod::Discover, "stashd:plugin/input-host.commit-discovery-batch") => {
+                        let Services::Discovery(commit) = &mut services else {
+                            return Err(Error::msg("Discovery requires an active Run"));
+                        };
                         commit
                             .commit(record(&params, &["batch"])?["batch"].clone())
                             .await?
@@ -391,11 +532,10 @@ async fn exchange(
                         let boundary = serde_json::to_vec(&empty)?.len();
                         // Each encoded u8 costs at most three digits and a comma.
                         let bytes_limit = (limit as usize).saturating_sub(boundary) / 4;
-                        let result = staging
-                            .as_deref_mut()
-                            .ok_or_else(|| Error::msg("No invocation staging"))?
-                            .call(capability, params, bytes_limit)
-                            .await?;
+                        let Services::Staging(staging) = &mut services else {
+                            return Err(Error::msg("No invocation staging"));
+                        };
+                        let result = staging.call(capability, params, bytes_limit).await?;
                         match result {
                             Response::Json(value) => {
                                 write_frame(&mut send, limit, callback(&id, invocation, value))

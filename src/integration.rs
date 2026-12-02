@@ -133,7 +133,7 @@ pub async fn admit_discovery(
                     d.input::text FROM discovery_runs r
              JOIN assignments a ON a.id=r.assignment_id JOIN demands d ON d.assignment_id=a.id
              WHERE r.input_id={input}::text::uuid AND r.intent={mode}
-               AND (r.coverage IS NULL OR a.ended_at IS NULL)"
+                AND ((r.coverage IS NULL AND r.abandoned_at IS NULL) OR a.ended_at IS NULL)"
         )
         .select_one_as::<(String, String, bool, String, String, String)>()
         .await?;
@@ -201,6 +201,25 @@ pub async fn admit_discovery(
         Ok(json!({ "run_id": run, "assignment_id": assignment }))
     })
     .await
+}
+
+pub(crate) async fn abandon_discovery(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    assignment: &str,
+) -> Result<()> {
+    let changed = query!(
+        tx,
+        "UPDATE discovery_runs SET abandoned_at=clock_timestamp()
+         WHERE assignment_id={assignment}::text::uuid AND coverage IS NULL AND abandoned_at IS NULL"
+    )
+    .update()
+    .await?;
+    if changed != 1 {
+        return Err(Error::msg(
+            "Discovery already committed terminal coverage or has no open Run",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -340,7 +359,7 @@ async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
         let checkpoint = query!(tx,
             "UPDATE discovery_runs SET continuation={continuation}, coverage={coverage}::text::json, batches=batches+1
              WHERE id={run}::text::uuid AND assignment_id={assignment}::text::uuid
-                   AND coverage IS NULL AND continuation IS NOT DISTINCT FROM {expected}
+                    AND coverage IS NULL AND abandoned_at IS NULL AND continuation IS NOT DISTINCT FROM {expected}
              RETURNING batches"
         ).scalar::<i32>().await?
             .ok_or_else(|| Error::msg("Discovery batch no longer belongs to the active checkpoint"))?;
@@ -388,10 +407,12 @@ pub async fn discovery_status(run: &str) -> Result<String> {
     query!(
         "SELECT json_build_object(
             'id', r.id, 'input_id', r.input_id, 'assignment_id', r.assignment_id,
-            'status', CASE WHEN r.coverage IS NOT NULL THEN 'finished' ELSE 'running' END,
+            'status', CASE WHEN a.cancelled_at IS NOT NULL THEN 'cancelled'
+                           WHEN r.abandoned_at IS NOT NULL THEN 'cancelling'
+                           WHEN r.coverage IS NOT NULL THEN 'finished' ELSE 'running' END,
             'coverage', r.coverage, 'batches', r.batches, 'continuation', r.continuation,
             'items', (SELECT count(*) FROM discovery_items WHERE run_id=r.id)
-        )::text FROM discovery_runs r WHERE r.id={run}::text::uuid"
+         )::text FROM discovery_runs r JOIN assignments a ON a.id=r.assignment_id WHERE r.id={run}::text::uuid"
     )
     .scalar()
     .await?

@@ -65,6 +65,17 @@ cannot establish achieved pause: after worker loss a pending request stays
 visible until explicitly resumed. This is not a cancellation or capacity
 mechanism.
 
+For Discovery and fixity, cancellation shares the Assignment lock with claim
+and SQL publication. Queued Work closes immediately. Active Work first
+records the request, forbids new claims/checkpoints, and closes only once its
+handler is physically finished. Discovery abandons a Run only before accepted
+terminal coverage. Its earlier observations and checkpoint remain evidence;
+a later explicit Discovery starts a new Run. A live Attempt may confirm its
+own cleanup after lease expiry; an already superseded Attempt cannot. If the
+supervisor dies after the request, state stays `cancelling` until independent
+process reconciliation is available. Custody-bearing work still declines this
+control; cancelling it safely requires reconciliation of accepted physical work.
+
 External Discovery classifies validated `plugin-error-detail.retryable`
 as a retryable invocation failure. The initial policy waits 2, 4 and 8 seconds
 with up to 25% positive jitter, then reaches Needs Attention on the fourth
@@ -203,6 +214,14 @@ timed-out, cancelled and failed exchanges. There is no OCI distribution path,
 aggregate per-plugin cgroup/process count or credential grant. Probe grants no
 callbacks; resolve grants at most 100 diagnostic callbacks and logs only
 host-owned correlation fields.
+
+The trusted Bubblewrap launch reports its namespace-init PID over a private
+descriptor while the plugin is behind Bubblewrap's launch gate. Bind that
+direct child to a pidfd before releasing the gate. On exit or revocation,
+terminate the PID namespace and observe that pidfd become readable before
+reaping the launcher; waiting only for the wrapper does not prove descendant
+reaping. The Database does not hold the pidfd and a new process cannot
+reconstruct its authority by trusting an old numeric PID.
 
 Use the framework's logging for safe metadata and typed event dispatch when
 Event Management has emitted facts. Do not equate an app dispatch, queue or

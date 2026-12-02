@@ -401,6 +401,13 @@ async fn drain_work(
         .await;
         let outcome = match result {
             Ok(outcome) => outcome,
+            Err(error)
+                if error
+                    .downcast_ref::<crate::plugins::TeardownFailed>()
+                    .is_some() =>
+            {
+                return Err(error);
+            }
             Err(error) => Outcome::Failed(error.to_string()),
         };
         operations::finish(&attempt, outcome).await?;
@@ -662,6 +669,8 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
         "SELECT json_build_object(
             'assignment_id', a.id, 'priority', a.priority, 'work_key', a.work_key, 'job_type', a.job_type,
             'state', CASE
+                WHEN a.cancelled_at IS NOT NULL THEN 'cancelled'
+                WHEN a.cancel_requested_at IS NOT NULL THEN 'cancelling'
                 WHEN a.ended_at IS NOT NULL AND EXISTS (
                     SELECT 1 FROM demands WHERE assignment_id = a.id AND error IS NOT NULL
                 ) THEN 'failed'
@@ -679,9 +688,10 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                 WHEN pending.retry_failures >= {retry_limit} THEN 'needs_attention'
                 WHEN pending.available_at > clock_timestamp() THEN 'retry_delayed'
                 ELSE 'queued' END, 'predecessor', a.predecessor,
+            'cancel_requested_at', a.cancel_requested_at, 'cancelled_at', a.cancelled_at,
             'demands', (
                 SELECT json_agg(json_build_object(
-                    'id', d.id, 'result', d.result, 'error', d.error,
+                    'id', d.id, 'result', d.result, 'error', d.error, 'cancelled_at', d.cancelled_at,
                     'retry_failures', d.retry_failures, 'available_at', d.available_at, 'attempts', (
                         SELECT count(*) FROM attempts t WHERE t.demand_id = d.id
                     ), 'last_failure', (
@@ -725,6 +735,22 @@ async fn pause_assignment(assignment: Uuid) -> Result<()> {
 #[command("operations:resume")]
 async fn resume_assignment(assignment: Uuid) -> Result<()> {
     operations::resume(&assignment.to_string()).await
+}
+
+/// Cancel discovery or fixity without removing accepted observations or archives.
+#[command("operations:cancel")]
+async fn cancel_assignment(assignment: Uuid) -> Result<()> {
+    let assignment = assignment.to_string();
+    operations::cancel(&assignment, async |tx, kind| match kind {
+        VERIFY_OBJECT => Ok(()),
+        crate::integration::DISCOVERY | crate::integration::EXTERNAL_DISCOVERY => {
+            crate::integration::abandon_discovery(tx, &assignment).await
+        }
+        _ => Err(Error::msg(
+            "This operation has no safe cancellation boundary",
+        )),
+    })
+    .await
 }
 
 #[derive(Clone, Section)]

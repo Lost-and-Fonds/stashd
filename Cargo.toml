@@ -17,12 +17,12 @@ laravel-rust = { version = "=0.1.4", default-features = false, features = ["data
 jiff = { version = "0.2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false }
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 uriparse = "0.6"

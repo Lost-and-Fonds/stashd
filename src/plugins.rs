@@ -5,4 +5,6 @@ mod staging;
 
 pub(crate) use discovery::{DiscoveryBatch, DiscoveryProgress, MAX_DISCOVERIES};
 pub(crate) use packages::Packages;
-pub(crate) use rpc::{CommitDiscovery, InputMethod, invoke, invoke_acquire, run_input};
+pub(crate) use rpc::{
+    CommitDiscovery, InputMethod, TeardownFailed, invoke_acquire, invoke_discovery, run_input,
+};

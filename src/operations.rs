@@ -132,6 +132,7 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
              ) d
               WHERE a.ended_at IS NULL
                 AND a.pause IS NULL
+                AND a.cancel_requested_at IS NULL
                 AND d.available_at <= clock_timestamp()
                 AND d.retry_failures < {retry_limit}
                 AND NOT EXISTS (
@@ -166,6 +167,7 @@ pub async fn claim(lease: Duration) -> laravel::Result<Option<Attempt>> {
               FROM demands d JOIN assignments a ON a.id = d.assignment_id
               WHERE d.id = {demand}::text::uuid AND d.finished_at IS NULL
                 AND a.pause IS NULL
+                AND a.cancel_requested_at IS NULL
                 AND d.available_at <= clock_timestamp()
                 AND d.retry_failures < {retry_limit}
                AND NOT EXISTS (
@@ -192,7 +194,9 @@ pub(crate) async fn checkpoint<T>(
     change: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T>,
 ) -> laravel::Result<T> {
     db::transaction(async |tx| {
-        lock_authority(tx, attempt).await?;
+        if lock_authority(tx, attempt).await? {
+            return Err(Error::msg("Assignment cancellation prohibits publication"));
+        }
         let result = change(tx).await?;
         check_authority(tx, attempt).await?;
         Ok(result)
@@ -200,21 +204,38 @@ pub(crate) async fn checkpoint<T>(
     .await
 }
 
-/// Lock in the same order as claim and admission. Keep the transaction short.
-async fn lock_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<()> {
-    lock_assignment(tx, &attempt.assignment).await?;
-    check_authority(tx, attempt).await
+/// Supervise an invocation independently of its callback rate.
+pub(crate) async fn wait_for_revocation(attempt: &Attempt) -> laravel::Result<()> {
+    let id = &attempt.id;
+    let assignment = attempt.assignment();
+    loop {
+        let active = query!(
+            "SELECT a.cancel_requested_at IS NULL AND t.ended_at IS NULL AND t.lease_until>clock_timestamp()
+             FROM assignments a JOIN attempts t ON t.id={id}::text::uuid WHERE a.id={assignment}::text::uuid"
+        ).scalar::<bool>().await?;
+        if active != Some(true) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
-async fn lock_assignment(tx: &mut AnyTransaction<'_>, assignment: &str) -> laravel::Result<()> {
+/// Lock in the same order as claim and admission. Keep the transaction short.
+async fn lock_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<bool> {
+    let cancelling = lock_assignment(tx, &attempt.assignment).await?;
+    check_authority(tx, attempt).await?;
+    Ok(cancelling)
+}
+
+async fn lock_assignment(tx: &mut AnyTransaction<'_>, assignment: &str) -> laravel::Result<bool> {
     query!(
         tx,
-        "SELECT id::text FROM assignments WHERE id = {assignment}::text::uuid FOR NO KEY UPDATE"
+        "SELECT cancel_requested_at IS NOT NULL FROM assignments
+         WHERE id = {assignment}::text::uuid FOR NO KEY UPDATE"
     )
-    .scalar::<String>()
+    .scalar::<bool>()
     .await?
-    .ok_or_else(|| Error::msg("Assignment not found"))?;
-    Ok(())
+    .ok_or_else(|| Error::msg("Assignment not found"))
 }
 
 async fn check_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<()> {
@@ -299,12 +320,21 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
     let assignment = &attempt.assignment;
     let id = &attempt.id;
     db::transaction(async |tx| {
-        lock_authority(tx, attempt).await?;
-        if state == "paused" {
+        let cancelling = lock_assignment(tx, assignment).await?;
+        if !cancelling {
+            check_authority(tx, attempt).await?;
+        }
+        let state = if cancelling {
+            // Cancellation forbids new claims. The same unclosed Attempt may
+            // acknowledge its own cleanup even if it took longer than its lease.
+            settle_cancellation(tx, assignment).await?;
+            "cancelled"
+        } else if state == "paused" {
             query!(
                 tx, "UPDATE assignments SET pause='paused'
                      WHERE id={assignment}::text::uuid AND pause='requested'"
             ).update().await?;
+            state
         } else if failure_kind == Some("retryable") {
             query!(
                 tx,
@@ -315,6 +345,7 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
             )
             .update()
             .await?;
+            state
         } else {
             query!(
                 tx,
@@ -335,12 +366,15 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
             )
             .update()
             .await?;
-        }
+            state
+        };
+        let (failure_kind, failure) = if state == "cancelled" { (None, None) } else { (failure_kind, failure) };
         let changed = query!(
             tx,
             "UPDATE attempts SET ended_at = clock_timestamp(), outcome = {state},
                  failure_kind = {failure_kind}, failure = {failure}
-             WHERE id = {id}::text::uuid AND ended_at IS NULL AND lease_until > clock_timestamp()"
+             WHERE id = {id}::text::uuid AND ended_at IS NULL
+               AND ({cancelling} OR lease_until > clock_timestamp())"
         )
         .update()
         .await?;
@@ -363,7 +397,8 @@ pub(crate) async fn pause(
             "SELECT a.job_type, EXISTS(
                 SELECT 1 FROM demands d JOIN attempts t ON t.demand_id=d.id
                 WHERE d.assignment_id=a.id AND t.ended_at IS NULL
-             ) FROM assignments a WHERE a.id={assignment}::text::uuid AND a.ended_at IS NULL"
+             ) FROM assignments a WHERE a.id={assignment}::text::uuid AND a.ended_at IS NULL
+                  AND a.cancel_requested_at IS NULL"
         )
         .select_one_as::<(String, bool)>()
         .await?
@@ -399,7 +434,8 @@ pub(crate) async fn pause_requested(attempt: &Attempt) -> laravel::Result<bool> 
 pub(crate) async fn resume(assignment: &str) -> laravel::Result<()> {
     let changed = query!(
         "UPDATE assignments SET pause=NULL
-         WHERE id={assignment}::text::uuid AND ended_at IS NULL AND pause IS NOT NULL"
+         WHERE id={assignment}::text::uuid AND ended_at IS NULL AND pause IS NOT NULL
+           AND cancel_requested_at IS NULL"
     )
     .update()
     .await?;
@@ -409,10 +445,56 @@ pub(crate) async fn resume(assignment: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn cancel(
+    assignment: &str,
+    abandon: impl AsyncFnOnce(&mut AnyTransaction<'_>, &str) -> laravel::Result<()>,
+) -> laravel::Result<()> {
+    db::transaction(async |tx| {
+        if lock_assignment(tx, assignment).await? {
+            return Ok(());
+        }
+        let (kind, in_flight) = query!(
+            tx, "SELECT a.job_type, EXISTS (
+                    SELECT 1 FROM demands d JOIN attempts t ON t.demand_id=d.id
+                    WHERE d.assignment_id=a.id AND t.ended_at IS NULL
+                 ) FROM assignments a WHERE a.id={assignment}::text::uuid AND a.ended_at IS NULL"
+        ).select_one_as::<(String, bool)>().await?
+            .ok_or_else(|| Error::msg("Assignment has already ended"))?;
+        abandon(tx, &kind).await?;
+        query!(tx,
+            "UPDATE assignments SET cancel_requested_at=clock_timestamp(), pause=NULL WHERE id={assignment}::text::uuid"
+        ).update().await?;
+        if !in_flight {
+            settle_cancellation(tx, assignment).await?;
+        }
+        Ok(())
+    }).await
+}
+
+async fn settle_cancellation(tx: &mut AnyTransaction<'_>, assignment: &str) -> laravel::Result<()> {
+    query!(
+        tx,
+        "UPDATE demands SET finished_at=statement_timestamp(), cancelled_at=statement_timestamp()
+         WHERE assignment_id={assignment}::text::uuid AND finished_at IS NULL"
+    )
+    .update()
+    .await?;
+    query!(
+        tx,
+        "UPDATE assignments SET ended_at=statement_timestamp(), cancelled_at=statement_timestamp()
+         WHERE id={assignment}::text::uuid"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn retry(assignment: &str) -> laravel::Result<()> {
     let retry_limit = RETRY_FAILURE_LIMIT;
     db::transaction(async |tx| {
-        lock_assignment(tx, assignment).await?;
+        if lock_assignment(tx, assignment).await? {
+            return Err(Error::msg("Assignment cancellation is already requested"));
+        }
         let changed = query!(
             tx,
             "UPDATE demands SET retry_failures = 0, available_at = clock_timestamp()

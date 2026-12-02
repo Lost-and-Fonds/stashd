@@ -175,6 +175,13 @@ if ($mode === 'over-limit') {
         exit;
     }
     need($commit([$row], $finish($variant('exhaustive', null))) === ['ok' => null]);
+} elseif ($mode === 'cancel-live') {
+    need($commit([$item], $variant('more', ['value' => 'last-acknowledged'])) === ['ok' => null]);
+    $descendant = proc_open(['/usr/bin/sleep', '67'], [
+        0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w'],
+    ], $pipes);
+    need(is_resource($descendant));
+    proc_close($descendant);
 } elseif ($mode === 'refresh') {
     $baseline = $request['refresh-state']['value'] ?? null;
     $message('progress-host.report-progress', ['progress' => ['stage' => 'discovering', 'fraction' => null]]);

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -123,6 +124,7 @@ def contract(workspace, fixture, url, sql):
     assert json.loads(sql(f"SELECT refresh_state FROM external_input_pins WHERE input_id='{refresh}'")) == "\0baselineλ"
     discovery_modes(env, configure("distinct-work"), configure("independent-work"), url, sql)
     retry_budget(env, configure("retry-budget"), sql)
+    cancelled_discovery(env, configure("cancel-live"), sql)
     print("External discovery: unmodified SDK restart, exact pin, rejected batches, lost terminal acknowledgment and refresh baselines passed", flush=True)
 
 
@@ -248,6 +250,64 @@ def retry_budget(env, input_id, sql):
     assert sql(f"SELECT count(*) FROM discovery_items WHERE run_id='{run}'") == "5"
     assert reply(env, "operations:status", assignment)["state"] == "completed"
     print("Typed retry, finite automatic budget, and same-Assignment continuation after manual retry: passed", flush=True)
+
+
+def cancelled_discovery(env, input_id, sql):
+    receipt = reply(env, "input:discover", input_id)
+    assignment, run = receipt["assignment_id"], receipt["run_id"]
+    with child(env, "operations:work") as worker:
+        def process_tree(pid):
+            children = []
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                children.extend(map(int, (task / "children").read_text().split()))
+            return children + [descendant for c in children for descendant in process_tree(c)]
+
+        def descendant():
+            try:
+                for pid in process_tree(worker.pid):
+                    if Path(f"/proc/{pid}/cmdline").read_bytes() == b"/usr/bin/sleep\0" + b"67\0":
+                        return pid
+            except FileNotFoundError:
+                return None
+
+        running = await_state(descendant)
+        assert sql(f"SELECT continuation FROM discovery_runs WHERE id='{run}'") == '"last-acknowledged"'
+        worker.send_signal(signal.SIGSTOP)
+        await_state(lambda: "\nState:\tT" in Path(f"/proc/{worker.pid}/status").read_text())
+        cli(env, "operations:cancel", assignment)
+        assert reply(env, "operations:status", assignment)["state"] == "cancelling"
+        assert Path(f"/proc/{running}").exists()
+        assert sql(f"SELECT coverage IS NULL AND abandoned_at IS NOT NULL FROM discovery_runs WHERE id='{run}'") == "t"
+        assert cli(env, "operations:work").stdout == ""
+        sql(f"""
+            UPDATE attempts SET lease_until=clock_timestamp()-interval '1 second'
+            WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{assignment}')
+        """)
+        assert cli(env, "operations:work").stdout == ""
+        worker.send_signal(signal.SIGCONT)
+
+        def cancelled():
+            if sql(f"SELECT cancelled_at IS NOT NULL FROM assignments WHERE id='{assignment}'") == "t":
+                assert not Path(f"/proc/{running}").exists(), "Durable cancellation preceded namespace reap"
+                return True
+        await_state(cancelled)
+        _, error = worker.communicate(timeout=5)
+        assert worker.returncode == 0, error
+    assert reply(env, "input:discovery", run)["status"] == "cancelled"
+    assert sql(f"""
+        SELECT t.outcome || '/' || (d.result IS NULL)::text || '/' || d.retry_failures
+        FROM attempts t JOIN demands d ON d.id=t.demand_id WHERE d.assignment_id='{assignment}'
+    """) == "cancelled/true/0"
+    assert len(pages(env, "input:discoveries", run)) == 1
+    subsequent = reply(env, "input:discover", input_id)
+    assert subsequent["assignment_id"] != assignment and subsequent["run_id"] != run
+    cli(env, "operations:cancel", subsequent["assignment_id"])
+    assert reply(env, "operations:status", subsequent["assignment_id"])["state"] == "cancelled"
+    assert sql(f"""
+        SELECT count(*) FROM attempts t JOIN demands d ON d.id=t.demand_id
+        WHERE d.assignment_id='{subsequent["assignment_id"]}'
+    """) == "0"
+    print("Durable cancellation distinguishes live request, namespace reap and queued settlement: passed", flush=True)
 
 
 def main():

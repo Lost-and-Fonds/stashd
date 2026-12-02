@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::operations::{self, Attempt, Outcome};
 use crate::plugins::{
     CommitDiscovery, DiscoveryBatch, DiscoveryProgress, InputMethod, MAX_DISCOVERIES, Packages,
-    invoke, run_input,
+    invoke_discovery, run_input,
 };
 
 use super::{Batch, Intent, encode_observations, save_batch};
@@ -138,10 +138,9 @@ pub async fn discover_external(
         "continuation":state(expected.as_deref())?,"refresh-state":job.refresh.map(|value| json!({"value":value})),
         "maximum-items-per-batch":MAX_DISCOVERIES,
     }, "credentials":[]});
-    let result = invoke(
+    let result = invoke_discovery(
         Packages::open(&store()?)?,
         (job.plugin, job.revision, job.component),
-        InputMethod::Discover,
         request,
         DEADLINE,
         Session {
@@ -151,7 +150,7 @@ pub async fn discover_external(
             expected,
             terminal: false,
         },
-        None,
+        operations::wait_for_revocation(attempt),
     )
     .await;
     // A terminal commit is authoritative even if the peer or its acknowledgement

@@ -143,6 +143,13 @@ The test advances later retry deadlines after checking the stored backoff;
   the worker closes as paused without advancing the Run. An independent worker
   observes no eligible Attempt until resume, then settles the same Assignment
   from the retained continuation, with history `paused,succeeded`.
+- External Discovery cancellation is observed with a real long-running
+  descendant. The test stops the worker, commits cancellation in a separate
+  CLI, observes the child still alive and zero executable successors, and
+  forces the old lease to expire. When resumed, the old supervisor proves
+  namespace exit, and only then completes cancellation. The earlier batch,
+  its continuation and SQL history remain visible. Queued cancellation
+  produces zero Attempts.
 
 ## Reproduce the preservation checks
 

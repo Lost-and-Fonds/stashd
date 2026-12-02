@@ -212,6 +212,7 @@ pub async fn acquire_external(
         (discovered.plugin, discovered.revision, discovered.component),
         item,
         external::DEADLINE,
+        operations::wait_for_revocation(attempt),
     )
     .await?;
     if let Some(failure) = external::invocation_failure(&reply, "acquisition") {
