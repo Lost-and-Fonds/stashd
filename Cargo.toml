@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.99"
 publish = false
 
+[workspace]
+members = ["crates/laravel-postgres"]
+
 [lib]
 name = "app"
 
@@ -16,6 +19,7 @@ custody-fault-injection = ["publication-fault-injection"]
 httpdate = "1"
 icu_casemap = "2.4"
 laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-postgres"] }
+laravel-postgres = { path = "crates/laravel-postgres" }
 jiff = { version = "0.2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false }
 libc = "0.2"

@@ -1805,6 +1805,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-postgres"
+version = "0.1.0"
+dependencies = [
+ "laravel-rust",
+ "tokio",
+]
+
+[[package]]
 name = "laravel-rust"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3606,6 +3614,7 @@ dependencies = [
  "icu_casemap",
  "jiff 0.2.46",
  "jsonschema",
+ "laravel-postgres",
  "laravel-rust",
  "libc",
  "reqwest",
