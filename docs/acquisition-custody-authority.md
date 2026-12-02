@@ -82,36 +82,67 @@ grant. Only proven unreferenced preparations are moved to `.discard-*`,
 then removed; a crash during deletion cannot turn them into valid
 preparations. Accepted custody has no release path in this milestone.
 
-Initial limits: 512 scopes, 4,096 decisions per scope, 64 KiB per record
+Limits: 512 scopes, 4,096 decisions per scope, 64 KiB per record
 or command, 16 GiB per prepared payload (or the lower grant limit), and
-five minutes per lease request. Replay eagerly verifies the retained
-payloads. There is no aggregate disk reservation, compaction or archived
-payload release. No new dependencies or unsafe Rust were added; the code
-uses the existing `rustix`, `tempfile`, SHA-512 and UUID support. The Linux
-filesystem and clock calls live in the storage module.
+five minutes per lease request. The per-Vault preparation budget charges
+2,048 entries and at most 64 GiB, including retained custody, allocated
+in-flight byte bounds and 128 KiB of bookkeeping per entry. A short local lock
+serializes allocation and directory renames. A separate admission check
+leaves 128 MiB of reported filesystem headroom after in-flight allowances;
+it cannot reserve space from unrelated filesystem writers. The limit bounds
+logical allocations, not a physical filesystem quota. Stop all older
+proof workers before upgrading: they do not share this budget.
+
+Collection examines at most 128 removable entries per call, without
+requiring the directory to be below its admission cap. Repeated collection
+can reclaim an overfull old directory, while a quarantined or uncertain
+prefix still blocks deletion. Retained custody counts against the limit
+until a future verified archival release is implemented. There is no
+accepted-payload eviction, compaction or new persistence mechanism.
+
+The private control socket admits eight connections. Acceptance verification
+and collection use a separate socket with two slots; a request cannot move
+heavy work into the control lane. Reads have an absolute per-frame deadline.
+Decision sync still serializes mutations and can block control on faulty
+storage. Replies carry a typed failure plus the diagnostic: refusal,
+integrity incident or unknown decision outcome. These are internal Core
+messages; they are not Plugin API types. Journal IDs are distinct Rust
+types with the same JSON representation as the original format.
 
 ## Storage qualification and evidence
 
-`custody:capabilities` reports an **unqualified** profile. The authority
-requires service-account-owned confined storage, an identified writable
-local block mount (initial allowlist: Btrfs, ext4 or XFS), stable host and
-mount identity, same-mount atomic rename with no replacement, a reliable
-local lock, and working file/directory sync. Unsupported mounts or failed
-exclusion refuse startup. Mount type and syscalls are capability checks;
-an operator needs separate abrupt-restart evidence for this exact storage
-stack, including its cache and flush configuration.
+`custody:capabilities` reports an **unqualified** profile and a probe that
+has not run. Startup requires service-account-owned confinement and a
+writable, barrier-enabled Btrfs, ext4 or XFS mount. It must resolve to a
+single native PCIe NVMe device, optionally through a linear dm-crypt stack.
+Multi-device Btrfs, loop, virtual/network storage and unknown device
+topologies are refused. Same-mount confinement is enforced below the Vault.
+Startup independently tests locking from a second description, non-clobber
+rename, directory installation, file/directory sync and byte readback
+before running replay or serving any request. The probe proves these
+capabilities at runtime, not crash durability.
 
 For a qualified deployment, pass `custody:serve --qualification /absolute/path`
-with private service-account-owned JSON containing the exact `profile`
-reported by `custody:capabilities` plus `restart_evidence`, a reference to the
-operator's verification record. The program checks the binding and presence
-of the attestation; it cannot verify the physical observation. Qualify with
-disposable data on the actual stack: demonstrate exclusion, stop/restart
-the host abruptly at the decision boundaries, and externally verify that
-every observed acknowledgement still has its exact bytes and decision,
-that an unacknowledged tail reconciles safely, and that stale grants are
-refused. Record genuine power interruption separately if performed.
-Treat a changed or unhealthy storage stack as unqualified.
+with private service-account-owned JSON containing the exact version-2
+`profile` from `custody:capabilities` and nonempty operator evidence
+references for `process_crash`, `simulated_storage_failure` and
+`abrupt_host_restart`. There is a separate optional `power_loss` reference.
+The profile binds Vault, host, mount/options and block device identity.
+Evidence references are an operator attestation; Core cannot verify the
+physical experiment from a string. A normal binary labels this mode
+`attested-abrupt-host-restart` or `attested-power-loss` as applicable.
+Single old `restart_evidence` manifests are refused. Qualified mode
+rejects fault-injection binaries, and proof journals cannot be promoted by
+supplying a manifest.
+
+Qualify on disposable data on the actual stack, including its controller,
+cache and flush configuration. For the restart case, interrupt the host
+abruptly at decision boundaries; independently verify exact bytes and
+decisions for every observed acknowledgement, safe treatment of the
+uncertain tail, and refusal of stale grants. Record genuine power
+interruption separately. Changes to the storage stack require qualification
+again; an operator must also invalidate evidence after material changes
+that a mount fingerprint cannot observe.
 
 The feature-gated `--proof` mode uses the same writes and barriers, reports
 `process-crash-proof` on every reply, and cannot be opened later as a
@@ -142,6 +173,20 @@ before delivery cannot erase a synced decision. These are process-crash
 and simulated syscall-error observations, not actual storage EIO,
 host-restart or power-loss evidence.
 
+The extended process suite also races independent preparations at both
+aggregate limits, collects an overfull directory in batches, and holds both
+verification slots at a deterministic gate while independent clients send
+status, renewal and cancellation. The final local run took **26.3–38.6 ms** per
+control command, including CLI startup.
+
+`tests/custody_replay.py` measured eager restart in a release build on
+local Btrfs: 24 scopes, 208 decisions and 80 mixed-size payloads totalling
+993.5 MiB. Three warm-cache runs alongside the regression suites took
+**1.92–2.09 s** inside replay (**1.93–2.10 s** to process readiness);
+ready RSS was about **28 MiB**. Replay hashed the full corpus, and the harness checked
+record counts, bytes, an exact receipt and its physical digest. No cold
+cache, near-limit history or abrupt-host-restart benchmark was run.
+
 ## Legacy acquisition cutover
 
 Both the Filesystem and external v0.19 acquisition regressions stop at
@@ -153,11 +198,5 @@ replacement later consumes that evidence even with the original source
 or plugin unavailable. The SQL rollback cannot undo the rename and the
 seal alone cannot prove durable custody authority.
 
-The new service stays separate; legacy acquisition remains experimental and
-must be quiesced for cutover. This milestone adds no runtime switch or
-automatic migration of legacy seals. To enable the replacement, qualify the
-storage, route activation and other control through the authority, build
-the expectation/Resume and writer adapter, replace both legacy seal callers,
-and prove publication and release from accepted evidence. Inventory legacy
-`stashd-transaction-1` journals before enabling new writers and retain
-ambiguous seals for explicit reconciliation.
+Production acquisition remains separate and experimental. See the
+[implementation plan](acquisition-custody-plan.md) for the migration sequence.
