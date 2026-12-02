@@ -35,6 +35,14 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
         ).scalar::<String>().await?.ok_or_else(|| Error::msg("Finish Filesystem discovery before admitting acquisition"))?;
         if query!(tx,
             "SELECT EXISTS (
+                SELECT 1 FROM acquisitions c JOIN demands d ON d.assignment_id=c.assignment_id
+                WHERE c.run_id={run}::text::uuid AND (d.input->>'vault') IS DISTINCT FROM {vault}
+            )"
+        ).scalar::<bool>().await? == Some(true) {
+            return Err(Error::msg("Configured Vault differs from the Run's admitted acquisitions"));
+        }
+        if query!(tx,
+            "SELECT EXISTS (
                 SELECT 1 FROM acquisitions c JOIN discovery_runs r ON r.id=c.run_id
                 JOIN demands d ON d.assignment_id=c.assignment_id
                 WHERE r.input_id={input}::text::uuid AND c.run_id<>{run}::text::uuid AND d.result IS NULL
@@ -61,7 +69,6 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
               WHERE i.run_id={run}::text::uuid AND c.assignment_id IS NULL ORDER BY s.source_id LIMIT {fresh})"
         ).select_as::<(String, String, Option<String>, Option<String>)>().await?;
         let mut admitted = 0;
-        let mut first = None;
         for (source, uri, transaction, previous) in rows {
             let transaction = transaction.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let job = Acquisition { run: run.into(), source, transaction, vault: vault.clone() };
@@ -74,17 +81,13 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
                  VALUES ({run}::text::uuid, {source}, {transaction}::text::uuid, {assignment}::text::uuid)
                  ON CONFLICT (run_id,source_id) DO UPDATE SET assignment_id=excluded.assignment_id"
             ).insert().await?;
-            first.get_or_insert(assignment);
             if previous.is_none() {
                 admitted += 1;
             }
         }
-        let first = match first {
-            Some(first) => Some(first),
-            None => query!(tx,
-                "SELECT assignment_id::text FROM acquisitions WHERE run_id={run}::text::uuid ORDER BY source_id LIMIT 1"
-            ).scalar::<String>().await?,
-        };
+        let first = query!(tx,
+            "SELECT assignment_id::text FROM acquisitions WHERE run_id={run}::text::uuid ORDER BY source_id LIMIT 1"
+        ).scalar::<String>().await?;
         Ok(json!({"run_id":run,"assignment_id":first,"first_assignment_id":first,"new_sources":admitted}))
     }).await
 }
@@ -173,4 +176,22 @@ pub async fn acquisition_status(run: &str) -> Result<String> {
     .scalar()
     .await?
     .ok_or_else(|| Error::msg("Discovery Run not found"))
+}
+
+pub async fn acquisitions(run: &str, after: &str) -> Result<Value> {
+    let rows = query!(
+        "SELECT c.source_id, json_build_object(
+           'source_id', c.source_id, 'id', c.transaction_id, 'assignment_id', c.assignment_id,
+           'status', CASE WHEN d.error IS NOT NULL THEN 'failed' WHEN d.result IS NULL THEN 'pending'
+                          ELSE d.result->>'status' END, 'result', d.result, 'error', d.error
+         )::text FROM acquisitions c JOIN demands d ON d.assignment_id=c.assignment_id
+         WHERE c.run_id={run}::text::uuid AND c.source_id > {after} ORDER BY c.source_id LIMIT 101"
+    ).select_as::<(String, String)>().await?;
+    let next = (rows.len() > 100).then(|| rows[99].0.clone());
+    let items = rows
+        .into_iter()
+        .take(100)
+        .map(|(_, receipt)| serde_json::from_str::<Value>(&receipt))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(json!({"items":items,"next":next}))
 }

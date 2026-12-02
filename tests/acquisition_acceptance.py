@@ -9,7 +9,9 @@ import signal
 import subprocess
 import tempfile
 
-from acceptance import PROJECT, application, await_state, cli, database, reply, snapshot
+from acceptance import PROJECT, application, await_state, child, cli, database, reply, snapshot
+from broadcast_acceptance import drain
+from discovery_acceptance import pages
 from publication_acceptance import object_path, physical
 from transaction_acceptance import journal
 
@@ -113,6 +115,79 @@ def contract(workspace, fault_binary, url, sql):
     """) == "101"
     assert snapshot(vault) == before
     print("101 per-file acquisitions, cap under contention, custody restart without source, exact bytes and unchanged rescan: passed", flush=True)
+
+    one = workspace / "single"
+    one.mkdir()
+    data = b"\xffpreserved before SQL acknowledgement"
+    (one / "file").write_bytes(data)
+    config = reply(env, "input:create", "filesystem", str(one))["id"]
+    stash = reply(env, "stash:create", "Lost receipt")["id"]
+    cli(env, "stash:input:attach", stash, config)
+    run = reply(env, "input:discover", config)["run_id"]
+    drain(env)
+    work = reply(env, "input:acquire", run)
+    assignment = work["assignment_id"]
+    [receipt] = pages(env, "input:acquisitions", run)
+    transaction = receipt["id"]
+    assert receipt["status"] == "pending"
+    sql("""
+        CREATE FUNCTION hold_acquisition_result() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$;
+        CREATE TRIGGER hold_acquisition_result BEFORE UPDATE OF result ON demands
+        FOR EACH ROW WHEN (NEW.result::text LIKE '%"transaction_id"%') EXECUTE FUNCTION hold_acquisition_result();
+    """)
+    with child(env, "operations:work") as worker:
+        def blocked():
+            if worker.poll() is not None:
+                raise AssertionError((worker.communicate(), reply(env, "operations:status", assignment)))
+            return sql("SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep' AND query LIKE 'UPDATE demands SET finished_at%'")
+        backend = await_state(blocked)
+        [item] = pages(env, "stash:items", stash)
+        physical(vault, item["object_id"], "v1")
+        [pin] = reply(env, "item:inspect", item["object_id"], "v1")["pins"]
+        physical(vault, pin["object_id"], "v1")
+        assert (object_path(vault, pin["object_id"]) / "v1/content/data.bin").read_bytes() == data
+        assert (journal(vault, transaction) / "custody-release.json").exists()
+        assert pages(env, "input:acquisitions", run) == [receipt]
+        before = snapshot(vault)
+        shutil.rmtree(one)
+        worker.kill()
+        assert worker.wait(timeout=5) == -signal.SIGKILL
+        assert sql(f"SELECT pg_cancel_backend({int(backend)})") == "t"
+        await_state(lambda: sql(f"SELECT NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid={int(backend)})") == "t")
+    sql("DROP TRIGGER hold_acquisition_result ON demands")
+    second = workspace / "wrong-vault"
+    second.mkdir()
+    other_env = {**env, "VAULT_ROOT": str(second)}
+    reply(other_env, "vault:init")
+    rejected = cli(other_env, "input:acquire", run, check=False)
+    assert rejected.returncode != 0 and "differs from the Run's admitted acquisitions" in rejected.stderr + rejected.stdout
+    sql(f"""
+        UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second'
+        WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{assignment}')
+    """)
+    assert reply(env, "operations:work")["assignment_id"] == assignment
+    [replayed] = pages(env, "input:acquisitions", run)
+    assert replayed["status"] == "preserved" and replayed["id"] == transaction
+    assert reply(env, "input:admission", run)["status"] == "complete"
+    assert snapshot(vault) == before
+    print("Independent Item/Asset evidence before result acceptance; source-offline replay preserves exact journal and revisions: passed", flush=True)
+
+    bad_source = workspace / "mismatch"
+    bad_source.mkdir()
+    (bad_source / "file").write_bytes(b"would conflict with the journal")
+    config = reply(env, "input:create", "filesystem", str(bad_source))["id"]
+    run = reply(env, "input:discover", config)["run_id"]
+    drain(env)
+    bad_assignment = reply(env, "input:acquire", run)["assignment_id"]
+    [receipt] = pages(env, "input:acquisitions", run)
+    reply(env, "vault:prepare-transaction", receipt["id"], "urn:uuid:970d0c23-8846-4148-bad5-3557f614505d",
+          json.dumps({"original": str(bad_source / "file")}))
+    sealed = snapshot(vault)
+    drain(env)
+    state = reply(env, "operations:status", bad_assignment)
+    assert state["state"] == "failed" and "does not belong" in state["demands"][0]["error"]
+    assert snapshot(vault) == sealed
 
 
 def main():

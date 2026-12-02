@@ -466,6 +466,21 @@ async fn acquisition_status(run: Uuid, console: &mut Console) -> Result<()> {
     Ok(())
 }
 
+/// Page through assigned file acquisitions and their saved outcomes.
+#[command("input:acquisitions")]
+async fn acquisitions(
+    run: Uuid,
+    #[arg(default_value = "")] after: String,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::acquisitions(&run.to_string(), &after)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
 /// Configure a disjoint local Filesystem destination.
 #[command("broadcast:create")]
 async fn create_broadcast(

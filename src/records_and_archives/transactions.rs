@@ -364,15 +364,22 @@ impl Vault {
         source: impl FnOnce() -> Result<PathBuf>,
         provenance: Value,
     ) -> Result<Value> {
+        let mut metadata = serde_json::json!({ "stashd.filesystem.source": provenance });
+        compatible_metadata(&mut metadata)?;
         let journal_path = format!("extensions/stashd-transactions/{}", bucket(transaction)?);
         if present(&self.root, &journal_path)? {
+            let directory = self.journal_directory(transaction)?;
+            let (candidate, _) = candidate_from(&directory, self, transaction)?;
+            if candidate.delta.uri != uri || candidate.delta.metadata != metadata {
+                return Err(Error::msg(
+                    "Sealed transaction does not belong to this Filesystem source",
+                ));
+            }
             return self.finalize_filesystem(transaction);
         }
         let path = source()?;
         let acquired = Payload::acquire(&path)?;
         let id = item_id(&uri)?;
-        let mut metadata = serde_json::json!({ "stashd.filesystem.source": provenance });
-        compatible_metadata(&mut metadata)?;
         if let Some(head) = self.verified_head(&id)? {
             let (_, item) = self.read_item(&id, Some(head))?;
             let original = asset_id(&uri, "original")?;

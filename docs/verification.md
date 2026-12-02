@@ -83,6 +83,12 @@ Rust writer crash. The Rust toolchain and dependency graph are locked.
   hashed and an unchanged rescan added no version or custody bytes. Reproduce
   after building the fault binary below:
   `python3 -B tests/acquisition_acceptance.py .local/stashd-core-fault`.
+- 2026-12-02: also stopped a real worker in the SQL result write after
+  independently observing the exact Item and Asset bytes and custody release.
+  SIGKILL and source removal left the result unaccepted. A successor accepted
+  the same sealed transaction with identical Vault bytes and versions. The same
+  suite checks that a different configured Vault is refused on refill and an
+  unrelated sealed journal cannot be adopted as this source.
 - 2026-12-02: external discovery passed with the unchanged published PHP SDK
   minimal Input and a separate PHP wire peer. PostgreSQL rejected the final
   batch at COMMIT; the first acknowledged observation and continuation survived,
