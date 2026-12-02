@@ -73,4 +73,4 @@ runtime guarantee is not an import guarantee.
 PA-C01 (acknowledged in-invocation custody), PA-C02 (stable Asset/component
 identity and expected bytes), and the corresponding generic PA-C04 continuation
 reconciliation require public protocol support; see the
-[contract blocker](implementation.md#contract-blocker-durable-external-acquisition-during-an-invocation).
+[legacy boundary and planned custody](implementation.md#legacy-acquisition-boundary-and-planned-custody).

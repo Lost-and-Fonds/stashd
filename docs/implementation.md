@@ -114,9 +114,13 @@ The [storage qualification](storage.md) records what local deployment
 assumptions are proven. [Migration readiness](migration.md) identifies state
 that needs operational export/import rather than Vault reconstruction.
 
-## Contract blocker: durable external acquisition during an invocation
+## Legacy acquisition boundary and planned custody
 
-The preservation contract requires a completed component to receive a durable
+The [custody implementation plan](acquisition-custody-plan.md) describes the
+successor authority and the first proof independent of plugin RPC. The
+implementation below still runs with the legacy acquisition boundary.
+
+The ratified acquisition design requires a completed component to receive a durable
 custody acknowledgement before the plugin returns, then to remain recoverable
 after plugin failure without being counted twice at terminal success. Plugin
 API `v0.19.1` scopes finished-artifact receipts to their invocation and adopts
@@ -124,6 +128,5 @@ only receipts returned by successful lifecycle results. Its Input records
 also lack the stable Item-relative Asset/component identity and exact-or-
 estimated per-Asset scope required to reserve capacity or calculate missing
 components. A provider-specific metadata facet cannot establish those generic
-guarantees. Until the Plugin API defines the capability, terminal ownership,
-and identity together, the Rust host keeps success-only adoption and records
+guarantees. The Rust host still uses the legacy bindings and records
 validated partial outcomes without inferring stable replacements or Resume.
