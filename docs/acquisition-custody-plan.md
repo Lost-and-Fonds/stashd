@@ -7,6 +7,8 @@ processes and prepared bytes, independently of plugin RPC. This plan targets
 
 ## First milestone: exclusive custody decisions
 
+See the [Rust authority implementation and evidence](acquisition-custody-authority.md).
+
 - **Owner and lifecycle:** A supervised Core process owns the custody writer
   for one Vault. Use a protected, stable lifetime lock for the custody
   journal, acquired before recovery and held until stop. Test a second process

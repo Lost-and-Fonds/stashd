@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::operations::{self, ATTEMPT_LEASE as LEASE, Attempt, Outcome, Priority, WorkKey};
 use crate::plugins::{InputMethod, Packages, run_input};
+use crate::records_and_archives::custody;
 use crate::records_and_archives::{Evidence, Pin, Vault, Version, rebuild_projection};
 
 #[derive(Clone, Section)]
@@ -43,6 +44,53 @@ async fn vault_identity(config: Section<ArchiveConfig>, console: &mut Console) -
     let root = config.root()?;
     let vault = task::spawn_blocking(move || Vault::open(&root)).await??;
     console.line(serde_json::to_string(vault.identity())?);
+    Ok(())
+}
+
+/// Report the local custody profile for deployment qualification.
+#[command("custody:capabilities")]
+async fn custody_capabilities(config: Section<ArchiveConfig>, console: &mut Console) -> Result<()> {
+    let root = config.root()?;
+    let status = task::spawn_blocking(move || custody::capabilities(&root)).await??;
+    console.line(status.to_string());
+    Ok(())
+}
+
+/// Run the Vault-local custody authority in the foreground.
+#[command("custody:serve")]
+async fn custody_serve(
+    #[arg(long)] qualification: Option<PathBuf>,
+    #[arg(long)] proof: bool,
+    config: Section<ArchiveConfig>,
+) -> Result<()> {
+    custody::serve(config.root()?, qualification, proof).await
+}
+
+/// Prepare private payload bytes outside the custody decision boundary.
+#[command("custody:prepare")]
+async fn custody_prepare(
+    request: String,
+    source: PathBuf,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let prepared =
+        task::spawn_blocking(move || custody::prepare(&root, &request, &source)).await??;
+    console.line(prepared.to_string());
+    Ok(())
+}
+
+/// Submit a local custody command and print the authority's reply.
+#[command("custody:request")]
+async fn custody_request(
+    request: String,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let root = config.root()?;
+    let reply = task::spawn_blocking(move || custody::request(&root, &request)).await??;
+    console.line(reply.to_string());
     Ok(())
 }
 
