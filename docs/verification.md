@@ -170,6 +170,17 @@ The test advances later retry deadlines after checking the stored backoff;
   unchanged. A separate successful acquisition is verified by hashes and
   exact Item/Asset contents after publication. The fixture uses a PHP wire
   peer, separate from the unchanged published SDK acceptance tests.
+- `fixity_follow_up_acceptance.py .local/stashd-core-consolidation-fault
+  --previous-binary .local/comparison-1/rust-debug` uses real OCFL versions.
+  A stopped v1 inspection overlaps v2 and six contending v3 requests. Only
+  v3 remains requested, and the same Assignment subsequently verifies it.
+  A rejected follow-up insert rolls back the outcome and handoff; a fresh
+  Attempt inspects the newer head directly and needs no second Demand.
+  Making equal coverage schedule a follow-up failed the negative control;
+  restoring strict comparison passed. Cancellation drops unclaimed
+  follow-up work, while an older same-identity Vault snapshot cannot satisfy a
+  newer admission. The optional old executable enqueues a pending Demand
+  before migration; the new worker settles it with the original identity.
 
 ## Reproduce the preservation checks
 

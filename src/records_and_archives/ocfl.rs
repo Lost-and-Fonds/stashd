@@ -52,6 +52,10 @@ impl FromStr for Version {
 }
 
 impl Version {
+    pub(crate) fn number(self) -> u32 {
+        self.0
+    }
+
     pub(super) fn successor(previous: Option<Self>) -> Result<Self> {
         previous
             .map_or(Some(1), |version| version.0.checked_add(1))
@@ -121,6 +125,11 @@ pub(super) enum PlannedPublication {
 }
 
 impl Vault {
+    pub(crate) fn inspection_watermark(&self, id: &str) -> Option<Version> {
+        // Admission also accepts missing or damaged Objects for diagnosis.
+        self.object_head(id, false).ok().flatten()
+    }
+
     pub(super) fn verified_head(&self, id: &str) -> Result<Option<Version>> {
         self.object_head(id, true)
     }

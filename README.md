@@ -52,6 +52,7 @@ Commands implemented so far:
   automatic retry allowance is exhausted.
 - `operations:pause <assignment-uuid>` pauses unclaimed work or requests a safe checkpoint pause for active Filesystem Discovery. `operations:resume <assignment-uuid>` clears the request or resumes the same Work.
 - `operations:cancel <assignment-uuid>` durably cancels Discovery or fixity. Active work stays `cancelling` until its supervisor confirms cleanup.
+- `vault:request-inspection <object-id>` joins active fixity work for the same Object. A newer acknowledged version retains one follow-up if the current inspection does not verify through it.
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
 - `input:restore-filesystem <original-input-id> <confirmed-absolute-root>` restores a known Input and its verified source associations in a replacement database. Run it with the old application stopped and the original Vault configured, before starting discovery in the replacement database.
 - `input:create-external <plugin> <revision> <component> <reference>` resolves a source against one installed package. `input:discover <id> --intent refresh` uses the last exhaustive baseline for an external Input.

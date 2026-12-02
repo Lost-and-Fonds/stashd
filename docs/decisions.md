@@ -41,12 +41,21 @@ Time is PostgreSQL's `clock_timestamp()`. The final fenced SQL mutation is
 the authority decision; the Assignment row remains locked through COMMIT.
 Expiry cannot create a successor during a live publication transaction.
 
+Fixity admission uses the acknowledged OCFL head as an ordered observation.
+One newer observation can be retained on the same Assignment; subsequent
+observations replace it only if they are newer still. The current Demand stays
+immutable. The worker inspects actual bytes and reports the verified head.
+If that covers the retained watermark, no further Demand is needed. Otherwise
+the finish transaction creates the one follow-up alongside accepting the current
+result. Cancelling the Assignment clears its unclaimed intent. Missing or
+damaged metadata still allows a diagnosis request; it carries no watermark.
+
 A Tokio task owns ephemeral work; no task handle, channel or semaphore is
 durable authority. The current one-at-a-time worker bounds in-process load,
 not the number of processes another operator starts. Remaining design work:
-departmental desired state, per-target admission policies, general fenced
-checkpoints, provider cooldowns, host capacity, durable pause/cancel and worker
-supervision. Cross-Object publication and custody require separate Vault
+broader departmental desired state and admission policies, provider cooldowns,
+whole-deployment capacity, custody-bearing control and worker supervision.
+Cross-Object publication and custody require separate Vault
 authority and recovery evidence; an SQL fence grants neither.
 
 `operations:work --watch` waits for eligible work and supervises one claimed

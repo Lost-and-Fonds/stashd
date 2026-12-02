@@ -92,6 +92,8 @@ specifications distinguishable from verified behaviour.
     plugins through exact pins and fenced, replayable custody. Bounded
     Discovery cancellation, single-host plugin capacity, and pinned HTTP
     with one mediated credential slot now have independent runtime evidence.
+    Fixity coalesces newer acknowledged versions and hands off only uncovered
+    work; a real predecessor binary's pending Demand survives upgrade.
     Continue with acquisition reconciliation, remaining departmental and
     public paths, Event Management, workload and resource/failure rules.
     Repeat the existing pinned 100/1,000/10,000-Item
@@ -101,8 +103,8 @@ specifications distinguishable from verified behaviour.
 The [coverage matrix](coverage.md) distinguishes current Rust evidence from
 reference results. A milestone commits only coherent implemented behaviour.
 
-The next enabling work includes same-key intent reconciliation, provider
-cooldowns, and reconciliation of damaged archival evidence. Helpers,
+The next enabling work includes Discovery and acquisition reconciliation,
+provider cooldowns, and reconciliation of damaged archival evidence. Helpers,
 custody-bearing cancellation, and whole-deployment budgets remain open.
 The [storage qualification](storage.md) records what local deployment
 assumptions are proven. [Migration readiness](migration.md) identifies state

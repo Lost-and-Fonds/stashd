@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::operations::{self, ATTEMPT_LEASE as LEASE, Attempt, Outcome, Priority, WorkKey};
 use crate::plugins::{InputMethod, Packages, run_input};
-use crate::records_and_archives::{Evidence, Inspection, Pin, Vault, Version, rebuild_projection};
+use crate::records_and_archives::{Evidence, Pin, Vault, Version, rebuild_projection};
 
 #[derive(Clone, Section)]
 struct ArchiveConfig {
@@ -291,6 +291,8 @@ async fn audit_transactions(config: Section<ArchiveConfig>, console: &mut Consol
 struct VerifyObject {
     vault: String,
     object: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minimum_head: Option<Version>,
 }
 
 /// Admit an asynchronous fixity inspection for an Object in the configured Vault.
@@ -302,11 +304,15 @@ async fn request_inspection(
     console: &mut Console,
 ) -> Result<()> {
     let root = config.root()?;
-    let vault = task::spawn_blocking(move || Vault::open(&root)).await??;
-    let job = VerifyObject {
-        vault: vault.identity().urn().to_owned(),
-        object,
-    };
+    let job = task::spawn_blocking(move || {
+        let vault = Vault::open(&root)?;
+        Ok::<_, Error>(VerifyObject {
+            vault: vault.identity().urn().to_owned(),
+            minimum_head: vault.inspection_watermark(&object),
+            object,
+        })
+    })
+    .await??;
     let key = WorkKey::new(format!("{}/{}", job.vault, job.object))?;
     let priority = if interactive {
         Priority::Interactive
@@ -314,7 +320,15 @@ async fn request_inspection(
         Priority::Routine
     };
     let id = db::transaction(async |tx| {
-        operations::admit(tx, VERIFY_OBJECT, &key, &job, priority).await
+        operations::admit_ordered(
+            tx,
+            VERIFY_OBJECT,
+            &key,
+            &job,
+            priority,
+            job.minimum_head.map(Version::number),
+        )
+        .await
     })
     .await?;
     console.line(serde_json::json!({ "assignment_id": id }).to_string());
@@ -369,9 +383,7 @@ async fn drain_work(
         };
         let result = async {
             match attempt.job_type() {
-                VERIFY_OBJECT => verify_work(&attempt, config.root()?)
-                    .await
-                    .and_then(|result| Ok(Outcome::Succeeded(serde_json::to_value(result)?))),
+                VERIFY_OBJECT => verify_work(&attempt, config.root()?).await,
                 crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
                 crate::integration::EXTERNAL_DISCOVERY => {
                     crate::integration::discover_external(&attempt, || {
@@ -424,27 +436,28 @@ async fn drain_work(
     Ok(())
 }
 
-async fn verify_work(attempt: &Attempt, path: PathBuf) -> Result<Inspection> {
+async fn verify_work(attempt: &Attempt, path: PathBuf) -> Result<Outcome<serde_json::Value>> {
     let job: VerifyObject = serde_json::from_str(attempt.input())?;
-    let mut inspection = task::spawn_blocking(move || {
+    let (inspection, head) = operations::blocking(attempt, move || {
         let vault = Vault::open(&path)?;
         if vault.identity().urn() != job.vault {
             return Err(Error::msg("Configured Vault changed since admission"));
         }
-        vault.inspect_object(&job.object)
-    });
-    loop {
-        tokio::select! {
-            result = &mut inspection => return result?,
-            _ = tokio::time::sleep(LEASE / 3) => {
-                if let Err(error) = operations::renew(attempt, LEASE).await {
-                    // Blocking local I/O cannot be aborted. Wait without publishing its result.
-                    let _ = inspection.await;
-                    return Err(error);
-                }
-            }
+        let inspection = vault.inspect_object(&job.object)?;
+        let head = inspection.head.parse::<Version>()?;
+        if job.minimum_head.is_some_and(|minimum| minimum > head) {
+            return Err(Error::msg(
+                "Vault inspection could not cover the acknowledged head at admission",
+            ));
         }
-    }
+        Ok((inspection, head))
+    })
+    .await?;
+    crate::records_and_archives::publication_boundary("fixity-read-acknowledged-snapshot");
+    Ok(Outcome::VerifiedThrough(
+        serde_json::to_value(inspection)?,
+        head.number(),
+    ))
 }
 
 /// Configure a local Filesystem Input.
@@ -699,6 +712,7 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                 WHEN pending.available_at > clock_timestamp() THEN 'retry_delayed'
                 ELSE 'queued' END, 'predecessor', a.predecessor,
             'cancel_requested_at', a.cancel_requested_at, 'cancelled_at', a.cancelled_at,
+            'follow_up_watermark', CASE WHEN a.follow_up IS NOT NULL THEN a.observed_watermark END,
             'demands', (
                 SELECT json_agg(json_build_object(
                     'id', d.id, 'result', d.result, 'error', d.error, 'cancelled_at', d.cancelled_at,

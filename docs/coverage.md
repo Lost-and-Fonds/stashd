@@ -8,7 +8,7 @@ while testing equivalent Rust boundaries.
 
 | Contract / provenance in PHP Core | PHP state and evidence | Rust equivalent / remaining gap |
 |---|---|---|
-| `Operations/WorkAdmissionTest.php`, `DepartmentDeliveryContractTest.php`, `docs/development/work-admission.md` | Independently verified active coalescence, Work mode distinction, priority, terminal readmission and changed input retained under the current Worker | `tests/acceptance.py` verifies contested coalescence and queued promotion of a real Vault job, priority selection and terminal readmission. External Complete/Refresh verified through the real Input and worker paths. Changed Demand and wider departmental reconciliation remain open. |
+| `Operations/WorkAdmissionTest.php`, `DepartmentDeliveryContractTest.php`, `docs/development/work-admission.md` | Independently verified active coalescence, Work mode distinction, priority, terminal readmission and changed input retained under the current Worker | `tests/acceptance.py` verifies contested coalescence and queued promotion of a real Vault job, priority selection and terminal readmission. External Complete/Refresh and fixity's changed-work reconciliation are independently exercised. Wider departmental reconciliation remains open. |
 | `OperationsDelivery/DurableDeliveryTest.php`, `docs/development/verification/ops-c02/negative-controls.json`, `docs/evaluations/operations-contract-verification.md` | Real insert/commit/ack sabotage evidence, with older Messenger relay-specific tests and limits; initial workflow enqueue/sweep gap acknowledged | New single-store execution model. Test actual Demand insert rejection, pre-commit SIGKILL, concurrent execution, crash before result and after result before receipt. No relay exists to reorder/lose acknowledgements; still need fault/verifier expansion and old-code mutations. |
 | `Operations/DepartmentFencingContractTest.php`, `DepartmentConcurrencyContractTest.php`; `OperationsFencing/AttemptFencingTest.php` | Independently verified session takeover and stale token rejection of local fenced SQL effects. Historical nine lease/renewal cases remain incomplete. | New database-time lease. Tests target expiry during result publication and restart/takeover; full checkpoint, failure/retry journal, live-successor and custody proofs pending. |
 | `VaultIdentityTest`, `VaultIdentityValidationTest`, `VaultObjectTest`, `StoragePortabilityTest` | Verified local identity and physical storage; replica/portability reports incomplete | Initialization, independent identities, reopen without SQL and refusal to overwrite verified by `tests/acceptance.py`. Ordinary OCFL Vault read only. |
@@ -36,7 +36,7 @@ implementation or independent proof.
 
 | Contract | Rust status and witness | Open acceptance obligation |
 |---|---|---|
-| OPS-C01 — Work and follow-up | Partial. Real contended fixity and external Discovery admit one Assignment per key, promote it, keep Complete/Refresh distinct and retain terminal history. | General changed input is retained as multiple Demands, but no production caller independently proves one meaningful coalesced follow-up. Automatic scheduling and departmental reconciliation remain open. |
+| OPS-C01 — Work and follow-up | Partial. Contended fixity and external Discovery admit one Assignment per key, promote it, keep Complete/Refresh distinct and retain terminal history. Fixity retains one newer watermark, atomically starts a follow-up only when uncovered, and preserves the immutable Demand. | Automatic scheduling and remaining departmental reconciliation. |
 | OPS-C02 — Durable delivery | Superseded mechanism; verified equivalent for local admission. `acceptance.py` rejects Demand insert, kills the process at COMMIT and after result COMMIT but before CLI receipt. Runnable intent lives in SQL, so there is no broker/relay interval. | Future remote transport, if introduced, would have its own delivery obligations. |
 | OPS-C03 — Execution and fencing | Partial. SQL lease and renewal; live stale Broadcast and external acquisition reject at link/seal and result, including a physical custody negative control. Discovery commits checkpoint and observations together. | Complete authority proof under connection partitions, very long sessions, and every custody/recovery boundary. |
 | OPS-C04 — Lifecycle and history | Partial. Attempts, interrupted takeover, accepted results, retry delay, Needs Attention and blocked Discovery dependency visible in SQL/CLI. Graceful drain of a real active Attempt verified. | Durable Worker identity and process observations, general lifecycle/reason classifications. |
@@ -45,11 +45,11 @@ implementation or independent proof.
 | OPS-C07 — Retry and dependency | Partial. Finite jittered backoff, retained checkpoints and same-Assignment manual retry for typed external errors. | Across-provider cooldown/Retry-After, blocked/recoverable host error classes and retry policy for coherent partial preservation. |
 | OPS-C08 — Resources | Partial. Per-Run acquisition width, bounded frames/staging; the opt-in cgroup profile verifies per-plugin placement, independent process/task pressure and aggregate admission without retry debit. | Whole-worker fleet budget, storage/I/O/network, measured host reserve, protected capacity and elasticity. API v0.19.1 has optional Item-level size, no general per-Asset pre-acquisition allocation evidence. |
 | OPS-C09 — Observability | Partial. Individual status exposes durable Work key, phase, dependency, failure and delayed retry. | Deployment queue/actual Worker counts, live resource/byte progress and historical client views. |
-| OPS-C10 — Upgrade compatibility | Partial. Versioned JSON Demand identity; no broker serialization. | Explicit replay/upgrade check against a preceding Rust release and imported old PHP obligations; no generic opaque plugin-token upgrade. |
+| OPS-C10 — Upgrade compatibility | Partial. Versioned JSON Demand identity; a real prior Rust binary's pending fixity Demand migrated and executed unchanged. | Wider payload/continuation matrix and imported old PHP obligations; no generic opaque plugin-token upgrade. |
 
 | Probe | Status and exact remaining proof |
 |---|---|
-| OPS-PSC01 | Distinct modes and overlapping promotion/claim verified in production Discovery; changed watermark/follow-up not verified. |
+| OPS-PSC01 | Distinct modes and overlapping promotion/claim verified in Discovery; changed watermark/follow-up verified for fixity. Same-mode Discovery change signals and scheduling remain open. |
 | OPS-PSC02 | Independent concurrent execution and 10,000 Items verified; 80,000 pending Jobs and bounded real worker/process load not verified. |
 | OPS-PSC03 | Separate remote broker/relay superseded by SQL. Rejected and interrupted admission and lost receipt independently verified. |
 | OPS-PSC04 | Live stale external custody and Broadcast link verified; all authority boundaries and process partitions remain partial. |
@@ -59,7 +59,7 @@ implementation or independent proof.
 | OPS-PSC08 | Same-Assignment exhaustion and manual retry verified for Discovery; full failed-to-healthy provider acquisition→physical bytes still open. |
 | OPS-PSC09 | Queued promotion is verified without broker replacement; sustained background fairness remains pending. |
 | OPS-PSC10 | Pending real constrained host reserve and elastic whole-process measurements. |
-| OPS-PSC11 | Pending upgrade over old payloads or explicit translation without loss. |
+| OPS-PSC11 | Real pre-change fixity Demand survives the migration and keeps its Assignment; other payload families and bulk upgrade remain open. |
 | OPS-PSC12 | Verified process death before result acceptance for Filesystem acquisition and after Broadcast link; independent bytes, exact versions and retained inodes checked on replay. |
 
 Reconciled `PSC-OPS-01`–`10` additionally require: due fixity and Discovery

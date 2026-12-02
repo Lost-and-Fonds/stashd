@@ -47,10 +47,60 @@ pub(crate) async fn admit_saved(
     priority: Priority,
     predecessor: Option<&str>,
 ) -> laravel::Result<String> {
-    let observation = format!("{:x}", Sha256::digest(input.as_bytes()));
+    let assignment = admit_assignment(tx, job_type, work_key, priority, predecessor).await?;
+    save_demand(tx, &assignment, input).await?;
+    Ok(assignment)
+}
+
+/// Coalesce a department's ordered observation while retaining immutable Demands.
+pub(crate) async fn admit_ordered(
+    tx: &mut AnyTransaction<'_>,
+    job_type: &str,
+    work_key: &WorkKey,
+    input: &impl Serialize,
+    priority: Priority,
+    watermark: Option<u32>,
+) -> laravel::Result<String> {
+    let assignment = admit_assignment(tx, job_type, work_key, priority, None).await?;
+    let (observed, existing, cancelling) = query!(
+        tx,
+        "SELECT observed_watermark, EXISTS (
+             SELECT 1 FROM demands WHERE assignment_id=a.id
+         ), cancel_requested_at IS NOT NULL FROM assignments a WHERE id={assignment}::text::uuid"
+    )
+    .select_one_as::<(Option<i64>, bool, bool)>()
+    .await?
+    .ok_or_else(|| Error::msg("Assignment not found"))?;
+    if cancelling {
+        return Err(Error::msg("Assignment cancellation is in progress"));
+    }
+    let watermark = watermark.map(i64::from);
+    if !existing {
+        save_demand(tx, &assignment, &serde_json::to_string(input)?).await?;
+    }
+    if watermark > observed {
+        let follow_up = existing.then(|| serde_json::to_string(input)).transpose()?;
+        query!(
+            tx,
+            "UPDATE assignments SET observed_watermark={watermark}, follow_up={follow_up}::text::json
+             WHERE id={assignment}::text::uuid"
+        )
+        .update()
+        .await?;
+    }
+    Ok(assignment)
+}
+
+async fn admit_assignment(
+    tx: &mut AnyTransaction<'_>,
+    job_type: &str,
+    work_key: &WorkKey,
+    priority: Priority,
+    predecessor: Option<&str>,
+) -> laravel::Result<String> {
     let work_key = &work_key.0;
     let priority = priority as i16;
-    let assignment = query!(
+    query!(
         tx,
         "INSERT INTO assignments (job_type, work_key, priority, predecessor)
          VALUES ({job_type}, {work_key}, {priority}, {predecessor}::text::uuid)
@@ -60,7 +110,15 @@ pub(crate) async fn admit_saved(
     )
     .scalar::<String>()
     .await?
-    .ok_or_else(|| Error::msg("Admission did not return an Assignment"))?;
+    .ok_or_else(|| Error::msg("Admission did not return an Assignment"))
+}
+
+async fn save_demand(
+    tx: &mut AnyTransaction<'_>,
+    assignment: &str,
+    input: &str,
+) -> laravel::Result<()> {
+    let observation = format!("{:x}", Sha256::digest(input.as_bytes()));
     let demand = query!(
         tx,
         "INSERT INTO demands (assignment_id, observation, input)
@@ -74,7 +132,7 @@ pub(crate) async fn admit_saved(
     if demand.is_none() {
         return Err(Error::msg("Observation already identifies different input"));
     }
-    Ok(assignment)
+    Ok(())
 }
 
 pub(crate) async fn promote(
@@ -222,18 +280,21 @@ pub(crate) async fn wait_for_revocation(attempt: &Attempt) -> laravel::Result<()
 
 /// Lock in the same order as claim and admission. Keep the transaction short.
 async fn lock_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> laravel::Result<bool> {
-    let cancelling = lock_assignment(tx, &attempt.assignment).await?;
+    let (cancelling, _) = lock_assignment(tx, &attempt.assignment).await?;
     check_authority(tx, attempt).await?;
     Ok(cancelling)
 }
 
-async fn lock_assignment(tx: &mut AnyTransaction<'_>, assignment: &str) -> laravel::Result<bool> {
+async fn lock_assignment(
+    tx: &mut AnyTransaction<'_>,
+    assignment: &str,
+) -> laravel::Result<(bool, bool)> {
     query!(
         tx,
-        "SELECT cancel_requested_at IS NOT NULL FROM assignments
+        "SELECT cancel_requested_at IS NOT NULL, follow_up IS NOT NULL FROM assignments
          WHERE id = {assignment}::text::uuid FOR NO KEY UPDATE"
     )
-    .scalar::<bool>()
+    .select_one_as::<(bool, bool)>()
     .await?
     .ok_or_else(|| Error::msg("Assignment not found"))
 }
@@ -297,6 +358,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 pub enum Outcome<T> {
     Succeeded(T),
+    VerifiedThrough(T, u32),
     Failed(String),
     Retryable(String),
     Deferred,
@@ -306,8 +368,12 @@ pub enum Outcome<T> {
 /// Publish the result and the closing fence together. An expired Attempt
 /// cannot mark even its own Demand failed, nor can it acknowledge a retry.
 pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> laravel::Result<()> {
+    let covered = match &outcome {
+        Outcome::VerifiedThrough(_, watermark) => Some(i64::from(*watermark)),
+        _ => None,
+    };
     let (state, result, failure_kind, failure) = match outcome {
-        Outcome::Succeeded(result) => (
+        Outcome::Succeeded(result) | Outcome::VerifiedThrough(result, _) => (
             "succeeded",
             Some(serde_json::to_string(&result)?),
             None,
@@ -322,7 +388,7 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
     let assignment = &attempt.assignment;
     let id = &attempt.id;
     db::transaction(async |tx| {
-        let cancelling = lock_assignment(tx, assignment).await?;
+        let (cancelling, has_follow_up) = lock_assignment(tx, assignment).await?;
         if !cancelling {
             check_authority(tx, attempt).await?;
         }
@@ -363,6 +429,18 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
             )
             .update()
             .await?;
+            if has_follow_up {
+                let follow_up = query!(
+                    tx,
+                    "UPDATE assignments SET follow_up=NULL
+                     WHERE id={assignment}::text::uuid
+                     RETURNING CASE WHEN {covered}::bigint IS NULL OR observed_watermark > {covered}
+                                    THEN old.follow_up::text END"
+                ).scalar::<Option<String>>().await?.flatten();
+                if let Some(follow_up) = follow_up {
+                    save_demand(tx, assignment, &follow_up).await?;
+                }
+            }
             query!(
                 tx,
                 "WITH remaining AS (
@@ -459,7 +537,8 @@ pub(crate) async fn cancel(
     abandon: impl AsyncFnOnce(&mut AnyTransaction<'_>, &str) -> laravel::Result<()>,
 ) -> laravel::Result<()> {
     db::transaction(async |tx| {
-        if lock_assignment(tx, assignment).await? {
+        let (cancelling, _) = lock_assignment(tx, assignment).await?;
+        if cancelling {
             return Ok(());
         }
         let (kind, in_flight) = query!(
@@ -490,7 +569,7 @@ async fn settle_cancellation(tx: &mut AnyTransaction<'_>, assignment: &str) -> l
     .await?;
     query!(
         tx,
-        "UPDATE assignments SET ended_at=statement_timestamp(), cancelled_at=statement_timestamp()
+            "UPDATE assignments SET ended_at=statement_timestamp(), cancelled_at=statement_timestamp(), follow_up=NULL
          WHERE id={assignment}::text::uuid"
     )
     .update()
@@ -501,7 +580,8 @@ async fn settle_cancellation(tx: &mut AnyTransaction<'_>, assignment: &str) -> l
 pub(crate) async fn retry(assignment: &str) -> laravel::Result<()> {
     let retry_limit = RETRY_FAILURE_LIMIT;
     db::transaction(async |tx| {
-        if lock_assignment(tx, assignment).await? {
+        let (cancelling, _) = lock_assignment(tx, assignment).await?;
+        if cancelling {
             return Err(Error::msg("Assignment cancellation is already requested"));
         }
         let changed = query!(
