@@ -5,20 +5,20 @@ use std::time::Duration;
 use laravel::{Error, Result};
 use rustix::fs::Mode;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::storage::{Install, Storage, boottime, directory, install, names, read_record};
+use super::storage::{Install, Storage, boottime, directory, entries, install, names, read_record};
 use super::{
-    Accepted, Binding, Component, Continuation, Grant, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, Settlement,
-    publication_boundary,
+    Accepted, AttemptKey, Binding, Component, Continuation, Failure, FailureKind, Grant,
+    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, PreparationId, ReceiptId, ScopeFacts, ScopeId,
+    Settlement, deadline, failure, publication_boundary,
 };
 
 const FORMAT: u8 = 1;
-// shortcut: bounded eager replay, add compaction before admitting longer histories.
+// shortcut: bounded eager replay; measure before increasing these limits.
 const MAX_SCOPES: usize = 512;
 const MAX_RECORDS: u64 = 4096;
-const MAX_PREPARATIONS: usize = 8192;
+const COLLECTION_BATCH: usize = 128;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -38,6 +38,9 @@ pub(super) enum Event {
     Cancel {
         expected_epoch: u64,
     },
+    Stop {
+        binding: Binding,
+    },
     Accept {
         accepted: Box<Accepted>,
     },
@@ -52,8 +55,8 @@ pub(super) enum Event {
 struct Record {
     format: u8,
     vault: String,
-    scope: Uuid,
-    writer: Uuid,
+    scope: ScopeId,
+    writer: IncarnationId,
     sequence: u64,
     previous: Option<String>,
     event: Event,
@@ -67,7 +70,7 @@ impl Event {
             | Self::Revoke { grant }
             | Self::Settle { grant, .. } => Some(*grant),
             Self::Accept { accepted } => Some(accepted.prepared.request.grant),
-            Self::Cancel { .. } => None,
+            Self::Cancel { .. } | Self::Stop { .. } => None,
         }
     }
 }
@@ -86,22 +89,24 @@ struct Incarnation {
     vault: String,
     host: String,
     durability: String,
-    id: Uuid,
+    id: IncarnationId,
 }
 
 pub(super) struct Scope {
     directory: File,
-    id: Uuid,
+    id: ScopeId,
     sha512: Option<String>,
     pub(super) sequence: u64,
     pub(super) binding: Option<Binding>,
     pub(super) epoch: u64,
     pub(super) active: Option<Grant>,
     pub(super) revoked: Option<Grant>,
-    pub(super) attempts: BTreeSet<Uuid>,
+    pub(super) attempts: BTreeSet<AttemptKey>,
+    latest_attempt: Option<AttemptKey>,
     pub(super) initial_lease_ms: u64,
     deadline: Option<Duration>,
     pub(super) cancelled: bool,
+    pub(super) stopped: bool,
     pub(super) accepted: BTreeMap<Component, Accepted>,
     watermark: u64,
     continuation: Option<String>,
@@ -109,7 +114,7 @@ pub(super) struct Scope {
 }
 
 impl Scope {
-    fn empty(id: Uuid, directory: File) -> Self {
+    fn empty(id: ScopeId, directory: File) -> Self {
         Self {
             directory,
             id,
@@ -120,9 +125,11 @@ impl Scope {
             active: None,
             revoked: None,
             attempts: BTreeSet::new(),
+            latest_attempt: None,
             initial_lease_ms: 0,
             deadline: None,
             cancelled: false,
+            stopped: false,
             accepted: BTreeMap::new(),
             watermark: 0,
             continuation: None,
@@ -130,7 +137,7 @@ impl Scope {
         }
     }
 
-    pub(super) fn live(&self, incarnation: Uuid) -> Option<Grant> {
+    pub(super) fn live(&self, incarnation: IncarnationId) -> Option<Grant> {
         self.active.filter(|grant| {
             grant.incarnation == incarnation && self.deadline.is_some_and(|time| time > boottime())
         })
@@ -138,29 +145,46 @@ impl Scope {
 
     pub(super) fn require_open(&self) -> Result<()> {
         if self.settlement.is_some() {
-            return Err(Error::msg("Custody scope is settled"));
+            return Err(failure(FailureKind::Settled, "Custody scope is settled"));
+        }
+        if self.stopped {
+            return Err(failure(FailureKind::Cancelled, "Custody scope is stopped"));
         }
         Ok(())
     }
 
-    pub(super) fn require_live(&self, incarnation: Uuid, grant: Grant) -> Result<()> {
+    pub(super) fn require_live(&self, incarnation: IncarnationId, grant: Grant) -> Result<()> {
         self.require_open()?;
         if self.cancelled {
-            return Err(Error::msg("Custody grant is cancelled"));
+            return Err(failure(
+                FailureKind::Cancelled,
+                "Custody grant is cancelled",
+            ));
         }
         if self.live(incarnation) != Some(grant) {
-            return Err(Error::msg("Stale custody authority"));
+            return Err(failure(
+                FailureKind::StaleAuthority,
+                "Stale custody authority",
+            ));
         }
         Ok(())
     }
 
-    pub(super) fn inspect(&self, incarnation: Uuid) -> Value {
-        json!({
-            "epoch":self.epoch, "sequence":self.sequence, "binding":self.binding,
-            "live_grant":self.live(incarnation), "last_active_grant":self.active, "cancelled":self.cancelled,
-            "accepted":self.accepted.len(), "watermark":self.watermark, "continuation":self.continuation,
-            "settlement":self.settlement.as_ref().map(|(_, outcome)| outcome)
-        })
+    pub(super) fn inspect(&self, incarnation: IncarnationId) -> ScopeFacts {
+        ScopeFacts {
+            epoch: self.epoch,
+            sequence: self.sequence,
+            binding: self.binding.clone(),
+            live_grant: self.live(incarnation),
+            last_active_grant: self.active,
+            latest_attempt: self.latest_attempt,
+            cancelled: self.cancelled,
+            stopped: self.stopped,
+            accepted: self.accepted.len(),
+            watermark: self.watermark,
+            continuation: self.continuation.clone(),
+            settlement: self.settlement.as_ref().map(|(_, outcome)| outcome.clone()),
+        }
     }
 
     fn require_recorded_grant(&self, grant: Grant) -> Result<()> {
@@ -181,17 +205,19 @@ impl Scope {
                 binding.validate()?;
                 if self.epoch.checked_add(1) != Some(grant.epoch)
                     || self.attempts.contains(&grant.attempt)
-                    || grant.attempt.is_nil()
+                    || grant.attempt.0.is_nil()
                     || grant.token.is_nil()
                     || self.binding.as_ref().is_some_and(|prior| prior != binding)
                     || grant.maximum_bytes > MAXIMUM_BYTES
                     || !(1..=MAXIMUM_LEASE_MS).contains(lease_ms)
                 {
-                    return Err(Error::msg(
+                    return Err(failure(
+                        FailureKind::Conflict,
                         "Conflicting custody activation binding or epoch",
                     ));
                 }
                 self.attempts.insert(grant.attempt);
+                self.latest_attempt = Some(grant.attempt);
                 self.binding = Some(binding.clone());
                 self.epoch = grant.epoch;
                 self.active = Some(*grant);
@@ -219,6 +245,23 @@ impl Scope {
                 self.cancelled = true;
                 self.active = None;
             }
+            Event::Stop { binding } => {
+                binding.validate()?;
+                if self
+                    .binding
+                    .as_ref()
+                    .is_some_and(|current| current != binding)
+                {
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Custody cancellation binding differs",
+                    ));
+                }
+                self.binding = Some(binding.clone());
+                self.stopped = true;
+                self.cancelled = true;
+                self.active = None;
+            }
             Event::Accept { accepted } => {
                 let request = &accepted.prepared.request;
                 self.require_recorded_grant(request.grant)?;
@@ -229,7 +272,8 @@ impl Scope {
                     || receipt.sequence != sequence
                     || receipt.evidence != accepted.prepared.evidence
                     || receipt.key != request.key
-                    || receipt.id != Uuid::new_v5(&self.id, &serde_json::to_vec(&request.key)?)
+                    || receipt.id
+                        != ReceiptId(Uuid::new_v5(&self.id.0, &serde_json::to_vec(&request.key)?))
                     || self.accepted.contains_key(&request.key)
                 {
                     return Err(Error::msg("Contradictory custody acceptance"));
@@ -247,7 +291,10 @@ impl Scope {
                 self.require_recorded_grant(*grant)?;
                 settlement.outcome.validate()?;
                 if settlement.watermark != self.watermark {
-                    return Err(Error::msg("Custody settlement watermark differs"));
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Custody settlement watermark differs",
+                    ));
                 }
                 self.settlement = Some((*grant, settlement.clone()));
                 self.continuation = None;
@@ -257,7 +304,7 @@ impl Scope {
         Ok(())
     }
 
-    fn recover(storage: &Storage, id: Uuid, directory: File, has_head: bool) -> Result<Self> {
+    fn recover(storage: &Storage, id: ScopeId, directory: File, has_head: bool) -> Result<Self> {
         let mut scope = Self::empty(id, directory);
         let entries = names(&scope.directory, MAX_RECORDS as usize + 64)?;
         let saved_head: Option<Head> = if has_head {
@@ -288,7 +335,7 @@ impl Scope {
             if record.format != FORMAT
                 || record.vault != storage.profile.vault()
                 || record.scope != id
-                || record.writer.is_nil()
+                || record.writer.0.is_nil()
                 || record
                     .event
                     .grant()
@@ -347,7 +394,7 @@ fn record_name(sequence: u64) -> String {
     format!("{sequence:020}.json")
 }
 
-fn head_name(id: Uuid) -> String {
+fn head_name(id: ScopeId) -> String {
     format!("{id}.head.json")
 }
 
@@ -360,13 +407,35 @@ pub(super) fn canonical_id(name: &str) -> Result<Uuid> {
 }
 
 pub(super) struct Journal {
-    pub(super) incarnation: Uuid,
-    pub(super) quarantined: BTreeMap<Uuid, String>,
+    pub(super) incarnation: IncarnationId,
+    pub(super) quarantined: BTreeMap<ScopeId, Failure>,
     pub(super) uncertain: bool,
-    scopes: BTreeMap<Uuid, Scope>,
+    scopes: BTreeMap<ScopeId, Scope>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Recovery {
+    scopes: usize,
+    records: u64,
+    payload_bytes: u64,
+    milliseconds: u128,
 }
 
 impl Journal {
+    pub(super) fn recovery(&self, elapsed: Duration) -> Recovery {
+        Recovery {
+            scopes: self.scopes.len(),
+            records: self.scopes.values().map(|scope| scope.sequence).sum(),
+            payload_bytes: self
+                .scopes
+                .values()
+                .flat_map(|scope| scope.accepted.values())
+                .map(|accepted| accepted.receipt.evidence.size)
+                .sum(),
+            milliseconds: elapsed.as_millis(),
+        }
+    }
+
     pub(super) fn recover(storage: &Storage, capability: &str) -> Result<Self> {
         let entries = names(&storage.scopes, 2 * MAX_SCOPES + 64)?;
         if names(&storage.root, 64)?
@@ -387,7 +456,7 @@ impl Journal {
             return Err(Error::msg("Custody journal lacks its writer identity"));
         }
         let mut journal = Self {
-            incarnation: Uuid::new_v4(),
+            incarnation: IncarnationId(Uuid::new_v4()),
             quarantined: BTreeMap::new(),
             uncertain: false,
             scopes: BTreeMap::new(),
@@ -398,9 +467,9 @@ impl Journal {
                 continue;
             }
             if let Some(scope) = name.strip_suffix(".head.json") {
-                scopes.insert(canonical_id(scope)?, true);
+                scopes.insert(ScopeId(canonical_id(scope)?), true);
             } else {
-                scopes.entry(canonical_id(&name)?).or_insert(false);
+                scopes.entry(ScopeId(canonical_id(&name)?)).or_insert(false);
             }
         }
         if scopes.len() > MAX_SCOPES {
@@ -414,7 +483,13 @@ impl Journal {
                     journal.scopes.insert(id, scope);
                 }
                 Err(error) => {
-                    journal.quarantined.insert(id, error.to_string());
+                    journal.quarantined.insert(
+                        id,
+                        Failure {
+                            kind: FailureKind::Integrity,
+                            detail: error.to_string(),
+                        },
+                    );
                 }
             }
         }
@@ -437,41 +512,54 @@ impl Journal {
 
     pub(super) fn require_healthy(&self) -> Result<()> {
         if self.uncertain {
-            return Err(Error::msg(
+            return Err(failure(
+                FailureKind::Uncertain,
                 "Custody outcome uncertain; restart and reconcile before further operations",
             ));
         }
         Ok(())
     }
 
-    fn check_scope(&self, id: Uuid) -> Result<()> {
-        if id.is_nil() {
-            return Err(Error::msg("Missing custody scope identity"));
+    fn check_scope(&self, id: ScopeId) -> Result<()> {
+        if id.0.is_nil() {
+            return Err(failure(
+                FailureKind::Invalid,
+                "Missing custody scope identity",
+            ));
         }
         if let Some(reason) = self.quarantined.get(&id) {
-            return Err(Error::msg(format!("Custody scope quarantined: {reason}")));
+            return Err(failure(
+                FailureKind::Integrity,
+                format!("Custody scope quarantined: {reason}"),
+            ));
         }
         Ok(())
     }
 
-    pub(super) fn scope(&self, id: Uuid) -> Result<&Scope> {
+    pub(super) fn scope(&self, id: ScopeId) -> Result<&Scope> {
         self.check_scope(id)?;
         self.scopes
             .get(&id)
-            .ok_or_else(|| Error::msg("Unknown custody scope"))
+            .ok_or_else(|| failure(FailureKind::UnknownScope, "Unknown custody scope"))
     }
 
-    pub(super) fn open_scope(&mut self, storage: &Storage, id: Uuid) -> Result<&Scope> {
+    pub(super) fn open_scope(&mut self, storage: &Storage, id: ScopeId) -> Result<&Scope> {
         self.check_scope(id)?;
         if !self.scopes.contains_key(&id) {
             if self.scopes.len() + self.quarantined.len() >= MAX_SCOPES {
-                return Err(Error::msg("Custody scope limit exceeded"));
+                return Err(failure(
+                    FailureKind::Capacity,
+                    "Custody scope limit exceeded",
+                ));
             }
             let name = id.to_string();
             rustix::fs::mkdirat(&storage.scopes, name.as_str(), Mode::RWXU)?;
             if let Err(error) = storage.scopes.sync_all() {
                 self.uncertain = true;
-                return Err(error.into());
+                return Err(failure(
+                    FailureKind::Uncertain,
+                    format!("Custody scope creation uncertain: {error}"),
+                ));
             }
             let dir = directory(&storage.scopes, &name, false, true)?;
             self.scopes.insert(id, Scope::empty(id, dir));
@@ -479,17 +567,24 @@ impl Journal {
         self.scope(id)
     }
 
-    pub(super) fn commit(
-        &mut self,
-        storage: &Storage,
-        id: Uuid,
-        event: Event,
-        deadline: Option<Duration>,
-    ) -> Result<()> {
-        let scope = self.scopes.get_mut(&id).expect("checked custody scope");
+    pub(super) fn commit(&mut self, storage: &Storage, id: ScopeId, event: Event) -> Result<()> {
+        self.check_scope(id)?;
+        let scope = self
+            .scopes
+            .get_mut(&id)
+            .ok_or_else(|| failure(FailureKind::UnknownScope, "Unknown custody scope"))?;
+        let lease = match &event {
+            Event::Activate { lease_ms, .. } | Event::Renew { lease_ms, .. } => {
+                Some(deadline(*lease_ms)?)
+            }
+            _ => None,
+        };
         let sequence = scope.sequence + 1;
         if sequence > MAX_RECORDS {
-            return Err(Error::msg("Custody decision limit exceeded"));
+            return Err(failure(
+                FailureKind::Capacity,
+                "Custody decision limit exceeded",
+            ));
         }
         // Apply only in memory first. If either persistence barrier fails, no
         // reader or mutator may use this in-memory state ahead of recovery.
@@ -517,16 +612,17 @@ impl Journal {
             Ok(hash) => {
                 scope.sequence = sequence;
                 scope.sha512 = Some(hash);
-                if deadline.is_some() {
-                    scope.deadline = deadline;
+                if let Some(lease) = lease {
+                    scope.deadline = Some(lease);
                 }
                 Ok(())
             }
             Err(error) => {
                 self.uncertain = true;
-                Err(Error::msg(format!(
-                    "Custody outcome uncertain; restart and reconcile: {error}"
-                )))
+                Err(failure(
+                    FailureKind::Uncertain,
+                    format!("Custody outcome uncertain; restart and reconcile: {error}"),
+                ))
             }
         }
     }
@@ -534,7 +630,8 @@ impl Journal {
     pub(super) fn cleanup(&self) -> Result<Cleanup> {
         self.require_healthy()?;
         if !self.quarantined.is_empty() {
-            return Err(Error::msg(
+            return Err(failure(
+                FailureKind::Integrity,
                 "Custody cleanup requires every accepted prefix to be known",
             ));
         }
@@ -553,8 +650,8 @@ impl Journal {
 }
 
 pub(super) struct Cleanup {
-    retained: BTreeSet<Uuid>,
-    grants: BTreeMap<Uuid, Option<Grant>>,
+    retained: BTreeSet<PreparationId>,
+    grants: BTreeMap<ScopeId, Option<Grant>>,
 }
 
 impl Cleanup {
@@ -562,17 +659,24 @@ impl Cleanup {
     // No later decision can take custody of any payload while we collect.
     pub(super) fn collect(self, storage: &Storage) -> Result<usize> {
         let mut removable = Vec::new();
-        for name in names(&storage.prepared, MAX_PREPARATIONS)? {
+        for name in entries(&storage.prepared)? {
+            if removable.len() == COLLECTION_BATCH {
+                break;
+            }
+            let name = name?;
             if let Some(suffix) = name
                 .strip_prefix(".partial-")
                 .or_else(|| name.strip_prefix(".discard-"))
             {
-                if !self.retained.contains(&canonical_id(suffix)?) {
+                if !self
+                    .retained
+                    .contains(&PreparationId(canonical_id(suffix)?))
+                {
                     removable.push(name);
                 }
                 continue;
             }
-            let id = canonical_id(&name)?;
+            let id = PreparationId(canonical_id(&name)?);
             if self.retained.contains(&id) {
                 continue;
             }

@@ -1,13 +1,14 @@
 mod journal;
 mod storage;
 
+use std::fmt;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use laravel::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -22,20 +23,73 @@ use storage::{RECORD_LIMIT, Storage};
 const MAXIMUM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAXIMUM_LEASE_MS: u64 = 300_000;
 const CONNECTIONS: usize = 8;
+const DATA_CONNECTIONS: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+macro_rules! custody_id {
+    ($($type:ident),+ $(,)?) => {$(
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+        #[serde(transparent)]
+        pub(crate) struct $type(pub(crate) Uuid);
+
+        impl fmt::Display for $type {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt(f) }
+        }
+    )+};
+}
+
+custody_id!(ScopeId, PreparationId, AttemptKey, IncarnationId, ReceiptId);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum FailureKind {
+    Invalid,
+    Busy,
+    Capacity,
+    UnknownScope,
+    StaleAuthority,
+    Cancelled,
+    Settled,
+    Conflict,
+    Integrity,
+    Uncertain,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Failure {
+    pub kind: FailureKind,
+    detail: String,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+fn failure(kind: FailureKind, detail: impl Into<String>) -> Error {
+    Failure {
+        kind,
+        detail: detail.into(),
+    }
+    .into()
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Binding {
-    item: String,
-    producer: String,
-    source: String,
+pub(crate) struct Binding {
+    pub item: String,
+    pub producer: String,
+    pub source: String,
 }
 
 impl Binding {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         text(&self.item, 512)?;
-        super::item_id(&self.item)?;
+        super::item_id(&self.item).map_err(|e| failure(FailureKind::Invalid, e.to_string()))?;
         text(&self.producer, 512)?;
         text(&self.source, 512)
     }
@@ -43,19 +97,19 @@ impl Binding {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Grant {
-    attempt: Uuid,
-    incarnation: Uuid,
+pub(crate) struct Grant {
+    pub attempt: AttemptKey,
+    incarnation: IncarnationId,
     token: Uuid,
-    epoch: u64,
+    pub epoch: u64,
     maximum_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Component {
-    asset: String,
-    component: String,
+pub(crate) struct Component {
+    pub asset: String,
+    pub component: String,
 }
 
 impl Component {
@@ -69,7 +123,10 @@ impl Component {
                             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
                 })
             {
-                return Err(Error::msg("Invalid custody component key"));
+                return Err(failure(
+                    FailureKind::Invalid,
+                    "Invalid custody component key",
+                ));
             }
         }
         Ok(())
@@ -78,10 +135,10 @@ impl Component {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Preparation {
-    scope: Uuid,
-    grant: Grant,
-    key: Component,
+pub(crate) struct Preparation {
+    pub scope: ScopeId,
+    pub grant: Grant,
+    pub key: Component,
 }
 
 impl Preparation {
@@ -89,11 +146,14 @@ impl Preparation {
         self.key.validate()?;
         if self.grant.epoch == 0
             || self.grant.maximum_bytes > MAXIMUM_BYTES
-            || self.grant.attempt.is_nil()
-            || self.grant.incarnation.is_nil()
+            || self.grant.attempt.0.is_nil()
+            || self.grant.incarnation.0.is_nil()
             || self.grant.token.is_nil()
         {
-            return Err(Error::msg("Invalid custody preparation grant"));
+            return Err(failure(
+                FailureKind::Invalid,
+                "Invalid custody preparation grant",
+            ));
         }
         Ok(())
     }
@@ -101,15 +161,15 @@ impl Preparation {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Prepared {
-    id: Uuid,
+pub(crate) struct Prepared {
+    pub id: PreparationId,
     request: Preparation,
     evidence: Evidence,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Continuation {
+pub(crate) enum Continuation {
     Keep,
     Set(String),
     Clear,
@@ -126,7 +186,7 @@ impl Continuation {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Outcome {
+pub(crate) enum Outcome {
     Complete,
     Partial(String),
     Indeterminate(String),
@@ -143,11 +203,11 @@ impl Outcome {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt {
-    id: Uuid,
+pub(crate) struct Receipt {
+    id: ReceiptId,
     key: Component,
     evidence: Evidence,
-    sequence: u64,
+    pub sequence: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -160,61 +220,84 @@ struct Accepted {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Settlement {
+pub(crate) struct Settlement {
     watermark: u64,
     outcome: Outcome,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ScopeFacts {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub binding: Option<Binding>,
+    pub live_grant: Option<Grant>,
+    last_active_grant: Option<Grant>,
+    pub latest_attempt: Option<AttemptKey>,
+    pub cancelled: bool,
+    pub stopped: bool,
+    pub accepted: usize,
+    pub watermark: u64,
+    continuation: Option<String>,
+    pub settlement: Option<Settlement>,
+}
+
 fn text(value: &str, maximum: usize) -> Result<()> {
     if value.is_empty() || value.len() > maximum {
-        return Err(Error::msg("Empty or over-limit custody value"));
+        return Err(failure(
+            FailureKind::Invalid,
+            "Empty or over-limit custody value",
+        ));
     }
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
-enum Request {
+pub(crate) enum Request {
     Status,
     Inspect {
-        scope: Uuid,
+        scope: ScopeId,
     },
     Receipt {
-        scope: Uuid,
+        scope: ScopeId,
         key: Component,
     },
     Activate {
-        scope: Uuid,
+        scope: ScopeId,
         binding: Binding,
-        attempt: Uuid,
+        attempt: AttemptKey,
         expected_epoch: u64,
         lease_ms: u64,
         maximum_bytes: u64,
     },
     Renew {
-        scope: Uuid,
+        scope: ScopeId,
         grant: Grant,
         lease_ms: u64,
     },
     Revoke {
-        scope: Uuid,
+        scope: ScopeId,
         grant: Grant,
     },
     Cancel {
-        scope: Uuid,
+        scope: ScopeId,
         expected_epoch: u64,
     },
+    Stop {
+        scope: ScopeId,
+        binding: Binding,
+    },
     Accept {
-        scope: Uuid,
+        scope: ScopeId,
         grant: Grant,
-        prepared: Uuid,
+        prepared: PreparationId,
         continuation: Continuation,
     },
     Prepare {
         preparation: Preparation,
     },
     Settle {
-        scope: Uuid,
+        scope: ScopeId,
         grant: Grant,
         watermark: u64,
         outcome: Outcome,
@@ -222,11 +305,18 @@ enum Request {
     Collect,
 }
 
+impl Request {
+    fn data(&self) -> bool {
+        matches!(self, Self::Accept { .. } | Self::Collect)
+    }
+}
+
 struct Service {
     _leader: File,
     storage: Storage,
     journal: Mutex<Journal>,
     capability: &'static str,
+    recovery: journal::Recovery,
 }
 
 impl Service {
@@ -256,13 +346,14 @@ impl Service {
             return Ok(json!({
                 "profile":self.storage.profile, "incarnation":journal.incarnation,
                 "quarantined_scopes":journal.quarantined.len(), "uncertain":journal.uncertain,
-                "maximum_payload_bytes":MAXIMUM_BYTES
+                "maximum_payload_bytes":MAXIMUM_BYTES, "preparation_limits":self.storage.limits,
+                "recovery":self.recovery, "backend_probe":"passed"
             }));
         }
         journal.require_healthy()?;
         let incarnation = journal.incarnation;
         let result = match request {
-            Request::Inspect { scope } => journal.scope(scope)?.inspect(incarnation),
+            Request::Inspect { scope } => json!(journal.scope(scope)?.inspect(incarnation)),
             Request::Receipt { scope, key } => {
                 key.validate()?;
                 json!(
@@ -289,9 +380,10 @@ impl Service {
                 maximum_bytes,
             } => {
                 binding.validate()?;
-                let deadline = deadline(lease_ms)?;
-                if attempt.is_nil() || maximum_bytes > MAXIMUM_BYTES {
-                    return Err(Error::msg(
+                deadline(lease_ms)?;
+                if attempt.0.is_nil() || maximum_bytes > MAXIMUM_BYTES {
+                    return Err(failure(
+                        FailureKind::Invalid,
                         "Missing Attempt identity or custody grant exceeds byte limit",
                     ));
                 }
@@ -306,14 +398,20 @@ impl Service {
                     {
                         return Ok(json!(grant));
                     }
-                    return Err(Error::msg("Custody scope already has a live grant"));
+                    return Err(failure(
+                        FailureKind::Busy,
+                        "Custody scope already has a live grant",
+                    ));
                 }
                 if current.epoch != expected_epoch || current.attempts.contains(&attempt) {
-                    return Err(Error::msg("Stale custody activation"));
+                    return Err(failure(
+                        FailureKind::StaleAuthority,
+                        "Stale custody activation",
+                    ));
                 }
                 let epoch = expected_epoch
                     .checked_add(1)
-                    .ok_or_else(|| Error::msg("Custody epoch exhausted"))?;
+                    .ok_or_else(|| failure(FailureKind::Capacity, "Custody epoch exhausted"))?;
                 let grant = Grant {
                     attempt,
                     incarnation,
@@ -329,7 +427,6 @@ impl Service {
                         grant,
                         lease_ms,
                     },
-                    Some(deadline),
                 )?;
                 json!(grant)
             }
@@ -339,12 +436,7 @@ impl Service {
                 lease_ms,
             } => {
                 journal.scope(scope)?.require_live(incarnation, grant)?;
-                journal.commit(
-                    &self.storage,
-                    scope,
-                    Event::Renew { grant, lease_ms },
-                    Some(deadline(lease_ms)?),
-                )?;
+                journal.commit(&self.storage, scope, Event::Renew { grant, lease_ms })?;
                 Value::Null
             }
             Request::Revoke { scope, grant } => {
@@ -354,9 +446,12 @@ impl Service {
                 }
                 current.require_open()?;
                 if current.active != Some(grant) || grant.incarnation != incarnation {
-                    return Err(Error::msg("Stale custody authority"));
+                    return Err(failure(
+                        FailureKind::StaleAuthority,
+                        "Stale custody authority",
+                    ));
                 }
-                journal.commit(&self.storage, scope, Event::Revoke { grant }, None)?;
+                journal.commit(&self.storage, scope, Event::Revoke { grant })?;
                 Value::Null
             }
             Request::Cancel {
@@ -365,12 +460,33 @@ impl Service {
             } => {
                 let current = journal.scope(scope)?;
                 if current.epoch != expected_epoch {
-                    return Err(Error::msg("Stale custody cancellation"));
+                    return Err(failure(
+                        FailureKind::StaleAuthority,
+                        "Stale custody cancellation",
+                    ));
                 }
                 if !current.cancelled {
-                    journal.commit(&self.storage, scope, Event::Cancel { expected_epoch }, None)?;
+                    journal.commit(&self.storage, scope, Event::Cancel { expected_epoch })?;
                 }
                 Value::Null
+            }
+            Request::Stop { scope, binding } => {
+                binding.validate()?;
+                let current = journal.open_scope(&self.storage, scope)?;
+                if current
+                    .binding
+                    .as_ref()
+                    .is_some_and(|current| *current != binding)
+                {
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Custody cancellation binding differs",
+                    ));
+                }
+                if !current.stopped && current.settlement.is_none() {
+                    journal.commit(&self.storage, scope, Event::Stop { binding })?;
+                }
+                json!(journal.scope(scope)?.inspect(incarnation))
             }
             Request::Settle {
                 scope,
@@ -385,7 +501,10 @@ impl Service {
                     if *recorded_grant == grant && *recorded == settlement {
                         return Ok(json!(recorded));
                     }
-                    return Err(Error::msg("Custody settlement conflicts"));
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Custody settlement conflicts",
+                    ));
                 }
                 current.require_live(incarnation, grant)?;
                 journal.commit(
@@ -395,7 +514,6 @@ impl Service {
                         grant,
                         settlement: settlement.clone(),
                     },
-                    None,
                 )?;
                 json!(settlement)
             }
@@ -406,9 +524,9 @@ impl Service {
 
     fn accept(
         &self,
-        scope: Uuid,
+        scope: ScopeId,
         grant: Grant,
-        id: Uuid,
+        id: PreparationId,
         continuation: Continuation,
     ) -> Result<Value> {
         continuation.validate()?;
@@ -419,16 +537,26 @@ impl Service {
                 .scope(scope)?
                 .require_live(journal.incarnation, grant)?;
         }
-        let _keep_prepared = self.storage.preparation_lock(false)?;
-        let (_, header) = self.storage.prepared_record(id)?;
+        let _keep_prepared = self.storage.read_preparations()?;
+        let (_, header) = self
+            .storage
+            .prepared_record(id)
+            .map_err(|error| failure(FailureKind::Integrity, error.to_string()))?;
         if header.request.scope != scope || header.request.grant != grant {
-            return Err(Error::msg(
+            return Err(failure(
+                FailureKind::Conflict,
                 "Prepared payload belongs to a different custody grant",
             ));
         }
-        let prepared = self.storage.verify_prepared(id)?;
+        let prepared = self
+            .storage
+            .verify_prepared(id)
+            .map_err(|error| failure(FailureKind::Integrity, error.to_string()))?;
         if prepared != header {
-            return Err(Error::msg("Prepared payload changed during verification"));
+            return Err(failure(
+                FailureKind::Integrity,
+                "Prepared payload changed during verification",
+            ));
         }
         #[cfg(feature = "custody-fault-injection")]
         verification_gate()?;
@@ -441,12 +569,13 @@ impl Service {
             if saved.prepared == prepared && saved.continuation == continuation {
                 return Ok(json!(saved.receipt));
             }
-            return Err(Error::msg(
+            return Err(failure(
+                FailureKind::Conflict,
                 "Custody component already accepted a different checkpoint",
             ));
         }
         let receipt = Receipt {
-            id: Uuid::new_v5(&scope, &serde_json::to_vec(key)?),
+            id: ReceiptId(Uuid::new_v5(&scope.0, &serde_json::to_vec(key)?)),
             key: key.clone(),
             evidence: prepared.evidence.clone(),
             sequence: current.sequence + 1,
@@ -461,7 +590,6 @@ impl Service {
                     continuation,
                 }),
             },
-            None,
         )?;
         drop(journal);
         publication_boundary("custody-before-reply");
@@ -483,7 +611,10 @@ fn verification_gate() -> Result<()> {
 
 fn deadline(lease_ms: u64) -> Result<Duration> {
     if !(1..=MAXIMUM_LEASE_MS).contains(&lease_ms) {
-        return Err(Error::msg("Custody lease is outside supported limits"));
+        return Err(failure(
+            FailureKind::Invalid,
+            "Custody lease is outside supported limits",
+        ));
     }
     Ok(storage::boottime() + Duration::from_millis(lease_ms))
 }
@@ -491,36 +622,88 @@ fn deadline(lease_ms: u64) -> Result<Duration> {
 pub(crate) fn capabilities(root: &Path) -> Result<Value> {
     let vault = Vault::open(root)?;
     Ok(
-        json!({"profile":storage::profile(&vault)?, "durability":"unqualified",
+        json!({"profile":storage::profile(&vault)?, "durability":"unqualified", "backend_probe":"not-run",
               "proof_mode_available":cfg!(feature = "custody-fault-injection")}),
     )
 }
 
 pub(crate) fn prepare(root: &Path, request: &str, source: &Path) -> Result<Value> {
     let preparation: Preparation = storage::decode(request.as_bytes())?;
-    let storage = Storage::open(&Vault::open(root)?)?;
-    let setup = json!({"op":"prepare","preparation":preparation}).to_string();
-    let reply = send(&storage, &setup)?;
-    if !reply.get("ok").is_some_and(Value::is_null) {
-        return Err(Error::msg(format!("Preparation not authorised: {reply}")));
-    }
-    Ok(json!(storage.prepare(preparation, source)?))
+    Ok(json!(
+        Client::open(root, None)?.prepare(preparation, source)?
+    ))
 }
 
 pub(crate) fn request(root: &Path, command: &str) -> Result<Value> {
-    let storage = Storage::open(&Vault::open(root)?)?;
-    send(&storage, command)
+    let client = Client::open(root, None)?;
+    let message: Request = storage::decode(command.as_bytes())?;
+    send(&client.storage, message.data(), command)
 }
 
-fn send(storage: &Storage, command: &str) -> Result<Value> {
+pub(crate) struct Client {
+    storage: Storage,
+}
+
+impl Client {
+    pub(crate) fn open(root: &Path, expected_vault: Option<&str>) -> Result<Self> {
+        let vault = Vault::open(root)?;
+        if expected_vault.is_some_and(|expected| expected != vault.identity().urn()) {
+            return Err(failure(
+                FailureKind::Conflict,
+                "Custody offer belongs to a different Vault",
+            ));
+        }
+        let storage = Storage::open(&vault)
+            .map_err(|error| failure(FailureKind::Unavailable, error.to_string()))?;
+        Ok(Self { storage })
+    }
+
+    pub(crate) fn call<T: serde::de::DeserializeOwned>(&self, request: Request) -> Result<T> {
+        let reply = send(
+            &self.storage,
+            request.data(),
+            &serde_json::to_string(&request)?,
+        )?;
+        let invalid = || {
+            failure(
+                FailureKind::Uncertain,
+                "Custody outcome uncertain: invalid authority reply",
+            )
+        };
+        match (reply.get("ok"), reply.get("failure")) {
+            (Some(value), None) => serde_json::from_value(value.clone()).map_err(|_| invalid()),
+            (None, Some(fault)) => Err(serde_json::from_value::<Failure>(fault.clone())
+                .map_err(|_| invalid())?
+                .into()),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(crate) fn prepare(&self, request: Preparation, source: &Path) -> Result<Prepared> {
+        self.call::<()>(Request::Prepare {
+            preparation: request.clone(),
+        })?;
+        self.storage.prepare(request, source)
+    }
+}
+
+fn send(storage: &Storage, data: bool, command: &str) -> Result<Value> {
     if command.len() > RECORD_LIMIT || command.bytes().any(|byte| byte == b'\n') {
         return Err(Error::msg("Custody command exceeds frame limits"));
     }
-    let mut stream = UnixStream::connect(storage.socket())?;
+    let mut stream = UnixStream::connect(storage.socket(data))
+        .map_err(|e| failure(FailureKind::Unavailable, e.to_string()))?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    writeln!(stream, "{command}")?;
-    storage::decode(&read_line(&stream)?)
+    let received = || {
+        failure(
+            FailureKind::Uncertain,
+            "Custody outcome uncertain: authority reply frame lost",
+        )
+    };
+    writeln!(stream, "{command}").map_err(|_| received())?;
+    storage::decode(&read_line(&stream, Duration::from_secs(60)).map_err(|_| received())?)
+        .map_err(|_| received())
 }
 
 pub(crate) async fn serve(
@@ -528,7 +711,7 @@ pub(crate) async fn serve(
     qualification: Option<PathBuf>,
     proof: bool,
 ) -> Result<()> {
-    let (service, listener) = task::spawn_blocking(move || {
+    let (service, control, data) = task::spawn_blocking(move || {
         let vault = Vault::open(&root)?;
         let profile = storage::profile(&vault)?;
         let capability = profile.qualify(qualification.as_deref(), proof)?;
@@ -537,75 +720,137 @@ pub(crate) async fn serve(
             return Err(Error::msg("Custody mount changed during startup"));
         }
         storage::sync_vault(&vault, &root)?;
+        storage.probe()?;
+        let start = Instant::now();
         let journal = Journal::recover(&storage, capability)?;
-        let socket = storage.socket();
-        match std::fs::symlink_metadata(&socket) {
-            Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(&socket)?,
-            Ok(_) => return Err(Error::msg("Invalid custody socket evidence")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let listener = UnixListener::bind(socket)?;
-        listener.set_nonblocking(true)?;
+        let recovery = journal.recovery(start.elapsed());
+        let control = bind_socket(&storage.socket(false))?;
+        let data = bind_socket(&storage.socket(true))?;
         let service = Service {
             _leader: leader,
             storage,
             journal: Mutex::new(journal),
             capability,
+            recovery,
         };
-        Ok::<_, Error>((Arc::new(service), listener))
+        Ok::<_, Error>((Arc::new(service), control, data))
     })
     .await??;
-    let listener = tokio::net::UnixListener::from_std(listener)?;
+    let control = tokio::net::UnixListener::from_std(control)?;
+    let data = tokio::net::UnixListener::from_std(data)?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut requests = JoinSet::new();
+    let mut payloads = JoinSet::new();
     println!("{}", json!({"ready":true, "durability":service.capability}));
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             Some(result) = requests.join_next(), if !requests.is_empty() => result?,
-            incoming = listener.accept(), if requests.len() < CONNECTIONS => {
-                let (stream, _) = incoming?;
-                let stream = stream.into_std()?;
-                let service = service.clone();
-                requests.spawn_blocking(move || {
-                    if let Err(error) = serve_one(&service, stream) {
-                        tracing::debug!(%error, "Custody connection closed");
-                    }
-                });
+            Some(result) = payloads.join_next(), if !payloads.is_empty() => result?,
+            incoming = control.accept(), if requests.len() < CONNECTIONS => {
+                start_connection(&mut requests, &service, incoming?.0, false)?;
+            }
+            incoming = data.accept(), if payloads.len() < DATA_CONNECTIONS => {
+                start_connection(&mut payloads, &service, incoming?.0, true)?;
             }
         }
     }
-    drop(listener);
+    drop((control, data));
     while let Some(result) = requests.join_next().await {
         result?;
     }
-    std::fs::remove_file(service.storage.socket())?;
+    while let Some(result) = payloads.join_next().await {
+        result?;
+    }
+    std::fs::remove_file(service.storage.socket(false))?;
+    std::fs::remove_file(service.storage.socket(true))?;
     Ok(())
 }
 
-fn read_line(stream: &UnixStream) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    BufReader::new(stream)
-        .take((RECORD_LIMIT + 1) as u64)
-        .read_until(b'\n', &mut bytes)?;
-    if bytes.len() > RECORD_LIMIT || bytes.pop() != Some(b'\n') {
-        return Err(Error::msg("Invalid custody command frame"));
+fn bind_socket(path: &Path) -> Result<UnixListener> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => return Err(Error::msg("Invalid custody socket evidence")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    Ok(bytes)
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
-fn serve_one(service: &Service, mut stream: UnixStream) -> Result<()> {
+fn start_connection(
+    tasks: &mut JoinSet<()>,
+    service: &Arc<Service>,
+    stream: tokio::net::UnixStream,
+    data: bool,
+) -> Result<()> {
+    let stream = stream.into_std()?;
+    let service = service.clone();
+    tasks.spawn_blocking(move || {
+        if let Err(error) = serve_one(&service, stream, data) {
+            tracing::debug!(%error, "Custody connection closed");
+        }
+    });
+    Ok(())
+}
+
+fn read_line(mut stream: &UnixStream, timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 4096];
+    while bytes.len() <= RECORD_LIMIT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let count = stream.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        if let Some(end) = chunk[..count].iter().position(|byte| *byte == b'\n') {
+            if bytes.len() + end > RECORD_LIMIT {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..end]);
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    Err(failure(
+        FailureKind::Invalid,
+        "Invalid custody command frame",
+    ))
+}
+
+fn serve_one(service: &Service, mut stream: UnixStream, data: bool) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let result = storage::decode(&read_line(&stream)?).and_then(|command| service.request(command));
+    let result = storage::decode::<Request>(&read_line(&stream, TIMEOUT)?)
+        .map_err(|e| failure(FailureKind::Invalid, e.to_string()))
+        .and_then(|command| {
+            if command.data() != data {
+                return Err(failure(
+                    FailureKind::Invalid,
+                    "Wrong custody socket for request",
+                ));
+            }
+            service.request(command)
+        });
     let reply = match result {
         Ok(value) => json!({"durability":service.capability,"ok":value}),
-        Err(error) => json!({"durability":service.capability,"error":error.to_string()}),
+        Err(error) => {
+            let detail = error.to_string();
+            let fault = error.downcast_ref::<Failure>().cloned().unwrap_or(Failure {
+                kind: FailureKind::Unavailable,
+                detail: detail.clone(),
+            });
+            json!({"durability":service.capability,"error":detail,"failure":fault})
+        }
     };
     let encoded = serde_json::to_string(&reply)?;
     if encoded.len() >= RECORD_LIMIT {

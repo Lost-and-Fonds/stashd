@@ -12,6 +12,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import time
 from uuid import UUID, uuid4, uuid5
 
 from acceptance import PROJECT, application, await_state, database, run
@@ -97,12 +98,14 @@ class Vault:
             if process.poll() is None:
                 reap(process, signal.SIGTERM)
 
-    def submit(self, op, *, error=None, **params):
+    def submit(self, op, *, error=None, kind=None, **params):
         result = self.cli("custody:request", encoded({"op": op, **params}))
         reply = json.loads(result.stdout)
         assert reply["durability"] == PROOF, reply
         if error:
             assert error in reply["error"] and "ok" not in reply, reply
+            if kind:
+                assert reply["failure"]["kind"] == kind, reply
         else:
             assert "error" not in reply, reply
             return reply["ok"]
@@ -292,7 +295,7 @@ def decision_fault(vault, fault, accepted, *, pause=False):
         else:
             vault.submit("accept", error="outcome uncertain", **{k: v for k, v in request.items() if k != "op"})
             assert vault.submit("status")["uncertain"]
-            vault.submit("collect", error="uncertain")
+            vault.submit("collect", error="uncertain", kind="uncertain")
             vault.submit("inspect", scope=scope, error="uncertain")
             vault.verify(scope, ["activate"] + (["accept"] if accepted else []), unheaded=accepted)
     with vault.authority(pause="custody-startup-before-invalidation", starting=True) as recovering:
@@ -407,7 +410,7 @@ def corrupt_evidence(vault, fault):
         head.chmod(0o400)
     with vault.authority():
         assert vault.submit("status")["quarantined_scopes"] == 1
-        vault.submit("inspect", scope=scope, error="quarantined")
+        vault.submit("inspect", scope=scope, error="quarantined", kind="integrity")
         vault.submit("activate", **vault.activation(scope, epoch=1), error="quarantined")
         vault.submit("collect", error="accepted prefix")
         assert directory.exists()
@@ -435,6 +438,73 @@ def without_sql(folder, binary):
     print("PostgreSQL stopped underneath live authority; accepted, settled and recovered with PostgreSQL unreachable")
 
 
+def aggregate_limits(vault, byte_limit=False):
+    scope = str(uuid4())
+    if byte_limit:
+        vault.env["STASHD_CUSTODY_TEST_BYTES"] = str(2 * (131072 + len(PAYLOAD)))
+    else:
+        vault.env["STASHD_CUSTODY_TEST_ENTRIES"] = "2"
+    with vault.authority():
+        grant = vault.submit("activate", **vault.activation(scope))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            responses = list(pool.map(lambda _: vault.cli(*vault.prepare_args(scope, grant), check=False), range(6)))
+        staged = [json.loads(result.stdout) for result in responses if result.returncode == 0]
+        assert len(staged) == 2
+        limit = "byte limit" if byte_limit else "entry limit"
+        assert all(limit in result.stderr for result in responses if result.returncode != 0)
+        receipt = vault.submit("accept", **vault.checkpoint(scope, grant, staged[0]))
+        vault.submit("cancel", scope=scope, expected_epoch=1)
+        # An older installation may already exceed the new limit.
+        for _ in range(140):
+            (vault.journal / "prepared" / f".partial-{uuid4()}").mkdir(mode=0o700)
+        assert vault.submit("collect") == {"removed": 128}
+        assert vault.submit("collect") == {"removed": 13}
+        assert vault.submit("collect") == {"removed": 0}
+        assert vault.submit("receipt", scope=scope, key=KEY) == receipt
+        assert len(list((vault.journal / "prepared").iterdir())) == 1
+        successor = vault.submit("activate", **vault.activation(scope, epoch=1))
+        vault.prepare(scope, successor)
+        vault.verify(scope, ["activate", "accept", "cancel", "activate"])
+    print(f"Aggregate {limit}: six independent preparations contended; bounded collection retained accepted bytes")
+
+
+def control_under_saturation(vault):
+    path = vault.root.parent / "saturation-gate.sock"
+    vault.env["STASHD_CUSTODY_VERIFICATION_GATE"] = str(path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gate, ExitStack() as stack:
+        gate.bind(str(path))
+        gate.listen(2)
+        gate.settimeout(5)
+        stack.enter_context(vault.authority())
+        pending = []
+        for _ in range(2):
+            scope = str(uuid4())
+            grant = vault.submit("activate", **vault.activation(scope))
+            prepared = vault.prepare(scope, grant)
+            command = {"op": "accept", **vault.checkpoint(scope, grant, prepared)}
+            process = stack.enter_context(vault.process("custody:request", encoded(command)))
+            waiting = stack.enter_context(gate.accept()[0])
+            pending.append((scope, grant, process, waiting))
+        measurements = []
+        for scope, grant, _, _ in pending:
+            for op, params in [
+                ("status", {}),
+                ("renew", {"scope": scope, "grant": grant, "lease_ms": 60_000}),
+                ("cancel", {"scope": scope, "expected_epoch": 1}),
+            ]:
+                start = time.perf_counter()
+                vault.submit(op, **params)
+                measurements.append((time.perf_counter() - start) * 1000)
+        assert max(measurements) < 2000, measurements
+        for scope, grant, process, waiting in pending:
+            waiting.sendall(b"x")
+            out, err = process.communicate(timeout=5)
+            assert process.returncode == 0, err
+            assert json.loads(out)["failure"]["kind"] == "cancelled"
+            vault.verify(scope, ["activate", "renew", "cancel"])
+        print(f"Two verification slots saturated; status, renew and cancel took {min(measurements):.1f}–{max(measurements):.1f} ms including CLI startup")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fault_binary", type=Path)
@@ -450,9 +520,17 @@ def main():
         normal = run(str(args.binary.resolve()), "custody:serve", "--proof", env=vault.env, check=False)
         assert normal.returncode != 0 and "qualification" in normal.stderr
         qualification = root / "mismatched-qualification.json"
-        qualification.write_text(encoded({"profile": reporter["profile"] | {"host": "wrong"}, "restart_evidence": "fixture"}))
+        evidence = {"process_crash": "fixture", "simulated_storage_failure": "fixture",
+                    "abrupt_host_restart": "fixture"}
+        qualification.write_text(encoded({"profile": reporter["profile"] | {"host": "wrong"}, **evidence}))
         qualification.chmod(0o600)
         assert "does not match" in vault.cli("custody:serve", "--qualification", str(qualification), check=False).stderr
+        qualification.write_text(encoded({"profile": reporter["profile"], "restart_evidence": "legacy fixture"}))
+        assert vault.cli("custody:serve", "--qualification", str(qualification), check=False).returncode != 0
+        qualification.write_text(encoded({"profile": reporter["profile"], **evidence}))
+        assert "Fault-injection builds cannot serve qualified" in vault.cli(
+            "custody:serve", "--qualification", str(qualification), check=False,
+        ).stderr
         assert not vault.journal.exists()
         with tempfile.TemporaryDirectory(prefix="custody-unsupported-", dir="/dev/shm") as volatile:
             unsupported = Vault(Path(volatile) / "vault", binary)
@@ -462,11 +540,14 @@ def main():
         print("Unqualified, mismatched, proof-disabled and volatile storage startup: refused")
 
         ownership_and_order(vault)
-        qualification.write_text(encoded({"profile": reporter["profile"], "restart_evidence": "fixture only"}))
+        qualification.write_text(encoded({"profile": reporter["profile"], **evidence}))
         error = run(str(args.binary.resolve()), "custody:serve", "--qualification", str(qualification),
                     env=vault.env, check=False)
         assert error.returncode != 0 and "durability profile differs" in error.stderr
         stale_and_cleanup(Vault(root / "stale", binary))
+        aggregate_limits(Vault(root / "entry-limit", binary))
+        aggregate_limits(Vault(root / "byte-limit", binary), byte_limit=True)
+        control_under_saturation(Vault(root / "saturated", binary))
         cancel_during_verification(Vault(root / "verification-race", binary))
         lost_reply_to_live_authority(Vault(root / "client-loss", binary))
         for fault, accepted, pause in (

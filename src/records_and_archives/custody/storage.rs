@@ -1,6 +1,6 @@
 use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,10 +11,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha512};
 use uuid::Uuid;
 
-use super::{Preparation, Prepared};
+use super::{FailureKind, Preparation, PreparationId, Prepared, failure};
 use crate::records_and_archives::{Evidence, Vault, descriptor_path, publication_boundary};
 
 pub(super) const RECORD_LIMIT: usize = 64 * 1024;
+const PREPARATION_ENTRIES: usize = 2048;
+const PREPARATION_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const PREPARATION_METADATA: u64 = 2 * RECORD_LIMIT as u64;
+const FREE_HEADROOM: u64 = 128 * 1024 * 1024;
 const PRIVATE: &str = "stashd-custody";
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
@@ -39,7 +43,36 @@ pub(super) struct Profile {
 #[serde(deny_unknown_fields)]
 struct Qualification {
     profile: Profile,
-    restart_evidence: String,
+    process_crash: String,
+    simulated_storage_failure: String,
+    abrupt_host_restart: String,
+    power_loss: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct PreparationLimits {
+    entries: usize,
+    charged_bytes: u64,
+    minimum_free_bytes: u64,
+}
+
+impl PreparationLimits {
+    fn local() -> Self {
+        Self {
+            entries: test_limit("STASHD_CUSTODY_TEST_ENTRIES", PREPARATION_ENTRIES as u64) as usize,
+            charged_bytes: test_limit("STASHD_CUSTODY_TEST_BYTES", PREPARATION_BYTES),
+            minimum_free_bytes: FREE_HEADROOM,
+        }
+    }
+}
+
+fn test_limit(name: &str, maximum: u64) -> u64 {
+    if cfg!(feature = "custody-fault-injection")
+        && let Ok(value) = std::env::var(name)
+    {
+        return value.parse::<u64>().unwrap_or(0).min(maximum);
+    }
+    maximum
 }
 
 pub(super) struct Storage {
@@ -47,9 +80,58 @@ pub(super) struct Storage {
     pub(super) scopes: File,
     pub(super) prepared: File,
     pub(super) profile: Profile,
+    pub(super) limits: PreparationLimits,
 }
 
 impl Storage {
+    pub(super) fn probe(&self) -> Result<()> {
+        let duplicate = lock(
+            &self.root,
+            "authority.lock",
+            FlockOperation::NonBlockingLockExclusive,
+        );
+        if !duplicate.is_err_and(|e| {
+            e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::WOULDBLOCK)
+        }) {
+            return Err(Error::msg(
+                "Custody backend did not prove exclusive locking",
+            ));
+        }
+        let probe = tempfile::Builder::new()
+            .prefix(".probe-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(descriptor_path(&self.root))?;
+        let name = probe
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::msg("Invalid custody probe directory name"))?;
+        let dir = directory(&self.root, name, false, true)?;
+        let mut original = create_file(&dir, "original")?;
+        original.write_all(b"stashd-custody-probe")?;
+        original.sync_all()?;
+        create_file(&dir, "occupied")?.sync_all()?;
+        if fs::renameat_with(&dir, "original", &dir, "occupied", RenameFlags::NOREPLACE)
+            != Err(rustix::io::Errno::EXIST)
+        {
+            return Err(Error::msg(
+                "Custody backend did not prove non-replacing installation",
+            ));
+        }
+        fs::renameat_with(&dir, "original", &dir, "installed", RenameFlags::NOREPLACE)?;
+        fs::mkdirat(&dir, "pending", Mode::RWXU)?;
+        fs::renameat_with(&dir, "pending", &dir, "complete", RenameFlags::NOREPLACE)?;
+        directory(&dir, "complete", false, true)?;
+        dir.sync_all()?;
+        self.root.sync_all()?;
+        if small(open_regular(&dir, "installed", OFlags::RDONLY)?)? != b"stashd-custody-probe" {
+            return Err(Error::msg("Custody backend did not retain probe bytes"));
+        }
+        probe.close()?;
+        self.root.sync_all()?;
+        Ok(())
+    }
+
     fn root(vault: &Vault, create: bool) -> Result<File> {
         let extensions = directory(&vault.root, "extensions", create, false)?;
         directory(&extensions, PRIVATE, create, true)
@@ -87,15 +169,16 @@ impl Storage {
             scopes,
             prepared,
             profile,
+            limits: PreparationLimits::local(),
         })
     }
 
-    pub(super) fn socket(&self) -> PathBuf {
-        descriptor_path(&self.root).join("authority.sock")
+    pub(super) fn socket(&self, data: bool) -> PathBuf {
+        descriptor_path(&self.root).join(if data { "data.sock" } else { "authority.sock" })
     }
 
     pub(super) fn preparation_lock(&self, exclusive: bool) -> Result<File> {
-        lock(
+        let result = lock(
             &self.root,
             "prepare.lock",
             if exclusive {
@@ -103,25 +186,97 @@ impl Storage {
             } else {
                 FlockOperation::LockShared
             },
+        );
+        preparation_lock_result(result)
+    }
+
+    pub(super) fn read_preparations(&self) -> Result<File> {
+        preparation_lock_result(lock(
+            &self.root,
+            "prepare.lock",
+            FlockOperation::NonBlockingLockShared,
+        ))
+    }
+
+    fn budget_lock(&self) -> Result<File> {
+        lock(
+            &self.root,
+            "preparation-budget.lock",
+            FlockOperation::LockExclusive,
         )
+    }
+
+    fn reserve_preparation(&self, name: &str, bytes: u64) -> Result<File> {
+        let _budget = self.budget_lock()?;
+        let mut charged = bytes.saturating_add(PREPARATION_METADATA);
+        let mut pending = charged;
+        for (index, entry) in entries(&self.prepared)?.enumerate() {
+            if index + 1 >= self.limits.entries {
+                return Err(failure(
+                    FailureKind::Capacity,
+                    "Custody preparation entry limit reached",
+                ));
+            }
+            let name = entry?;
+            let directory = directory(&self.prepared, &name, false, true)?;
+            let charge = match read_immutable(&directory, "allocation.json") {
+                Ok(file) => decode::<u64>(&small(file)?)?,
+                Err(error) if is_missing(&error) => {
+                    match open_regular(&directory, "payload", OFlags::RDONLY) {
+                        Ok(payload) => payload.metadata()?.len(),
+                        Err(error) if is_missing(&error) => 0,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            charged = charged
+                .saturating_add(PREPARATION_METADATA)
+                .saturating_add(charge);
+            if name.starts_with(".partial-") {
+                pending = pending.saturating_add(charge);
+            }
+        }
+        if self.limits.entries == 0 || charged > self.limits.charged_bytes {
+            return Err(failure(
+                FailureKind::Capacity,
+                "Custody preparation byte limit reached",
+            ));
+        }
+        let space = fs::fstatvfs(&self.prepared)?;
+        if space.f_bavail.saturating_mul(space.f_frsize)
+            < pending.saturating_add(self.limits.minimum_free_bytes)
+        {
+            return Err(failure(
+                FailureKind::Capacity,
+                "Custody filesystem lacks preparation headroom",
+            ));
+        }
+        fs::mkdirat(&self.prepared, name, Mode::RWXU)?;
+        let directory = directory(&self.prepared, name, false, true)?;
+        write_record(&directory, "allocation.json", &bytes)?;
+        self.prepared.sync_all()?;
+        Ok(directory)
     }
 
     pub(super) fn prepare(&self, request: Preparation, source_path: &Path) -> Result<Prepared> {
         request.validate()?;
         let mut source = source(source_path)?;
         let _lock = self.preparation_lock(false)?;
-        let id = Uuid::new_v4();
+        let allocated = source.metadata()?.len().min(request.grant.maximum_bytes);
+        let id = PreparationId(Uuid::new_v4());
         let scratch = format!(".partial-{id}");
-        fs::mkdirat(&self.prepared, scratch.as_str(), Mode::RWXU)?;
-        let directory = directory(&self.prepared, &scratch, false, true)?;
+        let directory = self.reserve_preparation(&scratch, allocated)?;
         publication_boundary("custody-preparing");
         let mut output = create_file(&directory, "payload")?;
-        io::copy(
-            &mut Read::by_ref(&mut source).take(request.grant.maximum_bytes),
-            &mut output,
-        )?;
+        io::copy(&mut Read::by_ref(&mut source).take(allocated), &mut output)?;
         match source.read_exact(&mut [0]) {
-            Ok(()) => return Err(Error::msg("Preparation exceeds its byte allowance")),
+            Ok(()) => {
+                return Err(failure(
+                    FailureKind::Capacity,
+                    "Preparation exceeds its byte allowance or grew after admission",
+                ));
+            }
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
             Err(error) => return Err(error.into()),
         }
@@ -136,6 +291,7 @@ impl Storage {
         };
         write_record(&directory, "prepared.json", &prepared)?;
         directory.sync_all()?;
+        let _budget = self.budget_lock()?;
         fs::renameat_with(
             &self.prepared,
             scratch.as_str(),
@@ -149,7 +305,7 @@ impl Storage {
         Ok(prepared)
     }
 
-    pub(super) fn prepared_record(&self, id: Uuid) -> Result<(File, Prepared)> {
+    pub(super) fn prepared_record(&self, id: PreparationId) -> Result<(File, Prepared)> {
         let directory = directory(&self.prepared, &id.to_string(), false, true)?;
         let record: Prepared = decode(&small(read_immutable(&directory, "prepared.json")?)?)?;
         record.request.validate()?;
@@ -159,7 +315,7 @@ impl Storage {
         Ok((directory, record))
     }
 
-    pub(super) fn verify_prepared(&self, id: Uuid) -> Result<Prepared> {
+    pub(super) fn verify_prepared(&self, id: PreparationId) -> Result<Prepared> {
         let (directory, prepared) = self.prepared_record(id)?;
         let payload = read_immutable(&directory, "payload")?;
         if payload.metadata()?.len() != prepared.evidence.size
@@ -194,7 +350,11 @@ impl Storage {
         let names = names(&directory, 8)?;
         // Only unlink this format's private files; never walk an unexpected tree.
         for file in &names {
-            if file != "payload" && file != "prepared.json" && !file.starts_with(".write-") {
+            if !matches!(
+                file.as_str(),
+                "payload" | "prepared.json" | "allocation.json"
+            ) && !file.starts_with(".write-")
+            {
                 return Err(Error::msg("Unrecognised preparation evidence"));
             }
             open_regular(&directory, file, OFlags::RDONLY)?;
@@ -206,6 +366,22 @@ impl Storage {
         self.prepared.sync_all()?;
         Ok(())
     }
+}
+
+fn is_missing(error: &Error) -> bool {
+    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
+}
+
+fn preparation_lock_result(result: Result<File>) -> Result<File> {
+    result.map_err(|error| {
+        if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::WOULDBLOCK) {
+            return failure(
+                FailureKind::Busy,
+                "Custody preparation lock temporarily unavailable",
+            );
+        }
+        error
+    })
 }
 
 pub(super) fn profile(vault: &Vault) -> Result<Profile> {
@@ -243,13 +419,85 @@ pub(super) fn profile(vault: &Vault) -> Result<Profile> {
     if machine.trim().len() != 32 || !machine.trim().bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::msg("A stable custody host identity is required"));
     }
+    let device = local_block_stack(superblock[1], superblock[0])?;
     Ok(Profile {
-        format: 1,
+        format: 2,
         vault: vault.identity().urn().into(),
         host: digest(machine.trim().as_bytes()),
-        mount: digest(format!("{} {right}", columns[3..6].join(" ")).as_bytes()),
+        mount: digest(format!("{} {right} {device}", columns[3..6].join(" ")).as_bytes()),
         filesystem: superblock[0].into(),
     })
+}
+
+fn local_block_stack(source: &str, filesystem: &str) -> Result<String> {
+    let unsupported =
+        || Error::msg("Unsupported custody mount: cannot verify a single local block device");
+    let source = Path::new(source);
+    let device = source.metadata().map_err(|_| unsupported())?;
+    if !device.file_type().is_block_device() {
+        return Err(unsupported());
+    }
+    let major = fs::major(device.rdev());
+    let minor = fs::minor(device.rdev());
+    let mut node = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"))
+        .canonicalize()
+        .map_err(|_| unsupported())?;
+    let selected = node.file_name().ok_or_else(unsupported)?;
+    let mut identity = String::new();
+    if filesystem == "btrfs" {
+        let filesystem = std::fs::read_dir("/sys/fs/btrfs")?
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                path.join("devices").join(selected).exists().then_some(path)
+            })
+            .next()
+            .ok_or_else(unsupported)?;
+        if std::fs::read_dir(filesystem.join("devices"))?.count() != 1 {
+            return Err(unsupported());
+        }
+        identity.push_str(
+            filesystem
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(unsupported)?,
+        );
+    }
+    for _ in 0..8 {
+        if node.join("partition").exists() {
+            let part = std::fs::read_to_string(node.join("partition"))?;
+            identity.push_str(part.trim());
+            node = node.parent().ok_or_else(unsupported)?.to_owned();
+        }
+        if node.join("dm").exists() {
+            let uuid = std::fs::read_to_string(node.join("dm/uuid"))?;
+            if !uuid.starts_with("CRYPT-") {
+                return Err(unsupported());
+            }
+            identity.push_str(uuid.trim());
+            let mut slaves = std::fs::read_dir(node.join("slaves"))?;
+            let slave = slaves.next().transpose()?.ok_or_else(unsupported)?;
+            if slaves.next().is_some() {
+                return Err(unsupported());
+            }
+            node = slave.path().canonicalize()?;
+            continue;
+        }
+        // The initial deployable profile is deliberately narrow: native PCIe NVMe.
+        // Fail closed for loop, network block, multipath and unverified virtual stacks.
+        let transport = node
+            .ancestors()
+            .find_map(|path| std::fs::read_to_string(path.join("transport")).ok());
+        if transport.as_deref().map(str::trim) != Some("pcie") {
+            return Err(unsupported());
+        }
+        let wwid = std::fs::read_to_string(node.join("wwid"))?;
+        if wwid.trim().is_empty() {
+            return Err(unsupported());
+        }
+        identity.push_str(wwid.trim());
+        return Ok(identity);
+    }
+    Err(unsupported())
 }
 
 impl Profile {
@@ -270,15 +518,30 @@ impl Profile {
         let file = source(path)?;
         owned(&file, true)?;
         let qualification: Qualification = decode(&small(file)?)?;
+        let valid = |value: &str| !value.trim().is_empty() && value.len() <= 1024;
         if qualification.profile != *self
-            || qualification.restart_evidence.trim().is_empty()
-            || qualification.restart_evidence.len() > 1024
+            || !valid(&qualification.process_crash)
+            || !valid(&qualification.simulated_storage_failure)
+            || !valid(&qualification.abrupt_host_restart)
+            || qualification
+                .power_loss
+                .as_deref()
+                .is_some_and(|reference| !valid(reference))
         {
             return Err(Error::msg(
                 "Custody qualification does not match this Vault, host and mount",
             ));
         }
-        Ok("qualified")
+        if cfg!(feature = "publication-fault-injection") {
+            return Err(Error::msg(
+                "Fault-injection builds cannot serve qualified custody",
+            ));
+        }
+        Ok(if qualification.power_loss.is_some() {
+            "attested-power-loss"
+        } else {
+            "attested-abrupt-host-restart"
+        })
     }
 }
 
@@ -327,19 +590,30 @@ pub(super) fn directory(parent: &File, name: &str, create: bool, private: bool) 
 
 pub(super) fn names(directory: &File, limit: usize) -> Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in fs::Dir::read_from(directory)? {
-        let entry = entry?;
-        let name = entry.file_name().to_str()?;
-        if name == "." || name == ".." {
-            continue;
-        }
+    for name in entries(directory)? {
         if names.len() == limit {
             return Err(Error::msg("Custody directory exceeds supported entries"));
         }
-        names.push(name.to_owned());
+        names.push(name?);
     }
     names.sort_unstable();
     Ok(names)
+}
+
+pub(super) fn entries(directory: &File) -> Result<impl Iterator<Item = Result<String>>> {
+    Ok(
+        fs::Dir::read_from(directory)?.filter_map(|entry| match entry {
+            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
+            Ok(entry) => Some(
+                entry
+                    .file_name()
+                    .to_str()
+                    .map(str::to_owned)
+                    .map_err(Into::into),
+            ),
+            Err(error) => Some(Err(error.into())),
+        }),
+    )
 }
 
 fn open_regular(parent: &File, name: &str, flags: OFlags) -> Result<File> {
