@@ -94,7 +94,11 @@ promotes its Assignment, preserving prior Attempts and acknowledged position.
 Process interruption is separate from a classified failure. Only canonical
 failure tags enter the operational journal from the plugin error; plugin
 error messages are not retry policy. Host/transport failures still use the
-existing failed path; provider-level coordination is pending.
+existing failed path. For granted worker HTTP, the origin-wide 429 cooldown
+is recorded independently of the result. Validated retryable rate limits with
+that host evidence defer the same Demand without a failure debit. The circuit
+is checked before plugin launch and at HTTP dispatch. Already accepted
+preservation and Discovery are still reconciled before any new invocation.
 
 Reevaluate native workflow/queue if a supported API can persist the runnable
 intent and priority in the caller's transaction and join the publication

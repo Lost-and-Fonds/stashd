@@ -181,6 +181,14 @@ The test advances later retry deadlines after checking the stored backoff;
   follow-up work, while an older same-identity Vault snapshot cannot satisfy a
   newer admission. The optional old executable enqueues a pending Demand
   before migration; the new worker settles it with the original identity.
+- The HTTP suite also sends one real 429 with `Retry-After: 60`, observes
+  its PostgreSQL deadline, and runs five overlapping workers. Four same-origin
+  jobs on another revision make no requests, defer without a debit, and leave
+  no custody; the other origin publishes independently. Reversing the SQL
+  expiry comparison caused extra requests and failed the test. Restored the
+  comparison, advanced the disposable deadlines, and verified resumption and
+  exact OCFL bytes for the original deferred Demand. This test is not an
+  elapsed-minute or scaled backlog measurement.
 
 ## Reproduce the preservation checks
 

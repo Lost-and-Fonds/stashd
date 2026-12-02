@@ -12,6 +12,7 @@ name = "app"
 publication-fault-injection = []
 
 [dependencies]
+httpdate = "1"
 icu_casemap = "2.4"
 laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-postgres"] }
 jiff = { version = "0.2", features = ["serde"] }

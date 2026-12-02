@@ -1,5 +1,6 @@
 """Exercise real host-mediated HTTPS with server, PostgreSQL and Vault witnesses."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -52,6 +53,7 @@ def listener(handler, tls=None):
 
 def proof(workspace, db, sql):
     network, trap = [], []
+    rate_acquisition = False
     store, vault, grants, package = [workspace / name for name in ("store", "vault", "grants", "peer")]
     for directory in (store, vault, grants, package):
         directory.mkdir(mode=0o700)
@@ -100,6 +102,8 @@ def proof(workspace, db, sql):
                 credential.unlink()
             elif self.path == "/revoke":
                 policy.unlink()
+            elif self.path == "/data" and rate_acquisition and self.command == "GET" and self.server.server_port == port:
+                status, headers = 429, [("Retry-After", "60")]
             elif self.path == "/data":
                 status, data, headers = 206, DATA, [("X-Witness", "one"), ("X-Witness", "two")]
             elif self.path == "/upload":
@@ -124,7 +128,7 @@ def proof(workspace, db, sql):
 
         do_CONNECT = do_GET = dispatch
 
-    with listener(Trap) as trap_port, listener(Server, tls) as port:
+    with listener(Trap) as trap_port, listener(Server, tls) as port, listener(Server, tls) as unaffected_port:
         origin = f"https://{AUTHORITY}:{port}"
         policy_values = {"origin": origin, "address": "127.0.0.1", "ca_pem": ca,
                          "credential": {"slot": "session", "id": "fixture-reference"}}
@@ -162,14 +166,18 @@ def proof(workspace, db, sql):
         assert updated != revision
         reject(env, "Required Input credential binding is missing", *call("unconfigured", pin=updated))
 
-        def staged(mode):
-            source = f"{mode}|{origin}"
-            input_id = reply(env, "input:create-external", "http-peer", revision, "input", source)["id"]
+        def discovered(mode, pin=revision, authority=origin):
+            source = f"{mode}|{authority}"
+            input_id = reply(env, "input:create-external", "http-peer", pin, "input", source)["id"]
             receipt = reply(env, "input:discover", input_id)
             reply(env, "operations:work")
             run_id = receipt["run_id"]
             assert sql(f"SELECT coverage->>'kind' FROM discovery_runs WHERE id='{run_id}'") == "exhaustive"
             assert len(pages(env, "input:discoveries", run_id)) == 1
+            return run_id
+
+        def staged(mode):
+            run_id = discovered(mode)
             reply(env, "input:acquire", run_id)
             reply(env, "operations:work")
             return run_id
@@ -198,7 +206,68 @@ def proof(workspace, db, sql):
         )
         assert [data for method, _, _, data in network if method == "POST"] == [b"\xff\x80"] * 2
         assert not trap
+
+        unaffected = f"https://{AUTHORITY}:{unaffected_port}"
+        other_policy = {**policy_values, "origin": unaffected}
+        manifest.write_text(manifest.read_text().replace('"version": "2"', '"version": "3"'))
+        other_pin = reply(env, "plugin:install", str(package))["revision"]
+        for pin, value in ((updated, policy_values), (other_pin, other_policy)):
+            path = grants / pin / "input"
+            path.mkdir(parents=True)
+            private(path / "http.json", json.dumps(value))
+            private(path / "session.token", initial)
+
+        first = discovered("cooldown-first")
+        nearby = [discovered(f"cooldown-{index}", updated) for index in range(4)]
+        independent = discovered("unaffected", other_pin, unaffected)
+        requests = [first, *nearby, independent]
+        jobs = {run_id: reply(env, "input:acquire", run_id)["assignment_id"] for run_id in requests}
+        preceding = len(network)
+        before = snapshot(vault)
+        rate_acquisition = True
+        assert reply(env, "operations:work")["assignment_id"] == jobs[first]
+        assert len(network) == preceding + 1 and snapshot(vault) == before
+        assert sql(f"""
+            SELECT origin='{origin}' AND blocked_until BETWEEN clock_timestamp()+interval '55 seconds'
+             AND clock_timestamp()+interval '61 seconds' FROM provider_cooldowns
+        """) == "t"
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            workers = set(pool.map(lambda _: reply(env, "operations:work")["assignment_id"], range(5)))
+        assert workers == {jobs[run_id] for run_id in [*nearby, independent]}
+        assert len(network) == preceding + 3 and not trap
+        assert all(row[2]["Host"] == f"{AUTHORITY}:{unaffected_port}" for row in network[-2:])
+        assert pages(env, "input:acquisitions", independent)[0]["status"] == "preserved"
+        for run_id in [first, *nearby]:
+            status = reply(env, "operations:status", jobs[run_id])
+            assert status["state"] == "waiting_provider" and status["demands"][0]["retry_failures"] == 0
+            assert pages(env, "input:acquisitions", run_id)[0]["status"] == "pending"
+        assert cli(env, "operations:work").stdout == ""
+        assert sql("""
+            SELECT count(*) FROM attempts t JOIN demands d ON d.id=t.demand_id
+            JOIN acquisitions c ON c.assignment_id=d.assignment_id JOIN provider_cooldowns p
+              ON d.available_at BETWEEN p.blocked_until AND p.blocked_until+interval '1 millisecond'
+            WHERE t.outcome='provider_wait' AND d.retry_failures=0 AND d.result IS NULL
+        """) == "5"
+        rate_acquisition = False
+        sql("""
+            UPDATE provider_cooldowns SET blocked_until=clock_timestamp()-interval '1 second';
+            UPDATE demands SET available_at=clock_timestamp()-interval '1 second' WHERE finished_at IS NULL;
+        """)
+        assert reply(env, "operations:work")["assignment_id"] == jobs[first]
+        result, = pages(env, "input:acquisitions", first)
+        assert result["status"] == "preserved"
+        item = result["result"]["item"]["object_id"]
+        archive = json.loads((object_path(vault, item) / "v1/content/item.json").read_text())
+        asset, = archive["pins"]
+        physical(vault, item, "v1")
+        physical(vault, asset["object_id"], "v1")
+        assert (object_path(vault, asset["object_id"]) / "v1/content/data.bin").read_bytes() == DATA
+        assert sql(f"""
+            SELECT string_agg(outcome,',' ORDER BY t.id) FROM attempts t JOIN demands d ON d.id=t.demand_id
+            WHERE d.assignment_id='{jobs[first]}' GROUP BY d.id
+        """) == "provider_wait,succeeded"
     print("Pinned HTTPS, live credential rotation/revocation, no redirects or proxy, and fenced HTTP acquisition: passed")
+    print("Shared Retry-After, concurrent provider isolation, and same-Demand recovery to archived bytes: passed")
 
 
 if __name__ == "__main__":

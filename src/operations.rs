@@ -362,6 +362,7 @@ pub enum Outcome<T> {
     Failed(String),
     Retryable(String),
     Deferred,
+    ProviderWait(i64),
     Paused,
 }
 
@@ -370,6 +371,10 @@ pub enum Outcome<T> {
 pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> laravel::Result<()> {
     let covered = match &outcome {
         Outcome::VerifiedThrough(_, watermark) => Some(i64::from(*watermark)),
+        _ => None,
+    };
+    let blocked_until = match &outcome {
+        Outcome::ProviderWait(until) => Some(*until),
         _ => None,
     };
     let (state, result, failure_kind, failure) = match outcome {
@@ -382,6 +387,7 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
         Outcome::Failed(error) => ("failed", None, Some("permanent"), Some(error)),
         Outcome::Retryable(error) => ("failed", None, Some("retryable"), Some(error)),
         Outcome::Deferred => ("deferred", None, None, None),
+        Outcome::ProviderWait(_) => ("provider_wait", None, None, None),
         Outcome::Paused => ("paused", None, None, None),
     };
     let demand = &attempt.demand;
@@ -403,10 +409,11 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> lara
                      WHERE id={assignment}::text::uuid AND pause='requested'"
             ).update().await?;
             state
-        } else if state == "deferred" {
+        } else if matches!(state, "deferred" | "provider_wait") {
             query!(
                 tx,
-                "UPDATE demands SET available_at=clock_timestamp() + interval '1 second'
+                "UPDATE demands SET available_at=greatest(clock_timestamp() + interval '1 second',
+                      to_timestamp({blocked_until}::bigint / 1000.0))
                  WHERE id={demand}::text::uuid"
             ).update().await?;
             state

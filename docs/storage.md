@@ -123,5 +123,16 @@ framing overrides are disabled. The request deadline is at most 10 seconds
 and also bounded by the invocation deadline. A 16 MiB cumulative HTTP body
 allowance includes uploaded and downloaded bytes. Bounded uploads are
 buffered in Core; downloaded data is spooled to anonymous temporary files
-before the plugin receives its stream. No retry or provider cooldown policy
-is inferred from HTTP status alone.
+before the plugin receives its stream.
+
+For worker-run Discovery and Acquisition, HTTP 429 sets a shared PostgreSQL
+cooldown keyed by the exact origin. Core accepts a delay in seconds or an
+HTTP date, falls back to 30 seconds, and bounds the delay to 1 second–24
+hours. A later decision cannot shorten an existing cooldown. The worker
+checks before starting the sandbox and before HTTP dispatch. A retryable
+`rate-limited` result backed by this HTTP evidence waits on the same Demand
+without consuming a failure; an already-accepted terminal Discovery or
+sealed acquisition can settle without network access. Standalone Resolve
+reports the typed HTTP error without using the durable worker circuit. Calls
+already in flight may finish; other origins still progress. Jobs not yet
+observed by the circuit may incur one inexpensive deferral Attempt.

@@ -9,5 +9,6 @@ pub(crate) use capacity::CapacityBusy;
 pub(crate) use discovery::{DiscoveryBatch, DiscoveryProgress, MAX_DISCOVERIES};
 pub(crate) use packages::Packages;
 pub(crate) use rpc::{
-    CommitDiscovery, InputMethod, TeardownFailed, invoke_acquire, invoke_discovery, run_input,
+    CommitDiscovery, InputMethod, ProviderWait, TeardownFailed, invoke_acquire, invoke_discovery,
+    run_input,
 };

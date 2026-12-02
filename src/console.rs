@@ -427,7 +427,10 @@ async fn drain_work(
             {
                 Outcome::Deferred
             }
-            Err(error) => Outcome::Failed(error.to_string()),
+            Err(error) => match error.downcast_ref::<crate::plugins::ProviderWait>() {
+                Some(wait) => Outcome::ProviderWait(wait.0),
+                None => Outcome::Failed(error.to_string()),
+            },
         };
         operations::finish(&attempt, outcome).await?;
         console.line(serde_json::json!({ "assignment_id": attempt.assignment() }).to_string());
@@ -706,9 +709,8 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
                       AND t.lease_until > clock_timestamp()
                 ) THEN 'running'
                 WHEN pending.retry_failures >= {retry_limit} THEN 'needs_attention'
-                WHEN pending.available_at > clock_timestamp() AND (
-                    SELECT outcome FROM attempts WHERE demand_id=pending.id ORDER BY id DESC LIMIT 1
-                ) = 'deferred' THEN 'waiting_capacity'
+                WHEN pending.available_at > clock_timestamp() AND pending.outcome = 'deferred' THEN 'waiting_capacity'
+                WHEN pending.available_at > clock_timestamp() AND pending.outcome = 'provider_wait' THEN 'waiting_provider'
                 WHEN pending.available_at > clock_timestamp() THEN 'retry_delayed'
                 ELSE 'queued' END, 'predecessor', a.predecessor,
             'cancel_requested_at', a.cancel_requested_at, 'cancelled_at', a.cancelled_at,
@@ -728,8 +730,10 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
         )::text
         FROM assignments a
         LEFT JOIN LATERAL (
-             SELECT id, retry_failures, available_at FROM demands WHERE assignment_id=a.id AND finished_at IS NULL
-            ORDER BY id LIMIT 1
+              SELECT d.retry_failures, d.available_at, (
+                  SELECT outcome FROM attempts WHERE demand_id=d.id ORDER BY id DESC LIMIT 1
+              ) outcome FROM demands d WHERE assignment_id=a.id AND finished_at IS NULL
+             ORDER BY d.id LIMIT 1
         ) pending ON true
         WHERE a.id = {assignment}::text::uuid"
     )

@@ -39,6 +39,17 @@ impl std::fmt::Display for TeardownFailed {
 
 impl std::error::Error for TeardownFailed {}
 
+#[derive(Debug)]
+pub(crate) struct ProviderWait(pub i64);
+
+impl std::fmt::Display for ProviderWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for HTTP provider")
+    }
+}
+
+impl std::error::Error for ProviderWait {}
+
 pub(crate) trait CommitDiscovery {
     fn commit(&mut self, batch: Value) -> impl Future<Output = Result<Value>> + Send;
 }
@@ -162,25 +173,33 @@ async fn invoke(
         return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
     }
     let selected = revision.clone();
+    let selected_plugin = plugin.clone();
     let capacity = laravel::config().section::<CapacityConfig>().clone();
     let http_config = laravel::config().section::<HttpConfig>().clone();
-    let (input, admission, mut http) = task::spawn_blocking(move || {
-        let input = packages.input(&plugin, &selected, &component)?;
+    let (input, mut http) = task::spawn_blocking(move || {
+        let input = packages.input(&selected_plugin, &selected, &component)?;
         let http = if method == InputMethod::CanResolve {
             None
         } else {
             http_config.grant(&input, &selected, &component)?
         };
-        Ok::<_, Error>((input, capacity.reserve(&plugin)?, http))
+        Ok::<_, Error>((input, http))
     })
     .await??;
-    if let Some(http) = &http {
+    if let Some(http) = &mut http {
+        http.managed = matches!(method, InputMethod::Discover | InputMethod::Acquire);
+        if http.managed
+            && let Some(until) = http.check_cooldown().await?
+        {
+            return Err(ProviderWait(until).into());
+        }
         let bindings = http.credentials();
         match method {
             InputMethod::Acquire => params["options"]["credentials"] = bindings,
             _ => params["credentials"] = bindings,
         }
     }
+    let mut admission = task::spawn_blocking(move || capacity.reserve(&plugin)).await??;
     let mut console_signals = if matches!(method, InputMethod::CanResolve | InputMethod::Resolve) {
         Some((
             signal(SignalKind::terminate())?,
@@ -190,7 +209,6 @@ async fn invoke(
         // The Operations worker drains its claimed Attempt at shutdown.
         None
     };
-    let mut admission = admission;
     let (mut child, info, ready) = sandbox(input, admission.as_ref())?;
     // The launcher is already a member of the reserved group by the time
     // spawn returns. Other processes can now count its physical reservation.
@@ -224,7 +242,14 @@ async fn invoke(
         stopped = stop => stopped.and(Err(Error::msg("Plugin invocation authority revoked"))),
     };
     stop_namespace(&namespace, &mut child).await?;
-    Ok(json!({ "revision": revision, "invocation": invocation, "result": result? }))
+    let result = result?;
+    if result["error"]["tag"] == "rate-limited"
+        && result["error"]["value"]["retryable"] == true
+        && let Some(until) = http.and_then(|http| http.blocked_until)
+    {
+        return Err(ProviderWait(until).into());
+    }
+    Ok(json!({ "revision": revision, "invocation": invocation, "result": result }))
 }
 
 async fn namespace_pidfd(info: tokio::net::UnixStream, launcher: u32) -> Result<AsyncFd<OwnedFd>> {

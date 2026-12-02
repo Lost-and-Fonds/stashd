@@ -129,7 +129,12 @@ if ($mode === 'invalid-method') {
 } elseif ($lifecycle === 'acquire') {
     need($credentials[0]['name'] === 'session');
     $io = fn (string $method, array $args = []) => $rpc("io-host.$method", $args);
-    $binary = $expectPayload($request('/data', $credential));
+    $download = $request('/data', $credential);
+    if ($download === ['error' => 'rate-limited']) {
+        $reply(['error' => ['tag' => 'rate-limited', 'value' => ['message' => 'Provider cooling down', 'retryable' => true]]]);
+        exit;
+    }
+    $binary = $expectPayload($download);
     $area = $io('open-staging-area');
     $writer = $io('staging-area.create', ['self' => $area, 'media-type' => 'application/octet-stream',
         'metadata' => []])['ok'];

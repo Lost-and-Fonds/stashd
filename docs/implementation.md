@@ -103,8 +103,9 @@ specifications distinguishable from verified behaviour.
 The [coverage matrix](coverage.md) distinguishes current Rust evidence from
 reference results. A milestone commits only coherent implemented behaviour.
 
-The next enabling work includes Discovery and acquisition reconciliation,
-provider cooldowns, and reconciliation of damaged archival evidence. Helpers,
+Scheduled HTTP Input work now shares a durable origin-wide cooldown and can
+resume the same Demand without a retry debit. The next enabling work includes
+Discovery/acquisition reconciliation and damaged archival evidence. Helpers,
 custody-bearing cancellation, and whole-deployment budgets remain open.
 The [storage qualification](storage.md) records what local deployment
 assumptions are proven. [Migration readiness](migration.md) identifies state

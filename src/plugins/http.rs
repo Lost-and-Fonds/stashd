@@ -3,11 +3,12 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use laravel::config::Section;
+use laravel::db::query;
 use laravel::{Error, Result, task};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Method, Url};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use serde::Deserialize;
@@ -47,6 +48,8 @@ pub(super) struct Http {
     policy: Policy,
     origin: Url,
     remaining: u64,
+    pub managed: bool,
+    pub blocked_until: Option<i64>,
 }
 
 pub(super) struct Request {
@@ -163,6 +166,8 @@ impl HttpConfig {
             policy,
             origin,
             remaining: TRANSFER_BUDGET,
+            managed: false,
+            blocked_until: None,
         }))
     }
 }
@@ -180,6 +185,16 @@ impl Http {
             self.remaining = remaining;
             true
         })
+    }
+
+    pub async fn check_cooldown(&self) -> Result<Option<i64>> {
+        let origin = &self.policy.origin;
+        query!(
+            "SELECT ceil(extract(epoch FROM blocked_until)*1000)::bigint FROM provider_cooldowns
+             WHERE origin={origin} AND blocked_until>clock_timestamp()"
+        )
+        .scalar::<i64>()
+        .await
     }
 
     pub async fn request(
@@ -242,6 +257,12 @@ impl Http {
             header.set_sensitive(true);
             headers.insert(AUTHORIZATION, header);
         }
+        if self.managed {
+            self.blocked_until = self.check_cooldown().await.map_err(|_| unavailable())?;
+            if self.blocked_until.is_some() {
+                return Err(json!({"error":"rate-limited"}));
+            }
+        }
         let host = self.origin.domain().expect("grant has DNS authority");
         let port = self
             .origin
@@ -274,7 +295,23 @@ impl Http {
             401 | 403 if credential.is_some() => {
                 return Err(json!({"error":"authentication-rejected"}));
             }
-            429 => return Err(json!({"error":"rate-limited"})),
+            429 => {
+                if self.managed {
+                    let origin = &self.policy.origin;
+                    let seconds = retry_delay(response.headers());
+                    self.blocked_until = query!(
+                        "INSERT INTO provider_cooldowns (origin, blocked_until)
+                         VALUES ({origin}, clock_timestamp()+{seconds}*interval '1 second')
+                         ON CONFLICT (origin) DO UPDATE SET blocked_until=
+                             greatest(provider_cooldowns.blocked_until, excluded.blocked_until)
+                         RETURNING ceil(extract(epoch FROM blocked_until)*1000)::bigint"
+                    )
+                    .scalar::<i64>()
+                    .await
+                    .map_err(|_| unavailable())?;
+                }
+                return Err(json!({"error":"rate-limited"}));
+            }
             _ => {}
         }
         let headers = response
@@ -320,6 +357,25 @@ impl Http {
             size,
         })
     }
+}
+
+fn retry_delay(headers: &HeaderMap) -> i64 {
+    let delay = headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Some(value.parse::<u64>().unwrap_or(u64::MAX));
+            }
+            let date = httpdate::parse_http_date(value).ok()?;
+            Some(
+                date.duration_since(SystemTime::now())
+                    .map_or(0, |duration| {
+                        duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
+                    }),
+            )
+        });
+    delay.unwrap_or(30).clamp(1, 86_400) as i64
 }
 
 fn read_policy(directory: &Path) -> Result<Option<Policy>> {
