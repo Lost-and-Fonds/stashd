@@ -169,7 +169,7 @@ def pressure(workspace, url, sql):
                     WHERE t.ended_at IS NULL
                 )
             """)
-            wait_for(lambda target, reason: target == 1 and reason == "NoEligibleWork", after=recovered)
+            wait_for(lambda target, reason: target == 0 and reason == "NoEligibleWork", after=recovered)
             worker.send_signal(signal.SIGTERM)
             assert worker.wait(timeout=10) == 0, log.read_text()
         finally:
@@ -189,6 +189,7 @@ def backfill(workspace, url, sql):
            "STASHD_OPERATIONS_CPU_MILLICORES": "1750", "TOKIO_WORKER_THREADS": "2"}
     cli(env, "migrate", "--force")
     reply(env, "vault:init")
+    assert cli(env, "operations:work", "--adaptive").stdout == ""
     source = workspace / "payload"
     source.write_bytes(b"checkpoint")
     first, preferred = [

@@ -12,6 +12,7 @@ pub(crate) mod custody;
 mod execution;
 pub(crate) mod host;
 pub(crate) mod models;
+mod operating_points;
 mod status;
 pub(crate) mod supervisor;
 pub mod telemetry;

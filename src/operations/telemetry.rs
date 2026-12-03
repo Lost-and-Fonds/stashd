@@ -17,7 +17,7 @@ pub use linux::{
     ByteRate, CgroupResources, Pressure, ResourceSampler, Resources, Storage, VisibleLimit,
 };
 
-#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Workload {
     FilesystemDiscovery,

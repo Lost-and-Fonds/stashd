@@ -9,6 +9,7 @@ use tokio::task::JoinSet;
 use super::capacity::{Bundle, CapacityReason as Reason, Policy, Pool};
 use super::execution::{Claim, ClaimLane, claim_reserved, next_workload};
 use super::models::JobType;
+use super::operating_points::OperatingPoints;
 use super::telemetry::{
     self, AcquisitionPhase, Activity, Disposition, ResourceSampler, Resources, Workload,
 };
@@ -16,7 +17,10 @@ use super::{ATTEMPT_LEASE, AssignmentId, Attempt, WorkerId};
 use crate::plugins::{CapacityBusy, CapacityConfig};
 
 const WINDOW: Duration = Duration::from_secs(2);
+const DEDICATED_WINDOW: Duration = Duration::from_secs(1);
 const IDLE_POLL: Duration = Duration::from_millis(250);
+const QUIET_POLL: Duration = Duration::from_secs(1);
+const QUIET_SAMPLE: Duration = Duration::from_secs(10);
 const MAX_BYPASSES: u8 = 3;
 
 pub(crate) struct Settings {
@@ -82,6 +86,27 @@ where
     let mut excluded = Vec::new();
     let mut reached_target = false;
     let mut progress = Progress::new();
+    let mut idle = settings.fixed.is_none();
+    let mut waking = None;
+    let hint_directory = policy
+        .hint_directory
+        .clone()
+        .filter(|_| settings.fixed.is_none());
+    let mut saved = if let Some(directory) = hint_directory.clone() {
+        match task::spawn_blocking(move || OperatingPoints::read(&directory)).await {
+            Ok(Ok(hint)) => hint,
+            _ => {
+                tracing::warn!("Ignoring unreadable Operations hint");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut static_budget = None;
+    if idle {
+        governor.target = 0;
+    }
 
     loop {
         while let Some(result) = tasks.try_join_next() {
@@ -120,7 +145,49 @@ where
                 }
             }
             telemetry::capacity(pool.status(0, budget, external, drain_reason()));
+            if error.is_none()
+                && governor.hint_changed
+                && let (Some(directory), Some(envelope)) = (hint_directory, static_budget)
+            {
+                let hint = OperatingPoints::new(envelope, governor.retained);
+                if !matches!(
+                    task::spawn_blocking(move || hint.save(&directory)).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::warn!("Could not save Operations hint");
+                }
+            }
             return error.map_or(Ok(()), Err);
+        }
+        if idle && Instant::now() >= next_claim {
+            match tokio::time::timeout(
+                Duration::from_millis(policy.responsiveness_ms),
+                next_workload(ClaimLane::Ordinary(&excluded), None),
+            )
+            .await
+            {
+                Ok(Ok(Some(workload))) => {
+                    waking = Some(workload);
+                    idle = false;
+                    next_sample = Instant::now();
+                }
+                Ok(Ok(None)) if !settings.watch => return Ok(()),
+                Err(failure) if !settings.watch => return Err(failure.into()),
+                Ok(Ok(None)) | Err(_) => next_claim = Instant::now() + QUIET_POLL,
+                Ok(Err(failure)) => {
+                    error = Some(failure);
+                    continue;
+                }
+            }
+        }
+        if idle && Instant::now() < next_sample {
+            tokio::time::sleep(
+                next_sample
+                    .min(next_claim)
+                    .saturating_duration_since(Instant::now()),
+            )
+            .await;
+            continue;
         }
         if Instant::now() >= next_sample {
             let sampled = sample(sampler, &settings.vault).await;
@@ -137,6 +204,14 @@ where
                 }
             }
             let ceiling = policy.budget(&resources, database);
+            if static_budget != Some(ceiling) {
+                governor.hint_changed |= !governor.retained.is_empty();
+                governor.retained = saved
+                    .take()
+                    .filter(|hint| hint.envelope == ceiling)
+                    .map_or_else(Default::default, |hint| hint.targets);
+                static_budget = Some(ceiling);
+            }
             let mut constraints = std::collections::BTreeMap::new();
             excluded.clear();
             for (workload, job) in Workload::ORDINARY {
@@ -158,7 +233,20 @@ where
             budget = policy.observed_budget(ceiling, &resources, pool.reserved_memory());
             inhibit = policy.stop(&resources);
             let rate = progress.window(governor.trial.as_ref().map(|trial| trial.before));
-            if settings.fixed.is_none() {
+            let dedicated = settings.fixed.is_none() && policy.dedicated_envelope(&resources);
+            let window = if dedicated { DEDICATED_WINDOW } else { WINDOW };
+            if let Some(workload) = waking.take() {
+                let healthy = inhibit.is_none()
+                    && policy.pressure(&resources).is_none()
+                    && !telemetry::recent_slow(
+                        Activity::Claim,
+                        WINDOW * 2,
+                        Duration::from_millis(policy.responsiveness_ms),
+                    );
+                reason = governor.begin_burst(dedicated && healthy, workload, budget);
+            } else if idle {
+                reason = Reason::NoEligibleWork;
+            } else if settings.fixed.is_none() {
                 let limit = Duration::from_millis(policy.responsiveness_ms);
                 let full = reached_target || tasks.len() >= governor.target as usize;
                 let probe = if full || governor.target > 1 {
@@ -210,7 +298,7 @@ where
                     _ => None,
                 };
                 let ready = waiting.is_some();
-                let idle = matches!(probe, Some(Ok(None))) && tasks.is_empty();
+                let no_backlog = matches!(probe, Some(Ok(None))) && tasks.is_empty();
                 let pair_constraint = if governor.target == 1 {
                     rate.zip(waiting).and_then(|(current, waiting)| {
                         budget.pair_constraint(current.workload, waiting)
@@ -221,13 +309,14 @@ where
                 let slow = probe.is_some_and(|result| result.is_err())
                     || [Activity::Claim, Activity::Renew, Activity::CustodyRenew]
                         .into_iter()
-                        .any(|activity| telemetry::recent_slow(activity, WINDOW * 2, limit));
+                        .any(|activity| telemetry::recent_slow(activity, window * 2, limit));
                 let pressure = inhibit
                     .or_else(|| policy.pressure(&resources))
                     .or(slow.then_some(Reason::ControlLatency));
+                governor.dedicated = dedicated;
                 reason = governor.observe(
                     ready,
-                    idle,
+                    no_backlog,
                     full && pair_constraint.is_none(),
                     pressure,
                     policy.can_grow(&resources),
@@ -249,7 +338,7 @@ where
                 inhibit.unwrap_or(reason),
             ));
             telemetry::record_resources(resources);
-            next_sample = Instant::now() + WINDOW;
+            next_sample = Instant::now() + if idle { QUIET_SAMPLE } else { window };
             // Recheck SIGTERM and completed tasks before starting a durable claim.
             continue;
         }
@@ -298,6 +387,11 @@ where
                     if tasks.is_empty() && !settings.watch {
                         return Ok(());
                     }
+                    if tasks.is_empty() && settings.fixed.is_none() {
+                        idle = true;
+                        governor.target = 0;
+                        next_sample = Instant::now() + QUIET_SAMPLE;
+                    }
                     reason = Reason::NoEligibleWork;
                 }
                 Ok(Claim::Blocked {
@@ -321,7 +415,7 @@ where
                     continue;
                 }
             }
-            next_claim = Instant::now() + IDLE_POLL;
+            next_claim = Instant::now() + if idle { QUIET_POLL } else { IDLE_POLL };
             telemetry::capacity(pool.status(governor.target, budget, external, reason));
         }
         if !settings.watch && inhibit.is_some() && tasks.is_empty() {
@@ -445,6 +539,9 @@ struct Governor {
     idle: u8,
     cooldown: u8,
     trial: Option<Trial>,
+    dedicated: bool,
+    retained: std::collections::BTreeMap<Workload, u32>,
+    hint_changed: bool,
 }
 
 struct Trial {
@@ -464,6 +561,36 @@ impl Governor {
             idle: 0,
             cooldown: 0,
             trial: None,
+            dedicated: false,
+            retained: Default::default(),
+            hint_changed: false,
+        }
+    }
+
+    fn begin_burst(&mut self, dedicated: bool, workload: Workload, budget: Bundle) -> Reason {
+        self.dedicated = dedicated;
+        self.healthy = 0;
+        self.unhealthy = 0;
+        self.idle = 0;
+        self.trial = None;
+        self.baseline = None;
+        self.cooldown = 0;
+        self.target = 1;
+        if !dedicated {
+            return Reason::Starting;
+        }
+        let fit = budget.slots_for(workload, self.maximum).max(1);
+        if let Some(previous) = self.retained.get(&workload).filter(|&&value| value > 1) {
+            self.target = (*previous).min(fit);
+            return Reason::RetainedOperatingPoint;
+        }
+        self.target = fit.div_ceil(2).min(4);
+        Reason::DedicatedBurst
+    }
+
+    fn retain(&mut self, workload: Workload) {
+        if self.dedicated {
+            self.hint_changed |= self.retained.insert(workload, self.target) != Some(self.target);
         }
     }
 
@@ -491,6 +618,8 @@ impl Governor {
                 self.trial = None;
                 self.unhealthy = 0;
                 self.cooldown = 2;
+                self.hint_changed |= !self.retained.is_empty();
+                self.retained.clear();
             }
             return reason;
         }
@@ -510,8 +639,10 @@ impl Governor {
                     if (first + after.per_second) / 2.0 < required {
                         self.target -= 1;
                         self.cooldown = 3;
+                        self.retain(after.workload);
                         return Reason::ThroughputRegressed;
                     }
+                    self.retain(after.workload);
                     return Reason::ThroughputImproved;
                 }
                 trial.first = Some(after.per_second);
@@ -537,7 +668,10 @@ impl Governor {
             }
             self.baseline = Some(before);
             self.healthy += 1;
-            if self.healthy >= 2 {
+            if self.healthy >= if self.dedicated { 1 } else { 2 } {
+                if self.target > 1 && before.phase.is_none() {
+                    self.retain(before.workload);
+                }
                 self.target += 1;
                 self.healthy = 0;
                 self.trial = Some(Trial {
@@ -598,6 +732,51 @@ mod tests {
             governor.observe(true, false, true, None, true, Some(wrong));
         }
         assert_eq!(governor.target, 1);
+    }
+
+    #[test]
+    fn dedicated_burst_uses_bundles_and_can_reuse_a_validated_point() {
+        let mut governor = Governor::new(None, 8);
+        let budget = Bundle {
+            cpu_millicores: 5100,
+            memory_bytes: 4 * 1024 * 1024 * 1024,
+            io: 8,
+            network: 8,
+            database: 8,
+            external: 8,
+        };
+        assert_eq!(
+            governor.begin_burst(false, Workload::Fixity, budget),
+            Reason::Starting
+        );
+        assert_eq!(governor.target, 1);
+        assert_eq!(
+            governor.begin_burst(true, Workload::Fixity, budget),
+            Reason::DedicatedBurst
+        );
+        assert_eq!(governor.target, 3);
+        governor.observe(true, false, true, None, true, fixity(10.0));
+        governor.observe(true, false, true, None, true, fixity(15.0));
+        assert_eq!(
+            governor.observe(true, false, true, None, true, fixity(15.0)),
+            Reason::ThroughputImproved
+        );
+        assert_eq!(
+            governor.begin_burst(true, Workload::Fixity, budget),
+            Reason::RetainedOperatingPoint
+        );
+        assert_eq!(governor.target, 4);
+        assert_eq!(
+            governor.begin_burst(true, Workload::FilesystemAcquisition, budget),
+            Reason::DedicatedBurst
+        );
+        assert_eq!(governor.target, 2); // Two I/O weights per acquisition bound the cold start.
+        let restricted = Bundle {
+            memory_bytes: 256 * 1024 * 1024,
+            ..budget
+        };
+        governor.begin_burst(true, Workload::Fixity, restricted);
+        assert_eq!(governor.target, 2);
     }
 
     #[test]

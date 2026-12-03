@@ -12,6 +12,10 @@ const MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Section)]
 pub(crate) struct Policy {
+    #[env("STASHD_OPERATIONS_DEDICATED", default = false)]
+    pub(super) dedicated: bool,
+    #[env("STASHD_OPERATIONS_HINT_DIRECTORY")]
+    pub(super) hint_directory: Option<std::path::PathBuf>,
     #[env("STASHD_OPERATIONS_MAX_ATTEMPTS", default = 8)]
     maximum: u32,
     #[env("STASHD_OPERATIONS_CPU_MILLICORES")]
@@ -46,6 +50,10 @@ impl Policy {
                 .network_target
                 .is_some_and(|target| target == 0 || target > 1_048_576)
             || !(20..=2000).contains(&self.responsiveness_ms)
+            || self
+                .hint_directory
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute() || !self.dedicated)
             || database < 3
         {
             return Err(Error::msg(
@@ -70,12 +78,13 @@ impl Policy {
                     .unwrap_or(u64::MAX),
             )
             .min(self.cpu.unwrap_or(u64::MAX));
-        let memory = self.memory.unwrap_or(2048) * MIB;
-        let memory = memory.min(
-            group
-                .and_then(|group| group.visible_memory_limit_bytes.minimum)
-                .unwrap_or(memory),
-        );
+        let detected = group.and_then(|group| group.visible_memory_limit_bytes.minimum);
+        let memory = self
+            .memory
+            .map(|mib| mib * MIB)
+            .or(detected.filter(|_| self.dedicated_envelope(resources)))
+            .unwrap_or(2048 * MIB);
+        let memory = memory.min(detected.unwrap_or(memory));
         let headroom = self.memory_headroom * MIB;
         Bundle {
             cpu_millicores: (cpu * (100 - self.cpu_headroom) / 100).max(u64::from(cpu > 0)),
@@ -85,6 +94,15 @@ impl Policy {
             database: database - 2,
             external: self.maximum,
         }
+    }
+
+    pub(super) fn dedicated_envelope(&self, resources: &Resources) -> bool {
+        self.dedicated
+            && self.can_grow(resources)
+            && resources.cgroup.as_ref().is_some_and(|group| {
+                group.visible_cpu_limit_millicores.minimum.is_some()
+                    && group.visible_memory_limit_bytes.minimum.is_some()
+            })
     }
 
     pub(super) fn observed_budget(
@@ -131,9 +149,10 @@ impl Policy {
         } else if pressure
             .cpu_some_avg10_percent
             .is_some_and(|value| value >= 10.0)
-            || resources
-                .host_cpu_busy_percent
-                .is_some_and(|value| value >= 90.0)
+            || !self.dedicated_envelope(resources)
+                && resources
+                    .host_cpu_busy_percent
+                    .is_some_and(|value| value >= 90.0)
         {
             Some(CapacityReason::CpuPressure)
         } else if self
@@ -177,7 +196,7 @@ fn memory_available(resources: &Resources) -> Option<u64> {
         .min()
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Bundle {
     pub cpu_millicores: u64,
     pub memory_bytes: u64,
@@ -188,6 +207,17 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    pub(super) fn slots_for(self, workload: Workload, maximum: u32) -> u32 {
+        let unit = Self::for_work(workload, self);
+        let mut resources = Self::default();
+        for slots in 0..maximum {
+            resources = resources.combine(unit, true);
+            if resources.exceeds(self).is_some() {
+                return slots;
+            }
+        }
+        maximum
+    }
     pub(super) fn single_constraint(self, workload: Workload) -> Option<CapacityReason> {
         Self::for_work(workload, self).exceeds(self)
     }
@@ -258,6 +288,8 @@ impl Bundle {
 #[serde(rename_all = "snake_case")]
 pub enum CapacityReason {
     Starting,
+    DedicatedBurst,
+    RetainedOperatingPoint,
     Fixed,
     NoEligibleWork,
     Target,
