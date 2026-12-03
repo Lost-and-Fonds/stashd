@@ -97,6 +97,10 @@ pub(crate) async fn run_input(
     reference: String,
     deadline: Duration,
 ) -> Result<Value> {
+    let _host = laravel::config()
+        .section::<crate::operations::host::HostConfig>()
+        .lock(false)
+        .await?;
     let source = json!({ "reference": reference, "values": [] });
     let args = match method {
         InputMethod::CanResolve => json!({"source": source}),

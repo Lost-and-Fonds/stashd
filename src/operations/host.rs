@@ -15,15 +15,11 @@ pub(crate) struct HostConfig {
 impl HostConfig {
     /// The operator provisions one stable inode and shares it across host mount namespaces.
     pub(crate) async fn lock(&self, exclusive: bool) -> Result<Option<File>> {
-        let Some(path) = self.lock.clone() else {
-            return if exclusive {
-                Err(Error::msg(
-                    "Set STASHD_OPERATIONS_LOCK to the shared host lock file",
-                ))
-            } else {
-                Ok(None)
-            };
-        };
+        let explicit = self.lock.is_some();
+        let path = self
+            .lock
+            .clone()
+            .unwrap_or_else(|| "/run/lock/stashd-operations".into());
         let deployment = laravel::config()
             .section::<crate::plugins::CapacityConfig>()
             .deployment()
@@ -34,13 +30,21 @@ impl HostConfig {
                     "STASHD_OPERATIONS_LOCK requires an absolute path",
                 ));
             }
-            let file = File::from(openat2(
+            let opened = openat2(
                 CWD,
                 path,
                 OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
                 ResolveFlags::NO_SYMLINKS,
-            )?);
+            );
+            let file = match opened {
+                Ok(fd) => File::from(fd),
+                Err(rustix::io::Errno::NOENT) if !explicit && !exclusive => return Ok(None),
+                Err(rustix::io::Errno::NOENT) if !explicit => {
+                    return Err(Error::msg("Provision /run/lock/stashd-operations or set STASHD_OPERATIONS_LOCK to the shared host lock file"));
+                }
+                Err(error) => return Err(error.into()),
+            };
             if !file.metadata()?.is_file() {
                 return Err(Error::msg("STASHD_OPERATIONS_LOCK must be a regular file"));
             }
@@ -51,17 +55,14 @@ impl HostConfig {
             };
             match flock(&file, mode) {
                 Ok(()) => {
-                    if exclusive {
-                        let mut binding = String::new();
-                        (&file).take(4097).read_to_string(&mut binding)?;
-                        let name = binding.trim_end_matches('\n');
-                        let configured = deployment.as_deref().and_then(std::path::Path::to_str);
-                        if binding.len() > 4096
-                            || deployment.is_some() && configured.is_none()
-                            || configured.unwrap_or("") != name
-                        {
-                            return Err(Error::msg("The host lock must name the configured plugin cgroup, or be empty for local-only execution"));
-                        }
+                    let mut binding = String::new();
+                    (&file).take(4097).read_to_string(&mut binding)?;
+                    let configured = deployment.as_deref().and_then(std::path::Path::to_str);
+                    if binding.len() > 4096
+                        || deployment.is_some() && configured.is_none()
+                        || configured.unwrap_or("") != binding.trim_end_matches('\n')
+                    {
+                        return Err(Error::msg("The host lock must name the configured plugin cgroup, or be empty for local-only execution"));
                     }
                     Ok(Some(file))
                 }

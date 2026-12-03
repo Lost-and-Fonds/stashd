@@ -79,6 +79,10 @@ async fn custody_prepare(
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
+    let _host = laravel::config()
+        .section::<operations::host::HostConfig>()
+        .lock(false)
+        .await?;
     let root = config.root()?;
     let prepared =
         task::spawn_blocking(move || custody::prepare(&root, &request, &source)).await??;
