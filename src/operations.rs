@@ -14,7 +14,7 @@ mod status;
 mod workers;
 
 pub use admission::admit;
-pub(crate) use admission::{admit_ordered, admit_saved, promote};
+pub(crate) use admission::{admit_ordered, admit_saved, promote_assignment};
 pub use execution::{Attempt, Outcome, finish, renew};
 pub(crate) use execution::{blocking, checkpoint, claim, wait_for_revocation};
 pub(crate) use execution::{custody_offer, finish_published};

@@ -143,15 +143,22 @@ pub struct Staged {
     pub evidence: Evidence,
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Publication {
+    Skipped,
+    Published,
+}
+
 impl Staged {
-    pub fn publish(&self, destination: &Destination, relative: &str) -> Result<&'static str> {
+    pub(super) fn publish(&self, destination: &Destination, relative: &str) -> Result<Publication> {
         let (directory, _) = destination.parent(relative, false)?;
         same_inode(&self.directory, &directory)?;
         match &self.file {
             Pending::Existing(existing) => {
                 let current = open(&directory, &self.name, OFlags::PATH)?;
                 same_inode(&current, existing)?;
-                Ok("skipped")
+                Ok(Publication::Skipped)
             }
             Pending::New(file) => {
                 linkat(
@@ -161,7 +168,7 @@ impl Staged {
                     &self.name,
                     AtFlags::SYMLINK_FOLLOW,
                 )?;
-                Ok("published")
+                Ok(Publication::Published)
             }
         }
     }

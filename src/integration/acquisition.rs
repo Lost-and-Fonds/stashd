@@ -16,8 +16,8 @@ use crate::records_and_archives::custody::{
 };
 use crate::records_and_archives::{Vault, publication_boundary};
 
+use super::models::{Component, RunId, SourceId, TransactionId};
 use super::{external, filesystem, separate};
-use persistence::{Component, RunId, SourceId, TransactionId};
 use uuid::Uuid;
 
 pub const ACQUISITION: &str = "acquisition.filesystem-file.v1";
@@ -280,7 +280,7 @@ async fn external_source(
         .as_str()
         .ok_or_else(|| Error::msg("Missing discovered Item identity"))?;
     if format!("{:x}", Sha256::digest(source.as_bytes())) != job.source.0
-        || Uuid::parse_str(&discovered.run)? != job.run.0
+        || discovered.run != job.run
     {
         return Err(Error::msg(
             "External acquisition does not match the discovery observation",

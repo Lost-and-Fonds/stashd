@@ -1,104 +1,13 @@
 use laravel::db::{self, AnyTransaction, IntoExpr, col, excluded, exists, union_all};
-use laravel::model::{BelongsTo, HasMany, model};
 use laravel::{Error, Result};
 use laravel_postgres::{self as pg, Insert, ProjectExt, SelectExt, Update, Wait};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use serde::Serialize;
 
+use crate::integration::models::{
+    AcquisitionRow, CatalogueSource, Component, DiscoveryItem, DiscoveryRun, Input, InputId, RunId,
+    SourceId, TransactionId,
+};
 use crate::operations::models::{Assignment, AssignmentId, Demand, Document};
-
-macro_rules! uuid_id {
-    ($($name:ident),+) => {$(
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, laravel::Newtype)]
-        #[serde(transparent)]
-        pub(super) struct $name(pub(super) Uuid);
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
-        }
-    )+};
-}
-uuid_id!(InputId, RunId, TransactionId, SourceRowId, ObservationId);
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, laravel::Newtype)]
-#[serde(transparent)]
-pub(super) struct SourceId(pub(super) String);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, laravel::Enum)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Component {
-    Filesystem,
-    External,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, laravel::Enum)]
-#[serde(rename_all = "lowercase")]
-enum Intent {
-    Complete,
-    Refresh,
-}
-
-#[model(table = "inputs")]
-struct Input {
-    pub id: InputId,
-    pub component: Component,
-    pub root: Option<String>,
-    #[has_many]
-    pub runs: HasMany<DiscoveryRun>,
-}
-
-#[model(table = "discovery_runs")]
-struct DiscoveryRun {
-    pub id: RunId,
-    pub input_id: InputId,
-    pub assignment_id: AssignmentId,
-    pub continuation: Option<String>,
-    pub coverage: Option<Document>,
-    pub batches: i32,
-    pub intent: Intent,
-    pub abandoned_at: Option<laravel::time::Timestamp>,
-    #[belongs_to]
-    pub input: BelongsTo<Input>,
-    #[belongs_to]
-    pub assignment: BelongsTo<Assignment>,
-    #[has_many(foreign_key = "run_id")]
-    pub observations: HasMany<DiscoveryItem>,
-}
-
-#[model(table = "discovery_items")]
-struct DiscoveryItem {
-    #[key]
-    pub model_id: ObservationId,
-    pub run_id: RunId,
-    pub input_id: InputId,
-    pub source_id: SourceId,
-    pub observation: Document,
-    #[belongs_to(foreign_key = "run_id")]
-    pub run: BelongsTo<DiscoveryRun>,
-}
-
-#[model(table = "catalogue_sources")]
-struct CatalogueSource {
-    #[key]
-    pub model_id: SourceRowId,
-    pub input_id: InputId,
-    pub source_id: SourceId,
-    pub item_uri: String,
-    #[belongs_to]
-    pub input: BelongsTo<Input>,
-}
-
-#[model(table = "acquisitions")]
-struct AcquisitionRow {
-    #[key]
-    pub transaction_id: TransactionId,
-    pub run_id: RunId,
-    pub source_id: SourceId,
-    pub assignment_id: AssignmentId,
-    #[belongs_to(foreign_key = "run_id")]
-    pub run: BelongsTo<DiscoveryRun>,
-    #[belongs_to]
-    pub assignment: BelongsTo<Assignment>,
-}
 
 #[derive(db::FromRow)]
 pub(super) struct Admission {

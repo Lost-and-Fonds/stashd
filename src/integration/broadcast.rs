@@ -4,18 +4,88 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use laravel::db::{self, query};
+use laravel::db::{self, IntoExpr, Json, excluded, exists, expr};
+use laravel::model::{BelongsTo, HasMany, model};
 use laravel::{Error, Result, task};
+use laravel_postgres::{self as pg, Insert, ProjectExt, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::catalogue::{Stash, StashId, StashInput};
+use crate::identifiers::uuid_ids;
+use crate::operations::models::{Assignment, AssignmentId, Demand};
 use crate::operations::{self, Attempt, Priority, WorkKey};
-use crate::records_and_archives::{Pin, Vault};
+use crate::records_and_archives::{AssetObjectId, ItemObjectId, Pin, Vault, VaultId, Version};
 
-use super::{filesystem, separate};
-use destination::{Destination, fold};
+use super::models::{
+    AcquisitionRow, CatalogueSource, Component, DiscoveryItem, DiscoveryRun, Input,
+};
+use super::{RootKind, check_configured_roots, filesystem, separate};
+use destination::{Destination, Publication, fold};
 
 pub const BROADCAST: &str = "integration.filesystem-broadcast.v1";
+
+uuid_ids!(pub(crate) BroadcastId, SelectionId);
+uuid_ids!(BroadcastEntryId, BroadcastNameId);
+
+#[model(table = "broadcasts")]
+pub(super) struct Broadcast {
+    pub id: BroadcastId,
+    pub root: String,
+    #[has_many]
+    pub selections: HasMany<BroadcastSelection>,
+}
+
+#[model(table = "broadcast_selections")]
+pub(super) struct BroadcastSelection {
+    pub id: SelectionId,
+    pub broadcast_id: BroadcastId,
+    pub vault_id: VaultId,
+    pub assignment_id: Option<AssignmentId>,
+    #[belongs_to]
+    pub broadcast: BelongsTo<Broadcast>,
+    #[belongs_to]
+    pub assignment: BelongsTo<Option<Assignment>>,
+    #[has_many(foreign_key = "selection_id")]
+    entries: HasMany<BroadcastEntry>,
+    #[has_many(foreign_key = "selection_id")]
+    names: HasMany<BroadcastName>,
+}
+
+#[model(table = "broadcast_entries")]
+struct BroadcastEntry {
+    #[key]
+    model_id: BroadcastEntryId,
+    selection_id: SelectionId,
+    item_id: ItemObjectId,
+    item_version: Version,
+    asset_id: Option<AssetObjectId>,
+    asset_version: Option<Version>,
+    path: Option<String>,
+    report: Option<Json<Report>>,
+    #[belongs_to(foreign_key = "selection_id")]
+    selection: BelongsTo<BroadcastSelection>,
+}
+
+#[model(table = "broadcast_names")]
+struct BroadcastName {
+    #[key]
+    model_id: BroadcastNameId,
+    selection_id: SelectionId,
+    folded: String,
+    path: String,
+    directory: bool,
+    #[belongs_to(foreign_key = "selection_id")]
+    selection: BelongsTo<BroadcastSelection>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Report {
+    path: String,
+    sha512: String,
+    size: u64,
+    status: Publication,
+}
 
 pub async fn create_broadcast(root: PathBuf, vault: PathBuf) -> Result<Value> {
     let (root, vault) = task::spawn_blocking(move || {
@@ -29,102 +99,157 @@ pub async fn create_broadcast(root: PathBuf, vault: PathBuf) -> Result<Value> {
         .to_str()
         .ok_or_else(|| Error::msg("Broadcast root must have a UTF-8 name"))?;
     let id = db::transaction(async |tx| {
-        query!(tx, "LOCK TABLE inputs, broadcasts IN SHARE ROW EXCLUSIVE MODE").statement().await?;
-        for other in query!(tx, "SELECT root FROM broadcasts WHERE root <> {root_text} UNION ALL SELECT root FROM inputs WHERE root IS NOT NULL")
-            .select_as::<String>().await? {
-            separate(&root, Path::new(&other))?;
-            separate(&vault, Path::new(&other))?;
-        }
-        query!(tx,
-            "INSERT INTO broadcasts (root) VALUES ({root_text})
-             ON CONFLICT (root) DO UPDATE SET root=excluded.root RETURNING id::text"
-        ).scalar::<String>().await?.ok_or_else(|| Error::msg("Broadcast configuration not stored"))
-    }).await?;
+        check_configured_roots(tx, &root, &vault, root_text, RootKind::Broadcast).await?;
+        Insert::new()
+            .value(Broadcast::root, root_text)
+            .conflict_update(
+                &[Broadcast::root.name()],
+                None,
+                Update::new().expression(Broadcast::root, excluded(Broadcast::root.name())),
+                [Broadcast::id],
+            )?
+            .on(tx)?
+            .scalar::<BroadcastId>()
+            .await?
+            .ok_or_else(|| Error::msg("Broadcast configuration not stored"))
+    })
+    .await?;
     Ok(
         json!({ "id": id, "kind": "broadcast", "component": "filesystem", "settings": { "root": root_text } }),
     )
 }
 
-pub async fn select_stash(stash: &str, broadcast: &str, vault_root: PathBuf) -> Result<Value> {
+pub async fn select_stash(
+    stash: StashId,
+    broadcast: BroadcastId,
+    vault_root: PathBuf,
+) -> Result<Value> {
     let vault = task::spawn_blocking(move || {
-        Ok::<_, Error>(Vault::open(&vault_root)?.identity().urn().to_owned())
+        Ok::<_, Error>(VaultId(
+            Vault::open(&vault_root)?.identity().urn().to_owned(),
+        ))
     })
     .await??;
     db::transaction(async |tx| {
-        if query!(tx, "SELECT EXISTS (SELECT 1 FROM stashes WHERE id={stash}::text::uuid)").scalar::<bool>().await? != Some(true) {
+        if !Stash::query().filter(Stash::id.eq(stash)).exists().await? {
             return Err(Error::msg("Stash not found"));
         }
-        if query!(tx, "SELECT EXISTS (
-            SELECT 1 FROM stash_inputs a JOIN discovery_runs r USING(input_id)
-            JOIN acquisitions c ON c.run_id=r.id JOIN demands d ON d.assignment_id=c.assignment_id
-            WHERE a.stash_id={stash}::text::uuid AND d.result IS NOT NULL
-              AND d.input->>'vault'={vault} AND d.result->>'status' IN ('preserved','partial')
-              AND EXISTS (SELECT 1 FROM inputs i WHERE i.id=a.input_id AND i.component='external')
-        )").scalar::<bool>().await? == Some(true) {
+        let belongs = StashInput::query().filter(StashInput::stash_id.eq(stash));
+        let results = Demand::result.is_not_null() & pg::json_field(Demand::input, "vault")?.eq(&vault);
+        let external = Input::query().filter(Input::id.eq(StashInput::input_id) & Input::component.eq(Component::External));
+        if belongs.clone()
+            .join("discovery_runs", DiscoveryRun::input_id.eq(StashInput::input_id))
+            .join("acquisitions", AcquisitionRow::run_id.eq(DiscoveryRun::id))
+            .join("demands", Demand::assignment_id.eq(AcquisitionRow::assignment_id))
+            .filter(results.clone() & exists(external))
+            .filter(pg::json_field(Demand::result, "status")?.is_in(["preserved", "partial"]))
+            .exists().await?
+        {
             return Err(Error::msg("Filesystem Broadcast requires explicit destination paths for external acquisitions"));
         }
-        let selection = query!(tx,
-            "INSERT INTO broadcast_selections (broadcast_id, vault_id)
-             VALUES ({broadcast}::text::uuid, {vault}) RETURNING id::text"
-        ).scalar::<String>().await?.ok_or_else(|| Error::msg("Selection was not saved"))?;
-        let items = query!(tx,
-            "INSERT INTO broadcast_entries (selection_id, item_id, item_version)
-             SELECT {selection}::text::uuid, item->>'object_id', item->>'version'
-             FROM (
-                SELECT DISTINCT ON (s.item_uri) d.result->'item' AS item
-                FROM stash_inputs a JOIN catalogue_sources s USING(input_id)
-                JOIN discovery_items i USING(input_id,source_id)
-                JOIN acquisitions c USING(run_id,source_id)
-                JOIN demands d ON d.assignment_id=c.assignment_id
-                WHERE a.stash_id={stash}::text::uuid AND d.result IS NOT NULL AND d.input->>'vault'={vault}
-                ORDER BY s.item_uri, d.finished_at DESC, d.id DESC
-             ) saved"
-        ).insert().await?.rows_affected();
+        let selection = Insert::new().value(BroadcastSelection::broadcast_id, broadcast)
+            .value(BroadcastSelection::vault_id, &vault)
+            .returning([BroadcastSelection::id])?.on(tx)?.scalar::<SelectionId>().await?
+            .ok_or_else(|| Error::msg("Selection was not saved"))?;
+        let item = pg::json_value(Demand::result, "item")?;
+        let latest = belongs
+            .join("catalogue_sources", CatalogueSource::input_id.eq(StashInput::input_id))
+            .join("discovery_items", DiscoveryItem::input_id.eq(CatalogueSource::input_id)
+                & DiscoveryItem::source_id.eq(CatalogueSource::source_id))
+            .join("acquisitions", AcquisitionRow::run_id.eq(DiscoveryItem::run_id)
+                & AcquisitionRow::source_id.eq(DiscoveryItem::source_id))
+            .join("demands", Demand::assignment_id.eq(AcquisitionRow::assignment_id))
+            .filter(results)
+            .order_by(CatalogueSource::item_uri.asc())
+            .order_by(Demand::finished_at.desc())
+            .order_by(Demand::id.desc())
+            .project((expr(selection), pg::json_field(item.clone(), "object_id")?, pg::json_field(item, "version")?));
+        let items = Insert::<BroadcastEntry>::from_query(
+            &[BroadcastEntry::selection_id.name(), BroadcastEntry::item_id.name(), BroadcastEntry::item_version.name()],
+            pg::distinct_on(&latest, [CatalogueSource::item_uri])?,
+            [] as [db::Selection; 0],
+        )?.on(tx)?.insert().await?.rows_affected();
         Ok(json!({ "id": selection, "items": items }))
     }).await
 }
 
 #[derive(Deserialize, Serialize)]
 struct Build {
-    selection: String,
+    selection: SelectionId,
 }
 
-pub async fn admit_broadcast(selection: &str, priority: Priority) -> Result<Value> {
-    let job = Build {
-        selection: selection.into(),
-    };
-    let key = WorkKey::new(selection.into())?;
+pub async fn admit_broadcast(selection: SelectionId, priority: Priority) -> Result<Value> {
+    let key = WorkKey::new(selection.to_string())?;
+    let job = Build { selection };
     db::transaction(async |tx| {
-        let current = query!(tx, "SELECT assignment_id::text FROM broadcast_selections WHERE id={selection}::text::uuid FOR UPDATE")
-            .scalar::<Option<String>>().await?.ok_or_else(|| Error::msg("Frozen selection not found"))?;
-        if let Some(assignment) = &current
-            && query!(tx, "SELECT EXISTS (SELECT 1 FROM demands WHERE assignment_id={assignment}::text::uuid AND result IS NOT NULL)")
-                .scalar::<bool>().await? == Some(true)
+        let current = BroadcastSelection::query()
+            .filter(BroadcastSelection::id.eq(selection))
+            .lock_for_update()
+            .select_column(BroadcastSelection::assignment_id);
+        let current = pg::compile(&current)?
+            .on(tx)?
+            .scalar::<Option<AssignmentId>>()
+            .await?
+            .ok_or_else(|| Error::msg("Frozen selection not found"))?;
+        if let Some(assignment) = current
+            && Demand::query()
+                .filter(Demand::assignment_id.eq(assignment) & Demand::result.is_not_null())
+                .exists()
+                .await?
         {
             return Ok(json!({"selection_id":selection,"assignment_id":assignment}));
         }
-        let assignment = operations::admit(tx, BROADCAST, &key, &job, priority).await?;
-        query!(tx,
-            "UPDATE broadcast_selections SET assignment_id={assignment}::text::uuid WHERE id={selection}::text::uuid"
-        ).update().await?;
+        let assignment = operations::admit_saved(
+            tx,
+            BROADCAST,
+            &key,
+            &serde_json::to_string(&job)?,
+            priority,
+            None,
+        )
+        .await?;
+        Update::new()
+            .set(BroadcastSelection::assignment_id, assignment)
+            .filter(BroadcastSelection::id.eq(selection))
+            .statement()?
+            .on(tx)?
+            .update()
+            .await?;
         Ok(json!({"selection_id":selection,"assignment_id":assignment}))
-    }).await
+    })
+    .await
+}
+
+#[derive(db::FromRow)]
+struct BuildTarget {
+    vault_id: VaultId,
+    root: String,
 }
 
 pub async fn build(attempt: &Attempt, vault_root: PathBuf) -> Result<Value> {
     let job: Build = serde_json::from_str(attempt.input())?;
-    let selection = &job.selection;
-    let assignment = attempt.assignment().to_string();
-    let (vault_id, root) = query!(
-        "SELECT s.vault_id,b.root FROM broadcast_selections s JOIN broadcasts b ON b.id=s.broadcast_id
-         WHERE s.id={selection}::text::uuid AND s.assignment_id={assignment}::text::uuid"
-    ).select_one_as::<(String,String)>().await?.ok_or_else(|| Error::msg("Broadcast does not belong to this Assignment"))?;
+    let selection = job.selection;
+    let target = BroadcastSelection::query()
+        .join(
+            "broadcasts",
+            Broadcast::id.eq(BroadcastSelection::broadcast_id),
+        )
+        .filter(
+            BroadcastSelection::id.eq(selection)
+                & BroadcastSelection::assignment_id.eq(attempt.assignment()),
+        )
+        .project((BroadcastSelection::vault_id, Broadcast::root));
+    let BuildTarget { vault_id, root } = pg::compile(&target)?
+        .query()?
+        .select_one_as()
+        .await?
+        .ok_or_else(|| Error::msg("Broadcast does not belong to this Assignment"))?;
     let (vault, output) = supervised(attempt, move || {
         let output = filesystem::root_path(PathBuf::from(root), true)?;
         let vault_root = filesystem::root_path(vault_root, false)?;
         separate(&output, &vault_root)?;
         let vault = Vault::open(&vault_root)?;
-        if vault.identity().urn() != vault_id {
+        if vault.identity().urn() != vault_id.0 {
             return Err(Error::msg(
                 "Configured Vault changed since the selection was frozen",
             ));
@@ -144,18 +269,17 @@ pub async fn build(attempt: &Attempt, vault_root: PathBuf) -> Result<Value> {
         }
     }
     operations::checkpoint(attempt, async |tx| {
-        query!(
-            tx,
-            "DELETE FROM broadcast_names WHERE selection_id={selection}::text::uuid"
-        )
-        .delete()
-        .await?;
-        query!(
-            tx,
-            "UPDATE broadcast_entries SET report=NULL WHERE selection_id={selection}::text::uuid"
-        )
-        .update()
-        .await?;
+        BroadcastName::query()
+            .filter(BroadcastName::selection_id.eq(selection))
+            .delete()
+            .await?;
+        Update::new()
+            .expression(BroadcastEntry::report, pg::null())
+            .filter(BroadcastEntry::selection_id.eq(selection))
+            .statement()?
+            .on(tx)?
+            .update()
+            .await?;
         Ok(())
     })
     .await?;
@@ -166,88 +290,169 @@ pub async fn build(attempt: &Attempt, vault_root: PathBuf) -> Result<Value> {
 
 async fn plan(
     attempt: &Attempt,
-    selection: &str,
+    selection: SelectionId,
     vault: &Arc<Vault>,
     output: &Arc<Destination>,
 ) -> Result<()> {
+    #[derive(db::FromRow)]
+    struct FrozenItem {
+        item_id: ItemObjectId,
+        item_version: Version,
+    }
     let mut after = String::new();
     loop {
-        let rows = query!(
-            "SELECT item_id,item_version FROM broadcast_entries WHERE selection_id={selection}::text::uuid
-             AND item_id > {after} ORDER BY item_id LIMIT 100"
-        ).select_as::<(String,String)>().await?;
+        let query = entry_page(selection, &after, 100)
+            .project((BroadcastEntry::item_id, BroadcastEntry::item_version));
+        let rows = pg::compile(&query)?
+            .query()?
+            .select_as::<FrozenItem>()
+            .await?;
         let Some(last) = rows.last() else {
             return Ok(());
         };
-        after = last.0.clone();
+        after.clone_from(&last.item_id.0);
         let archive = vault.clone();
         let destination = output.clone();
         let plan = supervised(attempt, move || {
             rows.into_iter()
-                .map(|(id, version)| plan_entry(&archive, &destination, id, &version))
+                .map(|row| plan_entry(&archive, &destination, row.item_id, row.item_version))
                 .collect::<Result<Vec<_>>>()
         })
         .await?;
         operations::checkpoint(attempt, async |tx| {
             for row in plan {
-                let binding = serde_json::to_string(&names(&row.path))?;
-                let accepted = query!(tx,
-                    "INSERT INTO broadcast_names (selection_id,folded,path,directory)
-                     SELECT {selection}::text::uuid, p.folded, p.path, p.directory
-                     FROM json_to_recordset({binding}::text::json) AS p(folded text,path text,directory boolean)
-                     ON CONFLICT (selection_id,folded) DO UPDATE SET path=excluded.path
-                     WHERE broadcast_names.directory AND excluded.directory AND broadcast_names.path=excluded.path"
-                ).insert().await?.rows_affected();
+                let names = names(&row.path).map(|name| {
+                    Insert::new()
+                        .value(BroadcastName::selection_id, selection)
+                        .value(BroadcastName::folded, name.folded)
+                        .value(BroadcastName::path, name.path)
+                        .value(BroadcastName::directory, name.directory)
+                });
+                let names = Insert::batch(names)?
+                    .ok_or_else(|| Error::msg("Broadcast path has no name"))?;
+                let incoming_path = excluded(BroadcastName::path.name());
+                let accepted = names
+                    .conflict_update(
+                        &[
+                            BroadcastName::selection_id.name(),
+                            BroadcastName::folded.name(),
+                        ],
+                        None,
+                        Update::new()
+                            .expression(BroadcastName::path, incoming_path.clone())
+                            .filter(
+                                db::Condition::from(BroadcastName::directory.expr())
+                                    & db::Condition::from(excluded(
+                                        BroadcastName::directory.name(),
+                                    ))
+                                    & BroadcastName::path.expr().eq(incoming_path),
+                            ),
+                        [] as [db::Selection; 0],
+                    )?
+                    .on(tx)?
+                    .insert()
+                    .await?
+                    .rows_affected();
                 if accepted != row.path.split('/').count() as u64 {
-                    return Err(Error::msg("Duplicate, case-folding or file/directory destination collision"));
+                    return Err(Error::msg(
+                        "Duplicate, case-folding or file/directory destination collision",
+                    ));
                 }
-                let version = row.pin.version.to_string();
-                query!(tx,
-                    "UPDATE broadcast_entries SET asset_id={row.pin.object_id},asset_version={version},path={row.path}
-                     WHERE selection_id={selection}::text::uuid AND item_id={row.item}"
-                ).update().await?;
+                Update::new()
+                    .set(BroadcastEntry::asset_id, AssetObjectId(row.pin.object_id))
+                    .set(BroadcastEntry::asset_version, row.pin.version)
+                    .set(BroadcastEntry::path, row.path)
+                    .filter(
+                        BroadcastEntry::selection_id.eq(selection)
+                            & BroadcastEntry::item_id.eq(&row.item),
+                    )
+                    .statement()?
+                    .on(tx)?
+                    .update()
+                    .await?;
             }
             Ok(())
-        }).await?;
+        })
+        .await?;
     }
+}
+
+fn entry_page(selection: SelectionId, after: &str, limit: u64) -> db::Builder<BroadcastEntry> {
+    BroadcastEntry::query()
+        .filter(
+            BroadcastEntry::selection_id.eq(selection) & BroadcastEntry::item_id.expr().gt(after),
+        )
+        .order_by(BroadcastEntry::item_id.asc())
+        .limit(limit)
 }
 
 async fn publish(
     attempt: &Attempt,
-    selection: &str,
+    selection: SelectionId,
     vault: &Arc<Vault>,
     output: &Arc<Destination>,
 ) -> Result<u64> {
+    #[derive(db::FromRow)]
+    struct PlannedFile {
+        item_id: ItemObjectId,
+        asset_id: AssetObjectId,
+        asset_version: Version,
+        path: String,
+    }
     let mut after = String::new();
     let mut files = 0_u64;
     loop {
-        let rows = query!(
-            "SELECT item_id,asset_id,asset_version,path FROM broadcast_entries
-             WHERE selection_id={selection}::text::uuid AND item_id > {after} ORDER BY item_id LIMIT 100"
-        ).select_as::<(String,String,String,String)>().await?;
+        let query = entry_page(selection, &after, 100).project((
+            BroadcastEntry::item_id,
+            BroadcastEntry::asset_id,
+            BroadcastEntry::asset_version,
+            BroadcastEntry::path,
+        ));
+        let rows = pg::compile(&query)?
+            .query()?
+            .select_as::<PlannedFile>()
+            .await?;
         if rows.is_empty() {
             return Ok(files);
         }
-        for (item, asset, version, path) in rows {
-            let version = version.parse()?;
+        for PlannedFile {
+            item_id,
+            asset_id,
+            asset_version,
+            path,
+        } in rows
+        {
             let archive = vault.clone();
             let destination = output.clone();
             let path_for_copy = path.clone();
             let staged = supervised(attempt, move || {
-                let (stream, evidence) = archive.read_asset_file(&asset, version, "data.bin")?;
+                let (stream, evidence) =
+                    archive.read_asset_file(&asset_id.0, asset_version, "data.bin")?;
                 destination.stage(&path_for_copy, stream, evidence)
             })
             .await?;
             operations::checkpoint(attempt, async |tx| {
                 let status = staged.publish(output, &path)?;
-                let report = json!({"path":path,"status":status,"size":staged.evidence.size,"sha512":staged.evidence.digest}).to_string();
-                query!(tx,
-                    "UPDATE broadcast_entries SET report={report}::text::json
-                     WHERE selection_id={selection}::text::uuid AND item_id={item}"
-                ).update().await?;
+                let report = serde_json::to_string(&Report {
+                    path,
+                    status,
+                    size: staged.evidence.size,
+                    sha512: staged.evidence.digest,
+                })?;
+                Update::new()
+                    .expression(BroadcastEntry::report, pg::json_text(Some(&report)))
+                    .filter(
+                        BroadcastEntry::selection_id.eq(selection)
+                            & BroadcastEntry::item_id.eq(&item_id),
+                    )
+                    .statement()?
+                    .on(tx)?
+                    .update()
+                    .await?;
                 Ok(())
-            }).await?;
-            after = item;
+            })
+            .await?;
+            after = item_id.0;
             files += 1;
         }
     }
@@ -282,13 +487,18 @@ struct Provenance {
 }
 
 struct Entry {
-    item: String,
+    item: ItemObjectId,
     path: String,
     pin: Pin,
 }
 
-fn plan_entry(vault: &Vault, output: &Destination, item: String, version: &str) -> Result<Entry> {
-    let (_, record) = vault.read_item(&item, Some(version.parse()?))?;
+fn plan_entry(
+    vault: &Vault,
+    output: &Destination,
+    item: ItemObjectId,
+    version: Version,
+) -> Result<Entry> {
+    let (_, record) = vault.read_item(&item.0, Some(version))?;
     let provenance: Provenance = serde_json::from_value(
         record
             .metadata
@@ -310,7 +520,7 @@ fn plan_entry(vault: &Vault, output: &Destination, item: String, version: &str) 
         ));
     };
     let asset = vault.read_asset(&pin.object_id, pin.version)?;
-    if asset.item_object_id != item
+    if asset.item_object_id != item.0
         || asset.files.len() != 1
         || !asset.files.contains_key("data.bin")
     {
@@ -326,14 +536,13 @@ fn plan_entry(vault: &Vault, output: &Destination, item: String, version: &str) 
     })
 }
 
-#[derive(Serialize)]
 struct Name<'a> {
     folded: String,
     path: &'a str,
     directory: bool,
 }
 
-fn names(path: &str) -> Vec<Name<'_>> {
+fn names(path: &str) -> impl Iterator<Item = Name<'_>> {
     path.match_indices('/')
         .map(|(end, _)| Name {
             folded: fold(&path[..end]),
@@ -345,29 +554,54 @@ fn names(path: &str) -> Vec<Name<'_>> {
             path,
             directory: false,
         }])
-        .collect()
 }
 
-pub async fn broadcast_status(selection: &str, after: &str) -> Result<Value> {
-    let status = query!(
-        "SELECT CASE WHEN EXISTS (SELECT 1 FROM demands WHERE assignment_id=s.assignment_id AND result IS NOT NULL)
-                     THEN 'complete'
-                     WHEN EXISTS (SELECT 1 FROM demands WHERE assignment_id=s.assignment_id AND error IS NOT NULL)
-                     THEN 'failed' ELSE 'pending' END
-         FROM broadcast_selections s WHERE s.id={selection}::text::uuid"
-    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Frozen selection not found"))?;
-    let mut rows = Vec::new();
-    if status == "complete" {
-        rows = query!(
-            "SELECT item_id,report::text FROM broadcast_entries WHERE selection_id={selection}::text::uuid
-             AND item_id > {after} ORDER BY item_id LIMIT 101"
-        ).select_as::<(String,String)>().await?;
+pub async fn broadcast_status(selection: SelectionId, after: &str) -> Result<Value> {
+    #[derive(db::FromRow)]
+    struct SelectionStatus {
+        complete: bool,
+        failed: bool,
     }
-    let next = (rows.len() > 100).then(|| rows[99].0.clone());
-    let reports = rows
-        .into_iter()
-        .take(100)
-        .map(|(_, report)| serde_json::from_str::<Value>(&report))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    #[derive(db::FromRow)]
+    struct SavedReport {
+        item_id: ItemObjectId,
+        report: Json<Report>,
+    }
+    let demands = Demand::query().filter(
+        Demand::assignment_id
+            .expr()
+            .eq(BroadcastSelection::assignment_id),
+    );
+    let query = BroadcastSelection::query()
+        .filter(BroadcastSelection::id.eq(selection))
+        .project((
+            exists(demands.clone().filter(Demand::result.is_not_null()))
+                .into_expr()
+                .alias("complete"),
+            exists(demands.filter(Demand::error.is_not_null()))
+                .into_expr()
+                .alias("failed"),
+        ));
+    let saved = pg::compile(&query)?
+        .query()?
+        .select_one_as::<SelectionStatus>()
+        .await?
+        .ok_or_else(|| Error::msg("Frozen selection not found"))?;
+    let status = match saved {
+        SelectionStatus { complete: true, .. } => "complete",
+        SelectionStatus { failed: true, .. } => "failed",
+        _ => "pending",
+    };
+    let mut rows = Vec::new();
+    if saved.complete {
+        let query = entry_page(selection, after, 101)
+            .project((BroadcastEntry::item_id, BroadcastEntry::report));
+        rows = pg::compile(&query)?
+            .query()?
+            .select_as::<SavedReport>()
+            .await?;
+    }
+    let next = (rows.len() > 100).then(|| rows[99].item_id.clone());
+    let reports: Vec<_> = rows.into_iter().take(100).map(|row| row.report.0).collect();
     Ok(json!({"selection_id":selection,"status":status,"items":reports,"next":next}))
 }

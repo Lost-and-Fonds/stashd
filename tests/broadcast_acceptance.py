@@ -1,6 +1,7 @@
 """Verify frozen historical Broadcast, lost report recovery, and no overwrite."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import signal
@@ -35,6 +36,19 @@ def contract(workspace, sql, authority, fault_binary):
     source.mkdir()
     env = authority.env
     cli(env, "migrate", "--force")
+    contested = workspace / "contested-root"
+    contested.mkdir()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(
+            lambda command: cli(env, command, "filesystem", str(contested), check=False),
+            ("input:create", "broadcast:create"),
+        ))
+    assert sorted(result.returncode for result in results) == [0, 1]
+    assert "must be disjoint" in "".join(result.stdout + result.stderr for result in results)
+    assert sql(f"""
+        SELECT (SELECT count(*) FROM inputs WHERE root = '{contested}')
+             + (SELECT count(*) FROM broadcasts WHERE root = '{contested}')
+    """) == "1"
     (source / "nested").mkdir()
     files = {"zero": b"", "binary space": b"\x00\xff", "nested/λ": b"original"}
     for path, data in files.items():
@@ -62,7 +76,11 @@ def contract(workspace, sql, authority, fault_binary):
         def blocked():
             if worker.poll() is not None:
                 raise AssertionError((worker.communicate(), reply(env, "operations:status", build)))
-            return sql("SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep' AND query LIKE 'UPDATE broadcast_entries SET report=%'")
+            return sql("""
+                SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+                WHERE a.wait_event = 'PgSleep' AND l.relation = 'broadcast_entries'::regclass
+                  AND l.mode = 'RowExclusiveLock' AND l.granted
+            """)
         backend = await_state(blocked)
         completed_paths = [path for path in output.rglob("*") if path.is_file()]
         assert len(completed_paths) == 1

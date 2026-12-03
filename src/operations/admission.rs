@@ -3,7 +3,6 @@ use laravel::{Error, Result};
 use laravel_postgres::{self as pg, Function, Insert, ProjectExt, Update};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use super::models::{Assignment, Demand, DemandId, JobType};
 use super::{AssignmentId, Priority, TransitionError, WorkKey};
@@ -25,6 +24,7 @@ pub async fn admit(
         None,
     )
     .await
+    .map(|assignment| assignment.to_string())
 }
 
 pub(crate) async fn admit_saved(
@@ -33,15 +33,11 @@ pub(crate) async fn admit_saved(
     work_key: &WorkKey,
     input: &str,
     priority: Priority,
-    predecessor: Option<&str>,
-) -> Result<String> {
-    let predecessor = predecessor
-        .map(Uuid::parse_str)
-        .transpose()?
-        .map(AssignmentId);
+    predecessor: Option<AssignmentId>,
+) -> Result<AssignmentId> {
     let assignment = admit_assignment(tx, job_type, work_key, priority, predecessor).await?;
     save_demand(tx, assignment, input).await?;
-    Ok(assignment.to_string())
+    Ok(assignment)
 }
 
 #[derive(db::FromRow)]
@@ -158,15 +154,7 @@ pub(super) async fn save_demand(
     Ok(())
 }
 
-pub(crate) async fn promote(
-    tx: &mut AnyTransaction<'_>,
-    assignment: &str,
-    priority: Priority,
-) -> Result<()> {
-    promote_assignment(tx, AssignmentId(Uuid::parse_str(assignment)?), priority).await
-}
-
-pub(super) async fn promote_assignment(
+pub(crate) async fn promote_assignment(
     tx: &mut AnyTransaction<'_>,
     assignment: AssignmentId,
     priority: Priority,
