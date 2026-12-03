@@ -162,8 +162,8 @@ def trial(vault, sql, revision, mode, count, reference):
         supervisor.send_signal(signal.SIGTERM)
         supervisor.communicate(timeout=15)
         assert supervisor.returncode == 0, worker_log.read_text()[-6000:]
-    received = sum(map(int, re.findall(r"Progressive acquisition progress progress=BytesReceived increase=(\d+)",
-                                      worker_log.read_text())))
+    log = worker_log.read_text()
+    received = sum(map(int, re.findall(r"Progressive acquisition progress progress=BytesReceived increase=(\d+)", log)))
     assert received == accepted_bytes, (received, accepted_bytes)
     published = sum(independently_verify(vault, result, reference) for result in results)
     if mode == "incompatible":
@@ -181,6 +181,7 @@ def trial(vault, sql, revision, mode, count, reference):
         "clearance_to_idle_seconds": round(idle - clearance, 3),
         "max_admission_probe_seconds": round(max(control), 3),
         "interactive_observed_upper_bound_seconds": None if interactive_seconds is None else round(interactive_seconds, 3),
+        "plugin_cgroup_drain_waits": log.count("Waiting for plugin cgroup to drain after namespace exit"),
         "process_peak_rss_kib": peak,
     }
 

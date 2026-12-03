@@ -145,14 +145,21 @@ deployment memory.
 
 | 24 Items / 60 components | Clearance | Received / reacquired bytes | Max control probe | Interactive upper bound | Clearance to idle | Worker / authority peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Uninterrupted | 5.39 s | 1,716 / 0 | 32 ms | 141 ms | 76 ms | 38,212 / 31,500 KiB |
-| Plugin exit after first receipt per Item | 15.76 s | 1,716 / 0 | 27 ms | 151 ms | 86 ms | 38,628 / 31,988 KiB |
+| Uninterrupted | 5.56 s | 1,716 / 0 | 31 ms | 241 ms | 76 ms | 38,292 / 31,700 KiB |
+| Plugin exit after first receipt per Item | 8.66 s | 1,716 / 0 | 33 ms | 234 ms | 76 ms | 38,592 / 31,660 KiB |
 
 All 24 interrupted Items confirmed Resume and preserved all 60 components.
-The extra 10.37 s includes retry delay, new process launch, and reconciliation,
-and does not isolate the callback cost. An earlier interrupted sweep exited the
-supervisor after 18 verified Items. The successful interrupted row is a separate
-run; it does not establish repeatability. Use the public fixture harness with
+The extra 3.10 s includes retry delay, new process launch, and reconciliation;
+it does not isolate callback cost. Earlier sweeps exited the supervisor after
+18 and 15 verified Items. The second logged an unconfirmed plugin namespace
+exit. Core now retains the plugin lock and allows a bounded interval for
+the cgroup's population observation after confirming namespace exit. Two
+24-Item sweeps completed after that change. The final instrumented sweep saw
+no late cgroup observations, so those runs do not prove the cause of the earlier
+exits. The separate descendant regression confirmed that a replacement still
+cannot admit work while a plugin group remains populated.
+
+Use the public fixture harness with
 `--items 24 --modes plain interrupt`, a release proof binary, and
 `--property=CPUQuota=600% --property=MemoryMax=4G` on the delegated service.
 The payloads are deliberately small; this measures orchestration and custody
@@ -184,3 +191,5 @@ consume real space. Intermediate snapshots retain raw accepted bytes until
 settlement and final release. They do not make an indefinitely interrupted
 scope eligible for eviction. The baseline's manual recovery boundary still
 applies if another writer has published contradictory history.
+Older Rust binaries do not understand progressive journal events. Quiesce
+writers and use a progressive-aware binary for recovery once those events exist.

@@ -274,14 +274,16 @@ async fn invoke(
         .take()
         .map(|Admission { plugin_lock, .. }| plugin_lock);
     let launcher = child.id().ok_or_else(|| Error::from(TeardownFailed))?;
-    let namespace =
-        match tokio::time::timeout(NAMESPACE_TIMEOUT, namespace_pidfd(info, launcher)).await {
-            Ok(Ok(namespace)) => namespace,
-            _ => {
-                stop_launcher(&mut child).await?;
-                return Err(TeardownFailed.into());
-            }
-        };
+    let bootstrap =
+        async { tokio::time::timeout(NAMESPACE_TIMEOUT, namespace_pidfd(info, launcher)).await? };
+    let namespace = match bootstrap.await {
+        Ok(namespace) => namespace,
+        Err(error) => {
+            tracing::warn!(%error, "Could not bind the plugin namespace pidfd");
+            stop_launcher(&mut child).await?;
+            return Err(TeardownFailed.into());
+        }
+    };
     // Bubblewrap will not start the untrusted executable until this gate
     // closes, by which time the trusted namespace PID is bound to a pidfd.
     drop(ready);
@@ -303,13 +305,10 @@ async fn invoke(
         Activity::PluginTeardown,
         async {
             stop_namespace(&namespace, &mut child).await?;
-            if let Some(group) = plugin_lock
-                && task::spawn_blocking(move || super::capacity::populated(&group))
+            if let Some(group) = plugin_lock {
+                task::spawn_blocking(move || wait_for_empty_cgroup(&group))
                     .await
-                    .map_err(|_| TeardownFailed)?
-                    .map_err(|_| TeardownFailed)?
-            {
-                return Err(TeardownFailed.into());
+                    .map_err(|_| TeardownFailed)??;
             }
             Ok(())
         },
@@ -331,6 +330,35 @@ async fn invoke(
         return Err(ProviderWait(until).into());
     }
     Ok(json!({ "revision": revision, "invocation": invocation, "result": result }))
+}
+
+fn wait_for_empty_cgroup(group: &std::fs::File) -> Result<()> {
+    let deadline = std::time::Instant::now() + NAMESPACE_TIMEOUT;
+    if !super::capacity::populated(group).map_err(|error| {
+        tracing::warn!(%error, "Could not confirm plugin cgroup drain");
+        TeardownFailed
+    })? {
+        return Ok(());
+    }
+    // Namespace/launcher exit and cgroup accounting need not become visible
+    // in the same kernel observation. Keep the group lock until both agree.
+    tracing::debug!("Waiting for plugin cgroup to drain after namespace exit");
+    loop {
+        match super::capacity::populated(group) {
+            Ok(false) => return Ok(()),
+            Ok(true) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(true) => {
+                tracing::warn!("Plugin cgroup remained populated after namespace exit");
+                return Err(TeardownFailed.into());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not confirm plugin cgroup drain");
+                return Err(TeardownFailed.into());
+            }
+        }
+    }
 }
 
 async fn namespace_pidfd(info: tokio::net::UnixStream, launcher: u32) -> Result<AsyncFd<OwnedFd>> {
@@ -380,20 +408,35 @@ async fn stop_launcher(child: &mut Child) -> Result<()> {
 async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Result<()> {
     match pidfd_send_signal(namespace.get_ref(), Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-        Err(_) => return Err(TeardownFailed.into()),
+        Err(error) => {
+            tracing::warn!(%error, "Could not signal plugin namespace through pidfd");
+            return Err(TeardownFailed.into());
+        }
     }
     // The namespace init cannot exit until Linux has killed and reaped the
     // namespace descendants. A launcher exit alone is not this proof.
     drop(
         tokio::time::timeout(NAMESPACE_TIMEOUT, namespace.readable())
             .await
-            .map_err(|_| TeardownFailed)?
-            .map_err(|_| TeardownFailed)?,
+            .map_err(|_| {
+                tracing::warn!("Plugin namespace pidfd did not report exit before its deadline");
+                TeardownFailed
+            })?
+            .map_err(|error| {
+                tracing::warn!(%error, "Could not observe plugin namespace pidfd");
+                TeardownFailed
+            })?,
     );
     tokio::time::timeout(NAMESPACE_TIMEOUT, child.wait())
         .await
-        .map_err(|_| TeardownFailed)?
-        .map_err(|_| TeardownFailed)?;
+        .map_err(|_| {
+            tracing::warn!("Plugin launcher did not exit before its deadline");
+            TeardownFailed
+        })?
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not reap plugin launcher");
+            TeardownFailed
+        })?;
     Ok(())
 }
 

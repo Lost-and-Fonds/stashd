@@ -189,6 +189,34 @@ def publication(vault, scope, interrupted):
     print("Compound publication: restarted across Asset, Item and release decisions; byte pins verified")
 
 
+def partial(vault):
+    scope = str(uuid4())
+    missing = {"asset": "book", "component": "optional-note"}
+    with vault.authority():
+        grant = vault.submit("activate", **vault.activation(scope), progressive="new")
+        update(vault, scope, grant, 0, [
+            {"declare-asset": {"asset": "book", "size": {"exact": 2 * len(PAYLOAD)}}},
+            change(KEY, len(PAYLOAD)), change(missing, len(PAYLOAD)),
+            {"seal-asset": {"asset": "book", "coverage": "complete"}}, {"seal-scope": "complete"},
+        ], basis="edition-1")
+        receipt = vault.submit("checkpoint", **checkpoint(vault, scope, grant, KEY))
+        # Finishing/preparing the second constituent does not make it coverage.
+        checkpoint(vault, scope, grant, missing)
+        for outcome in ("complete", {"indeterminate": {"message": "unknown", "evidence": []}}):
+            vault.submit("settle-acquisition", scope=scope, grant=grant,
+                         terminal={"revision": 1, "outcome": outcome},
+                         error="contradicts accepted coverage", kind="conflict")
+        terminal = {"revision": 1, "outcome": {"partial": [
+            {"disposition": "retryable", "diagnostic": {"message": "Missing note", "evidence": []}}
+        ]}}
+        assert vault.submit("settle-acquisition", scope=scope, grant=grant, terminal=terminal) == terminal
+        assert vault.submit("publish", scope=scope)["status"] == "partial"
+        assert vault.submit("receipt", scope=scope, key=KEY) == receipt
+        assert vault.submit("receipt", scope=scope, key=missing) is None
+        assert vault.submit("collect")["removed"] == 1
+    print("A sealed partial settlement preserved only accepted components; staging did not count as coverage")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -197,6 +225,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="progressive-custody-", dir=args.vault_parent) as root:
         vault = Vault(Path(root) / "vault", args.binary.resolve())
         publication(vault, *acceptance(vault))
+        partial(vault)
 
 
 if __name__ == "__main__":
