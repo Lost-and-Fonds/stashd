@@ -160,7 +160,8 @@ where
             let rate = progress.window(governor.trial.as_ref().map(|trial| trial.before));
             if settings.fixed.is_none() {
                 let limit = Duration::from_millis(policy.responsiveness_ms);
-                let probe = if reached_target || governor.target > 1 {
+                let full = reached_target || tasks.len() >= governor.target as usize;
+                let probe = if full || governor.target > 1 {
                     Some(
                         telemetry::measure(
                             Activity::SchedulingProbe,
@@ -227,7 +228,7 @@ where
                 reason = governor.observe(
                     ready,
                     idle,
-                    reached_target && pair_constraint.is_none(),
+                    full && pair_constraint.is_none(),
                     pressure,
                     policy.can_grow(&resources),
                     rate,

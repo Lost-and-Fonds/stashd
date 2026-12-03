@@ -177,13 +177,71 @@ def pressure(workspace, url, sql):
     print("Real CPU competitors caused backoff, useful work continued, and capacity grew again after pressure cleared.")
 
 
+def backfill(workspace, url, sql):
+    vault = workspace / "vault"
+    vault.mkdir()
+    lock = workspace / "host.lock"
+    lock.touch()
+    env = {**acceptance.application(vault, url), "STASHD_OPERATIONS_LOCK": str(lock),
+           "STASHD_OPERATIONS_CPU_MILLICORES": "1750", "TOKIO_WORKER_THREADS": "2"}
+    cli(env, "migrate", "--force")
+    reply(env, "vault:init")
+    source = workspace / "payload"
+    source.write_bytes(b"checkpoint")
+    first, preferred = [
+        reply(env, "vault:request-inspection", reply(env, "asset:import", f"urn:example:backfill:{n}",
+              "original", "data.bin", str(source))["object_id"], "--interactive")["assignment_id"]
+        for n in range(2)
+    ]
+    scans = []
+    for n in range(5):
+        folder = workspace / f"scan-{n}"
+        folder.mkdir()
+        (folder / "file").write_bytes(b"eligible complementary work")
+        ident = reply(env, "input:create", "filesystem", str(folder))["id"]
+        scans.append(reply(env, "input:discover", ident)["assignment_id"])
+    sql(f"""
+        CREATE FUNCTION hold_first_fixity() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF EXISTS(SELECT 1 FROM demands WHERE id=NEW.demand_id AND assignment_id='{first}') THEN
+                PERFORM pg_sleep(3);
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER hold_fixity BEFORE UPDATE OF outcome ON attempts
+        FOR EACH ROW WHEN (NEW.outcome='succeeded') EXECUTE FUNCTION hold_first_fixity();
+        ALTER SEQUENCE operation_claim_turn RESTART;
+    """)
+    cli(env, "operations:work", "--concurrency", "3", "--once", "--limit", "6")
+    sequence = sql("""
+        SELECT string_agg(d.assignment_id::text, ',' ORDER BY t.id)
+        FROM attempts t JOIN demands d ON d.id=t.demand_id
+    """).split(",")
+    assert sequence == [first, *scans[:3], preferred, scans[3]], sequence
+    fresh_asset = reply(env, "asset:import", "urn:example:too-large-profile", "original",
+                        "data.bin", str(source))["object_id"]
+    impossible = reply(env, "vault:request-inspection", fresh_asset, "--interactive")["assignment_id"]
+    result = reply({**env, "STASHD_OPERATIONS_MEMORY_MIB": "128"},
+                   "operations:work", "--concurrency", "2")
+    assert result["assignment_id"] == scans[4]
+    status = reply(env, "operations:status", impossible)
+    assert status["state"] == "queued" and status["demands"][0]["attempts"] == 0
+    print("Three complementary admissions then priority drain; impossible profile remained queued without an Attempt.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="build with --features custody-fault-injection")
     parser.add_argument("--pressure", action="store_true")
+    parser.add_argument("--scheduler-only", action="store_true",
+                        help="run PostgreSQL scheduling checks without requiring qualified custody storage")
     args = parser.parse_args()
     acceptance.BIN = args.binary.resolve(strict=True)
     local = acceptance.PROJECT / ".local"
     local.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="supervisor-", dir=local.resolve()) as folder, database() as (url, sql):
-        (pressure if args.pressure else mixed)(Path(folder), url, sql)
+    if not args.scheduler_only:
+        with tempfile.TemporaryDirectory(prefix="supervisor-", dir=local.resolve()) as folder, database() as (url, sql):
+            (pressure if args.pressure else mixed)(Path(folder), url, sql)
+    if not args.pressure:
+        with tempfile.TemporaryDirectory(prefix="backfill-", dir=local.resolve()) as folder, database() as (url, sql):
+            backfill(Path(folder), url, sql)
