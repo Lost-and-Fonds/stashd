@@ -162,5 +162,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path, help="e6a610b binary built with custody-fault-injection")
     parser.add_argument("binary", type=Path, help="current binary built with custody-fault-injection")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="stashd-pg19-rehearsal-", dir=acceptance.PROJECT / ".local") as folder:
+    local = acceptance.PROJECT / ".local"
+    local.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="stashd-pg19-rehearsal-", dir=local) as folder:
         rehearsal(Path(folder), args.baseline.resolve(strict=True), args.binary.resolve(strict=True))

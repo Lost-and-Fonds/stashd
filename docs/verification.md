@@ -46,7 +46,9 @@ On PostgreSQL 19.0 the acceptance runs exercised the foundation and projection
 checks, Filesystem and external acquisition cutovers, restoration, Broadcast
 recovery, cancellation, retry, fixity handoff, shared HTTP cooldowns, and
 published SDK and independent wire peers. Real delegated cgroups exercised
-plugin capacity. The 80,000-job Operations proof observed concurrent leases,
+plugin capacity. The optimized build rejected a full staging-quota overrun
+and replayed about 1.04 GB of separately retained custody payloads across
+24 scopes. The 80,000-job Operations proof observed concurrent leases,
 worker death and takeover; a separate run verified reserved routine work
 and fallback under contention. The PostgreSQL builder and typed Operations
 tests also passed on 18.7 with the same pinned Laravel Rust and SQLx.
@@ -74,6 +76,15 @@ key lookups. The mixed backlog still produced sequential Assignment scans
 and a sort before locking. On 19.0 the median shared hits were about 321,000
 per ordinary claim and 162,000 per reserved claim, versus 398,000 and
 200,000 on 18.7. Claim scan cost remains relevant at scale.
+
+The 100-Item Microtext round trip also passed on both servers. With live plan
+capture, Broadcast's freeze retained the same join and `Sort → Unique` shape
+(median 7.21 ms on baseline 18.7 and 3.33 ms on 19.0, over two selections
+each). Catalogue source, Discovery observation, and Broadcast name batches
+used `Values Scan` on 19.0 in place of JSON recordset `Function Scan`.
+First/unchanged ingestion took 11.62/6.92 s on baseline 18.7 and 9.42/6.63 s
+on 19.0. First/repeat Broadcast took 2.30/2.12 s and 1.23/1.18 s respectively.
+These are single fixture runs and include filesystem work.
 
 ```sh
 python3 -B tests/claim_performance.py 18.7 BASELINE_BINARY

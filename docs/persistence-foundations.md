@@ -103,8 +103,8 @@ the conditional conflict handling of one Broadcast reservation batch.
 
 The static architecture check rejects raw entry points, SQL-like literals
 and fragments, and unmodeled tables in application schema definitions.
-It has no legacy allowances. The only SQL-generation paths are the
-independent builder and schema migrations. The PostgreSQL acceptance test
+It has no legacy allowances. Handwritten SQL belongs in the independent
+builder and schema migrations. The PostgreSQL acceptance test
 also compares the actual catalog with the application model declarations,
 excluding the framework's migration bookkeeping and physical partitions.
 The source check is lexical; code review still owns semantic model quality.

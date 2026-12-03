@@ -28,7 +28,7 @@ SQL = re.compile(
 RAW_MACROS = {"query", "query_as", "query_scalar", "raw", "__db_raw", "__db_query", "sql"}
 QUERY_APIS = {"query", "query_as", "query_scalar"}
 RAW_APIS = {"raw_sql", "select_raw", "where_raw", "order_by_raw", "group_by_raw",
-            "having_raw", "execute_unprepared", "AssertSqlSafe", "Raw", "SqlSafeStr",
+            "having_raw", "unprepared", "execute_unprepared", "AssertSqlSafe", "Raw", "SqlSafeStr", "SqlStr",
             "__verbatim", "__finish_template", "__sql", "__db_raw", "__db_query", "sqlx"}
 TABLE_DDL = re.compile(
     r'\bcreate\s+(?:unlogged\s+)?table\s+(?:if\s+not\s+exists\s+)?'
@@ -142,8 +142,9 @@ if __name__ == "__main__":
     assert len(list(findings('use laravel::db::query as run; run!("SELECT 1");'))) >= 2
     assert {line for line, _ in findings(
         'let s = r#"select 1"#;\ndb::raw!("val::text");\ntx.query(sql);\nRaw::__verbatim(s);\n'
-        'use laravel::db::raw as build;\ninclude_str!("../../outside.sql");\n"LOCK TABLE x";'
-    )} == set(range(1, 8))
+        'use laravel::db::raw as build;\ninclude_str!("../../outside.sql");\n"LOCK TABLE x";\n'
+        'command.unprepared();'
+    )} == set(range(1, 9))
     assert schema_tables(['r#"CREATE UNLOGGED TABLE public."saved" (id uuid)"#',
                           'schema.create("other", define);']) == {"saved", "other"}
     sys.exit(main())
