@@ -277,6 +277,8 @@ pub(super) async fn next_workload(
     let next = candidates(false, lane, fitting)?.select([Assignment::job_type.expr()]);
     Ok(pg::compile(&next)?
         .query()?
+        // Idle wakeups and claim readiness must agree even with a lagging read replica.
+        .use_write_connection()
         .scalar::<JobType>()
         .await?
         .map(|job| telemetry::Workload::for_job(&job.0)))
