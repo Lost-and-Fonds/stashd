@@ -148,9 +148,23 @@ def proof(workspace, deployment, url, sql):
                 survivor.send_signal(signal.SIGTERM)
                 survivor.communicate(timeout=5)
     await_state(lambda: (deployment / "cgroup.events").read_text().startswith("populated 0"))
-    cli(env, "operations:cancel", left_again)
-    cli(env, "operations:work", "--adaptive")
-    print("Supervisor death: its plugin drained; real surviving plugin descendants blocked replacement after lease expiry", flush=True)
+    with child(env, "operations:work", "--adaptive", "--watch") as replacement:
+        def resumed():
+            if replacement.poll() is not None:
+                raise AssertionError(replacement.communicate())
+            return int((limited / "pids.current").read_text()) == 6
+        await_state(resumed)
+        cli(env, "operations:cancel", left_again)
+        await_state(lambda: reply(env, "operations:status", left_again)["state"] == "cancelled")
+        replacement.send_signal(signal.SIGTERM)
+        _, error = replacement.communicate(timeout=5)
+        assert replacement.returncode == 0, error
+    assert sql(f"""
+        SELECT string_agg(t.outcome,',' ORDER BY t.id) FROM attempts t JOIN demands d ON d.id=t.demand_id
+        WHERE d.assignment_id='{left_again}'
+    """) == "interrupted,cancelled"
+    assert (deployment / "cgroup.events").read_text().startswith("populated 0")
+    print("Supervisor death: live plugin descendants blocked restart after lease expiry; replacement ran and cancelled after cgroup drain", flush=True)
 
 
 if __name__ == "__main__":

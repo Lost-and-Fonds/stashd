@@ -215,7 +215,8 @@ compare a fixed target under the same local checks; it can execute fewer than
   during one real plugin call while descendants of a second, separately
   supervised invocation are still running. After lease expiry PostgreSQL
   was ready to offer the old work, but the replacement supervisor refused
-  admission until both plugin groups actually emptied.
+  admission until both plugin groups actually emptied. It then took over the
+  same Demand, and cancellation reaped the replacement and its descendants.
 - `tests/operations_fixed_baseline.py target/release/stashd-core
   --compare-adaptive --jobs 320 --mib 32 --repeat 2` compares the existing
   fixed-process baseline against a single adaptive supervisor. The typed
