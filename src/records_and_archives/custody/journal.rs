@@ -7,13 +7,15 @@ use rustix::fs::Mode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::progressive::{Compatibility, Coverage, Intent, Progressive, Terminal, Update};
+use super::progressive::{
+    Compatibility, Coverage, DiscoveryObservation, Intent, Progressive, RetryPlan, Terminal, Update,
+};
 use super::progressive_publication::{ProgressiveCapture, Snapshot, snapshot_id};
 use super::storage::{Install, Storage, boottime, directory, entries, install, names, read_record};
 use super::{
     Accepted, AttemptKey, Binding, Capture, Component, Failure, FailureKind, Grant, IncarnationId,
     MAXIMUM_BYTES, MAXIMUM_LEASE_MS, Outcome, PreparationId, Published, Receipt, ReceiptId,
-    ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
+    Restart, ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
 };
 
 const FORMAT: u8 = 1;
@@ -30,6 +32,8 @@ pub(super) enum Event {
         lease_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         progressive: Option<Intent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Renew {
         grant: Grant,
@@ -43,6 +47,8 @@ pub(super) enum Event {
     },
     Stop {
         binding: Binding,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Accept {
         accepted: Box<Accepted>,
@@ -61,6 +67,16 @@ pub(super) enum Event {
     UpdateExpectations {
         grant: Grant,
         update: Update,
+    },
+    ImportDiscovery {
+        grant: Grant,
+        index: usize,
+        observation: Option<DiscoveryObservation>,
+        closed: bool,
+    },
+    SeedRetry {
+        grant: Grant,
+        plan: RetryPlan,
     },
     SettleAcquisition {
         grant: Grant,
@@ -102,6 +118,8 @@ impl Event {
             | Self::Settle { grant, .. }
             | Self::ConfirmResume { grant, .. }
             | Self::UpdateExpectations { grant, .. }
+            | Self::ImportDiscovery { grant, .. }
+            | Self::SeedRetry { grant, .. }
             | Self::SettleAcquisition { grant, .. } => Some(*grant),
             Self::Accept { accepted, .. } => Some(accepted.prepared.request.grant),
             Self::Cancel { .. }
@@ -145,6 +163,8 @@ pub(super) struct Scope {
     deadline: Option<Duration>,
     pub(super) cancelled: bool,
     pub(super) stopped: bool,
+    pub(super) restart_id: Option<Uuid>,
+    stop_sequence: u64,
     pub(super) accepted: BTreeMap<Component, Accepted>,
     pub(super) watermark: u64,
     continuation: Option<String>,
@@ -158,6 +178,17 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    pub(super) fn retry_plan(&self, id: ScopeId) -> Result<RetryPlan> {
+        let published = self.progressive_release.as_ref().ok_or_else(|| {
+            failure(
+                FailureKind::Conflict,
+                "Retry Missing requires verified prior publication",
+            )
+        })?;
+        self.progressive()?
+            .retry_plan(id, published.item.clone(), &self.accepted)
+    }
+
     fn empty(id: ScopeId) -> Self {
         Self {
             id,
@@ -173,6 +204,8 @@ impl Scope {
             deadline: None,
             cancelled: false,
             stopped: false,
+            restart_id: None,
+            stop_sequence: 0,
             accepted: BTreeMap::new(),
             watermark: 0,
             continuation: None,
@@ -229,6 +262,8 @@ impl Scope {
             latest_attempt: self.latest_attempt,
             cancelled: self.cancelled,
             stopped: self.stopped,
+            restart_id: self.restart_id,
+            stop_sequence: self.stopped.then_some(self.stop_sequence),
             accepted: self.accepted.len(),
             watermark: self.watermark,
             continuation: self.continuation.clone(),
@@ -238,6 +273,10 @@ impl Scope {
                 .progressive
                 .as_ref()
                 .map(|state| state.position.clone()),
+            discovery_closed: self
+                .progressive
+                .as_ref()
+                .is_some_and(|state| state.discovery_closed),
             progressive_terminal: self
                 .progressive
                 .as_ref()
@@ -254,9 +293,48 @@ impl Scope {
         })
     }
 
+    pub(super) fn check_restart(&self, restart: Option<Restart>) -> Result<bool> {
+        if restart.map(|restart| restart.id) == self.restart_id {
+            return Ok(false);
+        }
+        if let Some(restart) = restart
+            && self.stopped
+            && !restart.id.is_nil()
+            && restart.prior == self.restart_id
+            && restart.stopped_at == self.stop_sequence
+            && self.progressive()?.position.capture_basis.is_some()
+        {
+            return Ok(true);
+        }
+        Err(failure(
+            FailureKind::StaleAuthority,
+            "Stale acquisition restart or cancellation",
+        ))
+    }
+
+    pub(super) fn check_activation(
+        &self,
+        progressive: Option<Intent>,
+        restart: Option<Restart>,
+    ) -> Result<()> {
+        if self.check_restart(restart)?
+            && progressive == Some(Intent::Resume)
+            && self.settlement.is_none()
+        {
+            return Ok(());
+        }
+        self.require_open()
+    }
+
     pub(super) fn require_progressive_mutation(&self) -> Result<&Progressive> {
         let progressive = self.progressive()?;
         progressive.check_mutation(self.intent == Some(Intent::Resume))?;
+        if self.intent == Some(Intent::RetryMissing) && progressive.retry.is_none() {
+            return Err(failure(
+                FailureKind::Conflict,
+                "Retry Missing selection has not been bound",
+            ));
+        }
         Ok(progressive)
     }
 
@@ -334,6 +412,7 @@ impl Scope {
             binding: self.binding.clone().expect("active scope has a binding"),
             position: position.clone(),
             terminal,
+            retry: state.retry.clone().filter(|_| state.retry_compatible),
             watermark,
             accepted: self
                 .accepted
@@ -424,13 +503,22 @@ impl Scope {
             saved.published = Some((**published).clone());
             return Ok(());
         }
-        self.require_open()?;
+        match event {
+            Event::Activate {
+                progressive,
+                restart,
+                ..
+            } => self.check_activation(*progressive, *restart)?,
+            Event::Stop { restart, .. } if self.check_restart(*restart)? => {}
+            _ => self.require_open()?,
+        }
         match event {
             Event::Activate {
                 binding,
                 grant,
                 lease_ms,
                 progressive,
+                restart,
             } => {
                 binding.validate()?;
                 if self.epoch.checked_add(1) != Some(grant.epoch)
@@ -447,8 +535,10 @@ impl Scope {
                     ));
                 }
                 match (self.epoch, progressive, &mut self.progressive) {
-                    (0, Some(Intent::New), None) => self.progressive = Some(Progressive::default()),
-                    (_, Some(Intent::New), Some(state))
+                    (0, Some(Intent::New | Intent::RetryMissing), None) => {
+                        self.progressive = Some(Progressive::default())
+                    }
+                    (_, Some(Intent::New | Intent::RetryMissing), Some(state))
                         if state.position.revision == 0 && self.accepted.is_empty() => {}
                     (_, Some(Intent::Resume), Some(state))
                         if state.position.capture_basis.is_some() =>
@@ -464,6 +554,7 @@ impl Scope {
                     }
                 }
                 self.intent = *progressive;
+                self.restart_id = restart.map(|restart| restart.id);
                 self.attempts.insert(grant.attempt);
                 self.latest_attempt = Some(grant.attempt);
                 self.binding = Some(binding.clone());
@@ -471,6 +562,7 @@ impl Scope {
                 self.active = Some(*grant);
                 self.revoked = None;
                 self.cancelled = false;
+                self.stopped = false;
                 self.initial_lease_ms = *lease_ms;
             }
             Event::Renew { grant, lease_ms } => {
@@ -493,7 +585,7 @@ impl Scope {
                 self.cancelled = true;
                 self.active = None;
             }
-            Event::Stop { binding } => {
+            Event::Stop { binding, restart } => {
                 binding.validate()?;
                 if self
                     .binding
@@ -507,6 +599,8 @@ impl Scope {
                 }
                 self.binding = Some(binding.clone());
                 self.stopped = true;
+                self.stop_sequence = sequence;
+                self.restart_id = restart.map(|restart| restart.id);
                 self.cancelled = true;
                 self.active = None;
             }
@@ -605,6 +699,7 @@ impl Scope {
                         "Duplicate confirmation decision in journal",
                     ));
                 }
+                state.retry_compatible |= state.retry.is_some() && compatibility.compatible();
                 state.confirmation = Some(compatibility.clone());
             }
             Event::UpdateExpectations { grant, update } => {
@@ -614,6 +709,33 @@ impl Scope {
                     .as_mut()
                     .expect("validated progressive scope")
                     .update(update)?;
+            }
+            Event::ImportDiscovery {
+                grant,
+                index,
+                observation,
+                closed,
+            } => {
+                self.require_recorded_grant(*grant)?;
+                self.progressive()?;
+                self.progressive
+                    .as_mut()
+                    .expect("validated progressive scope")
+                    .import(*index, observation.as_ref(), *closed)?;
+            }
+            Event::SeedRetry { grant, plan } => {
+                self.require_recorded_grant(*grant)?;
+                if self.intent != Some(Intent::RetryMissing) || plan.parent == self.id {
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Retry Missing requires an independent capture",
+                    ));
+                }
+                self.progressive()?;
+                self.progressive
+                    .as_mut()
+                    .expect("validated progressive scope")
+                    .seed_retry(plan)?;
             }
             Event::SettleAcquisition { grant, terminal } => {
                 self.require_recorded_grant(*grant)?;

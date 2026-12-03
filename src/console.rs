@@ -943,6 +943,36 @@ async fn reconcile_acquisition(assignment: Uuid, config: Section<ArchiveConfig>)
     Ok(())
 }
 
+/// Resume a stopped v0.20 acquisition under a new Assignment.
+#[command("input:resume-acquisition")]
+async fn resume_acquisition(
+    assignment: Uuid,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::resume_stopped(assignment.into(), config.root()?)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Capture only the declared component gaps of a verified partial acquisition.
+#[command("input:retry-missing")]
+async fn retry_missing(
+    assignment: Uuid,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::retry_missing(assignment.into(), config.root()?)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
 /// Retain an exact unplanned legacy seal after quiescing all acquisition writers.
 #[command("vault:retain-legacy-acquisition")]
 async fn retain_legacy_acquisition(

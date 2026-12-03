@@ -242,7 +242,12 @@ async fn invoke(
     }
     let mut admission = telemetry::measure(
         Activity::PluginAdmission,
-        async { task::spawn_blocking(move || capacity.reserve(&plugin)).await? },
+        async {
+            task::spawn_blocking(move || {
+                capacity.reserve(&plugin, progressive && method == InputMethod::Discover)
+            })
+            .await?
+        },
         |result| match result {
             Ok(Some(_)) => Disposition::Accepted,
             Ok(None) => Disposition::NotConfigured,
@@ -289,7 +294,7 @@ async fn invoke(
     drop(ready);
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut(), progressive)) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut())) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = async {
@@ -594,7 +599,6 @@ async fn exchange(
     invocation: &str,
     mut services: Services<'_, impl CommitDiscovery + Send>,
     mut http: Option<&mut Http>,
-    progressive: bool,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -709,28 +713,9 @@ async fn exchange(
                         let Services::Discovery(commit) = &mut services else {
                             return Err(Error::msg("Discovery requires an active Run"));
                         };
-                        let mut batch = record(&params, &["batch"])?["batch"].clone();
-                        if progressive {
-                            let fields = record(&batch, &["items", "expectations", "progress"])?;
-                            let observations = fields["expectations"]
-                                .as_array()
-                                .ok_or_else(|| Error::msg("Expected discovery expectations"))?;
-                            if !observations.is_empty() {
-                                // shortcut: reject atomically until Discovery can order contributions with Vault scopes.
-                                write_frame(
-                                    &mut send,
-                                    limit,
-                                    callback(&id, invocation, json!({"error":"rejected"})),
-                                )
-                                .await?;
-                                continue;
-                            }
-                            batch
-                                .as_object_mut()
-                                .expect("validated discovery batch")
-                                .remove("expectations");
-                        }
-                        commit.commit(batch).await?
+                        commit
+                            .commit(record(&params, &["batch"])?["batch"].clone())
+                            .await?
                     }
                     (
                         InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,

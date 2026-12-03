@@ -72,13 +72,39 @@ impl CapacityConfig {
         Ok(Some(root))
     }
 
-    pub(super) fn reserve(&self, plugin: &str) -> Result<Option<Admission>> {
+    pub(super) fn reserve(
+        &self,
+        plugin: &str,
+        progressive_discovery: bool,
+    ) -> Result<Option<Admission>> {
         let Some(root) = self.open_root()? else {
             return Ok(None);
         };
-        let key = format!("{:x}", Sha256::digest(plugin.as_bytes()));
-        let group = open(&root, &key, DIRECTORY)
-            .map_err(|_| Error::msg("No cgroup was provisioned for the selected plugin ID"))?;
+        let primary = format!("{:x}", Sha256::digest(plugin.as_bytes()));
+        let discovery = format!("{primary}.discovery");
+        let separate = if progressive_discovery {
+            match open(&root, &discovery, DIRECTORY) {
+                Ok(group) => Some(group),
+                Err(error)
+                    if error.downcast_ref::<rustix::io::Errno>()
+                        == Some(&rustix::io::Errno::NOENT) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let (key, group) = match separate {
+            Some(group) => (discovery, group),
+            None => (
+                primary.clone(),
+                open(&root, &primary, DIRECTORY).map_err(|_| {
+                    Error::msg("No cgroup was provisioned for the selected plugin ID")
+                })?,
+            ),
+        };
         try_lock(&group)?;
         try_lock(&root)?;
 

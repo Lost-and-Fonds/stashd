@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use laravel::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{Accepted, Component, Continuation, FailureKind, Receipt, failure, text};
+use super::{Accepted, Component, Continuation, FailureKind, Receipt, ScopeId, failure, text};
+use crate::records_and_archives::Pin;
 
 pub(crate) const MAX_CHANGES: usize = 64;
 const MAX_ENTRIES: usize = 1024;
@@ -14,6 +15,7 @@ const MAX_UPDATE_BYTES: usize = 8192;
 pub(crate) enum Intent {
     New,
     Resume,
+    RetryMissing,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -155,6 +157,44 @@ pub(crate) struct Update {
     pub continuation: Continuation,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiscoveryObservation {
+    pub basis: String,
+    pub changes: Vec<Change>,
+}
+
+impl DiscoveryObservation {
+    pub(crate) fn seals_scope(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|change| matches!(change, Change::SealScope(_)))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetryPlan {
+    pub parent: ScopeId,
+    pub item: Pin,
+    basis: String,
+    gaps: Vec<ComponentExpectation>,
+    pub enumerated: bool,
+    pub exact_totals: BTreeMap<String, u64>,
+}
+
+impl DiscoveryObservation {
+    pub(crate) fn validate_stream<'a>(
+        observations: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<()> {
+        let mut state = Progressive::default();
+        for observation in observations {
+            state.observe(observation)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Position {
@@ -234,6 +274,11 @@ pub(super) struct Progressive {
     pub confirmation: Option<Compatibility>,
     expectations: Expectations,
     updates: BTreeMap<u64, (Update, Position)>,
+    discovery: Vec<DiscoveryObservation>,
+    discovery_bound: bool,
+    pub discovery_closed: bool,
+    pub retry: Option<RetryPlan>,
+    pub retry_compatible: bool,
 }
 
 #[derive(Clone, Default)]
@@ -249,6 +294,117 @@ struct Asset {
 }
 
 impl Progressive {
+    pub(super) fn retry_plan(
+        &self,
+        parent: ScopeId,
+        item: Pin,
+        accepted: &BTreeMap<Component, Accepted>,
+    ) -> Result<RetryPlan> {
+        if !matches!(
+            self.terminal.as_ref().map(|terminal| &terminal.outcome),
+            Some(Coverage::Partial(_))
+        ) {
+            return Err(conflict("Retry Missing requires settled partial coverage"));
+        }
+        let basis = self
+            .position
+            .capture_basis
+            .clone()
+            .ok_or_else(|| conflict("Retry Missing requires a saved capture basis"))?;
+        let gaps: Vec<_> = self
+            .expectations
+            .components
+            .values()
+            .filter(|entry| !accepted.contains_key(&entry.key))
+            .cloned()
+            .collect();
+        if gaps.is_empty() {
+            return Err(conflict("No declared component gap to retry"));
+        }
+        let enumerated = self.retry.as_ref().map_or_else(
+            || {
+                self.position.coverage == Some(Coverage::Complete)
+                    && self
+                        .expectations
+                        .assets
+                        .values()
+                        .all(|asset| asset.state.coverage == Some(Coverage::Complete))
+            },
+            |prior| prior.enumerated,
+        );
+        let exact_totals = self.retry.as_ref().map_or_else(
+            || {
+                self.expectations
+                    .assets
+                    .iter()
+                    .filter_map(|(key, asset)| {
+                        if let ExpectedSize::Exact(bytes) = asset.state.expectation.size {
+                            Some((key.clone(), bytes))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            },
+            |prior| prior.exact_totals.clone(),
+        );
+        Ok(RetryPlan {
+            parent,
+            item,
+            basis,
+            gaps,
+            enumerated,
+            exact_totals,
+        })
+    }
+
+    pub(super) fn seed_retry(&mut self, plan: &RetryPlan) -> Result<()> {
+        if self.retry.is_some() || self.position.revision != 0 || plan.gaps.is_empty() {
+            return Err(conflict("Retry Missing scope already has expectations"));
+        }
+        if serde_json::to_vec(plan)?.len() > 48 * 1024 {
+            return Err(failure(
+                FailureKind::LimitExceeded,
+                "Retry Missing selection exceeds the journal limit",
+            ));
+        }
+        text(&plan.basis, 2048)?;
+        let mut expectations = Expectations::default();
+        for gap in &plan.gaps {
+            gap.key.validate()?;
+            expectations
+                .assets
+                .entry(gap.key.asset.clone())
+                .or_insert_with(|| {
+                    let size = ExpectedSize::Unknown(Diagnostic {
+                        message: "Retry Missing covers only the declared gaps".into(),
+                        evidence: Vec::new(),
+                    });
+                    Asset {
+                        declared: size.clone(),
+                        state: AssetState {
+                            expectation: AssetExpectation {
+                                asset: gap.key.asset.clone(),
+                                size,
+                            },
+                            coverage: None,
+                        },
+                    }
+                });
+            if expectations
+                .components
+                .insert(gap.key.clone(), gap.clone())
+                .is_some()
+            {
+                return Err(conflict("Retry Missing repeats a component slot"));
+            }
+        }
+        self.expectations = expectations;
+        self.position.capture_basis = Some(plan.basis.clone());
+        self.retry = Some(plan.clone());
+        Ok(())
+    }
+
     pub(super) fn check_mutation(&self, resume: bool) -> Result<()> {
         if resume {
             return match &self.confirmation {
@@ -275,6 +431,12 @@ impl Progressive {
     }
 
     pub(super) fn update(&mut self, update: &Update) -> Result<()> {
+        self.apply_update(update, false)?;
+        self.retry_compatible |= self.retry.is_some() && update.capture_basis.is_some();
+        Ok(())
+    }
+
+    fn apply_update(&mut self, update: &Update, from_discovery: bool) -> Result<()> {
         bounded(update)?;
         if self.replay(update)?.is_some() {
             return Err(conflict("Duplicate expectation decision in journal"));
@@ -306,6 +468,27 @@ impl Progressive {
         }
         let mut expectations = self.expectations.clone();
         for change in &update.changes {
+            if self.retry.is_some()
+                && match change {
+                    Change::DeclareAsset(expectation) => {
+                        !expectations.assets.contains_key(&expectation.asset)
+                    }
+                    Change::DeclareComponent(expectation) => {
+                        !expectations.components.contains_key(&expectation.key)
+                    }
+                    _ => false,
+                }
+            {
+                return Err(not_declared());
+            }
+            if !from_discovery
+                && !self.discovery_closed
+                && self.discovery_bound
+                && matches!(change, Change::SealScope(_))
+                && position.coverage.is_none()
+            {
+                return Err(conflict("Discovery contribution is still open"));
+            }
             expectations.apply(&mut position, change)?;
         }
         if expectations.assets.len() + expectations.components.len() > MAX_ENTRIES {
@@ -319,10 +502,68 @@ impl Progressive {
             .checked_add(1)
             .ok_or_else(|| failure(FailureKind::LimitExceeded, "Expectation revision exhausted"))?;
         update.continuation.apply(&mut position.continuation);
-        self.updates
-            .insert(update.base_revision, (update.clone(), position.clone()));
+        if !from_discovery {
+            self.updates
+                .insert(update.base_revision, (update.clone(), position.clone()));
+        }
         self.position = position;
         self.expectations = expectations;
+        Ok(())
+    }
+
+    pub(super) fn check_import(
+        &self,
+        index: usize,
+        observation: Option<&DiscoveryObservation>,
+        closed: bool,
+    ) -> Result<bool> {
+        match observation {
+            Some(value) if self.discovery.get(index) == Some(value) => Ok(false),
+            Some(_) if index == self.discovery.len() && !self.discovery_closed && !closed => {
+                Ok(true)
+            }
+            None if !closed && index == 0 => Ok(!self.discovery_bound),
+            None if closed && index == self.discovery.len() => Ok(!self.discovery_closed),
+            _ => Err(conflict("Discovery observation prefix differs")),
+        }
+    }
+
+    pub(super) fn import(
+        &mut self,
+        index: usize,
+        observation: Option<&DiscoveryObservation>,
+        closed: bool,
+    ) -> Result<()> {
+        if !self.check_import(index, observation, closed)? {
+            return Err(conflict("Duplicate imported Discovery decision"));
+        }
+        if let Some(observation) = observation {
+            self.observe(observation)?;
+        } else if closed {
+            self.discovery_closed = true;
+        }
+        self.discovery_bound = true;
+        Ok(())
+    }
+
+    fn observe(&mut self, observation: &DiscoveryObservation) -> Result<()> {
+        if self.discovery_closed || observation.changes.is_empty() || self.discovery.len() >= 1024 {
+            return Err(conflict(
+                "Discovery observation stream is closed or exceeds its limit",
+            ));
+        }
+        let close = observation.seals_scope();
+        self.apply_update(
+            &Update {
+                base_revision: self.position.revision,
+                capture_basis: Some(observation.basis.clone()),
+                changes: observation.changes.clone(),
+                continuation: Continuation::Keep,
+            },
+            true,
+        )?;
+        self.discovery.push(observation.clone());
+        self.discovery_closed = close;
         Ok(())
     }
 
@@ -377,6 +618,11 @@ impl Progressive {
         mut accepted_size: impl FnMut(&Component) -> Option<u64>,
     ) -> Result<()> {
         bounded(terminal)?;
+        if self.retry.is_some() && !self.retry_compatible {
+            return Err(conflict(
+                "Retry Missing has not asserted the saved capture basis",
+            ));
+        }
         terminal.outcome.validate()?;
         let seal = self
             .position

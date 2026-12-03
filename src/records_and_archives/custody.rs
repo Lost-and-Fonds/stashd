@@ -271,8 +271,22 @@ pub(crate) struct ScopeFacts {
     pub captured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progressive_position: Option<progressive::Position>,
+    #[serde(default)]
+    pub discovery_closed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progressive_terminal: Option<Terminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequence: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Restart {
+    pub id: Uuid,
+    pub prior: Option<Uuid>,
+    pub stopped_at: u64,
 }
 
 fn text(value: &str, maximum: usize) -> Result<()> {
@@ -305,6 +319,8 @@ pub(crate) enum Request {
         maximum_bytes: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         progressive: Option<progressive::Intent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Renew {
         scope: ScopeId,
@@ -322,6 +338,8 @@ pub(crate) enum Request {
     Stop {
         scope: ScopeId,
         binding: Binding,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Accept {
         scope: ScopeId,
@@ -362,6 +380,21 @@ pub(crate) enum Request {
         scope: ScopeId,
         grant: Grant,
         update: Update,
+    },
+    ImportDiscovery {
+        scope: ScopeId,
+        grant: Grant,
+        index: usize,
+        observation: Option<progressive::DiscoveryObservation>,
+        closed: bool,
+    },
+    SeedRetry {
+        scope: ScopeId,
+        grant: Grant,
+        parent: ScopeId,
+    },
+    CheckRetry {
+        scope: ScopeId,
     },
     SettleAcquisition {
         scope: ScopeId,
@@ -512,6 +545,7 @@ impl Service {
                 lease_ms,
                 maximum_bytes,
                 progressive,
+                restart,
             } => {
                 binding.validate()?;
                 deadline(lease_ms)?;
@@ -522,7 +556,7 @@ impl Service {
                     ));
                 }
                 let current = journal.open_scope(&self.storage, scope)?;
-                current.require_open()?;
+                current.check_activation(progressive, restart)?;
                 if let Some(grant) = current.live(incarnation) {
                     if grant.attempt == attempt
                         && grant.epoch.checked_sub(1) == Some(expected_epoch)
@@ -530,6 +564,7 @@ impl Service {
                         && current.initial_lease_ms == lease_ms
                         && current.binding.as_ref() == Some(&binding)
                         && current.intent == progressive
+                        && current.restart_id == restart.map(|restart| restart.id)
                     {
                         return Ok(json!(grant));
                     }
@@ -562,6 +597,7 @@ impl Service {
                         grant,
                         lease_ms,
                         progressive,
+                        restart,
                     },
                 )?;
                 json!(grant)
@@ -606,7 +642,11 @@ impl Service {
                 }
                 Value::Null
             }
-            Request::Stop { scope, binding } => {
+            Request::Stop {
+                scope,
+                binding,
+                restart,
+            } => {
                 binding.validate()?;
                 let current = journal.open_scope(&self.storage, scope)?;
                 if current
@@ -619,8 +659,9 @@ impl Service {
                         "Custody cancellation binding differs",
                     ));
                 }
-                if !current.stopped && current.settlement.is_none() {
-                    journal.commit(&self.storage, scope, Event::Stop { binding })?;
+                let advances = current.check_restart(restart)?;
+                if (!current.stopped || advances) && current.settlement.is_none() {
+                    journal.commit(&self.storage, scope, Event::Stop { binding, restart })?;
                 }
                 json!(journal.scope(scope)?.inspect(incarnation))
             }
@@ -756,6 +797,63 @@ impl Service {
                     Event::UpdateExpectations { grant, update },
                 )?;
                 json!(journal.scope(scope)?.progressive()?.position)
+            }
+            Request::ImportDiscovery {
+                scope,
+                grant,
+                index,
+                observation,
+                closed,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                if current
+                    .progressive()?
+                    .check_import(index, observation.as_ref(), closed)?
+                {
+                    journal.commit(
+                        &self.storage,
+                        scope,
+                        Event::ImportDiscovery {
+                            grant,
+                            index,
+                            observation,
+                            closed,
+                        },
+                    )?;
+                }
+                Value::Null
+            }
+            Request::SeedRetry {
+                scope,
+                grant,
+                parent,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                if let Some(retry) = &current.progressive()?.retry {
+                    if retry.parent != parent {
+                        return Err(failure(
+                            FailureKind::Conflict,
+                            "Retry Missing belongs to a different capture",
+                        ));
+                    }
+                    return Ok(Value::Null);
+                }
+                let original = journal.scope(parent)?;
+                if current.binding != original.binding {
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Retry Missing source or producer differs",
+                    ));
+                }
+                let plan = original.retry_plan(parent)?;
+                journal.commit(&self.storage, scope, Event::SeedRetry { grant, plan })?;
+                Value::Null
+            }
+            Request::CheckRetry { scope } => {
+                journal.scope(scope)?.retry_plan(scope)?;
+                Value::Null
             }
             Request::SettleAcquisition {
                 scope,

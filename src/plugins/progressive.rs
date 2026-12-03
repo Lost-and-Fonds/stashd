@@ -35,6 +35,7 @@ pub(crate) struct Session {
     pub(super) staging: Staging,
     reservations: HashMap<String, Reservation>,
     cursor: Option<(String, Stamp, usize)>,
+    pub(crate) discovery: crate::integration::DiscoveryImport,
 }
 
 struct Reservation {
@@ -52,6 +53,7 @@ impl Session {
         scope: ScopeId,
         grant: Grant,
         binding: Binding,
+        discovery: crate::integration::DiscoveryImport,
     ) -> Result<Self> {
         let storage = client.clone();
         let allocation = task::spawn_blocking(move || {
@@ -66,6 +68,7 @@ impl Session {
             staging: Staging::progressive(allocation),
             reservations: HashMap::new(),
             cursor: None,
+            discovery,
         })
     }
 
@@ -172,6 +175,9 @@ impl Session {
             "update-expectations" => {
                 let fields = record(&params, &["update"])?;
                 let update = expectation_update(&fields["update"])?;
+                self.discovery
+                    .sync(&self.client, self.scope, self.grant)
+                    .await?;
                 let position: Position = self
                     .request(Request::UpdateExpectations {
                         scope,
@@ -179,6 +185,7 @@ impl Session {
                         update,
                     })
                     .await?;
+                self.discovery.basis.clone_from(&position.capture_basis);
                 json!({"ok":wire_position(&position)?})
             }
             "reserve" => {
@@ -209,6 +216,9 @@ impl Session {
             return Ok(refused("limit-exceeded"));
         }
         let (stamp, offset) = if fields["cursor"].is_null() {
+            self.discovery
+                .sync(&self.client, self.scope, self.grant)
+                .await?;
             (None, 0)
         } else {
             let cursor = string(&fields["cursor"])?;
@@ -514,7 +524,7 @@ fn expectation_update(value: &Value) -> Result<Update> {
     })
 }
 
-fn expectation_change(value: &Value) -> Result<Change> {
+pub(super) fn expectation_change(value: &Value) -> Result<Change> {
     let fields = record(value, &["tag", "value"])?;
     let tag = string(&fields["tag"])?;
     let payload = &fields["value"];

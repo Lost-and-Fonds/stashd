@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, AnyTransaction, IntoExpr};
 use laravel::model::{BelongsTo, Model, model};
 use laravel::{Error, Result};
-use laravel_postgres::{self as pg, Insert, Update};
+use laravel_postgres::{self as pg, Insert, ProjectExt, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -15,8 +15,10 @@ use crate::plugins::{
     invoke_discovery, run_input,
 };
 
-use super::models::{Component, DiscoveryRun, Input, InputId, RunId, SourceId};
+use super::models::{Component, DiscoveryItem, DiscoveryRun, Input, InputId, RunId, SourceId};
 use super::{Batch, Intent, Observation, current_run, save_batch};
+use crate::records_and_archives::custody::progressive::DiscoveryObservation;
+use crate::records_and_archives::custody::{Client, Grant, Request, ScopeId};
 
 pub const EXTERNAL_DISCOVERY: &str = "integration.external-discovery.v1";
 pub(super) const DEADLINE: Duration = Duration::from_secs(20);
@@ -37,7 +39,7 @@ impl EncodedToken {
 }
 
 #[model(table = "external_input_pins")]
-struct ExternalInputPin {
+pub(super) struct ExternalInputPin {
     #[key]
     input_id: InputId,
     plugin: String,
@@ -46,7 +48,7 @@ struct ExternalInputPin {
     resolved: EncodedToken,
     resolved_key: Vec<u8>,
     refresh_state: Option<EncodedToken>,
-    producer_namespace: Option<ProducerNamespace>,
+    pub(super) producer_namespace: Option<ProducerNamespace>,
     #[belongs_to]
     input: BelongsTo<Input>,
 }
@@ -218,6 +220,7 @@ pub async fn discover_external(
         ));
     }
     let expected = saved.continuation;
+    let progressive = job.producer_namespace.is_some();
     let request = json!({"request":{
         "input-id":job.resolved,"intent":job.intent,"options":[],
         "continuation":state(expected.as_deref())?,"refresh-state":job.refresh.map(|value| json!({"value":value})),
@@ -234,6 +237,7 @@ pub async fn discover_external(
             input: job.input,
             expected,
             terminal: false,
+            progressive,
         },
         operations::wait_for_revocation(attempt),
     )
@@ -291,6 +295,7 @@ struct Session<'a> {
     input: InputId,
     expected: Option<String>,
     terminal: bool,
+    progressive: bool,
 }
 
 impl CommitDiscovery for Session<'_> {
@@ -302,7 +307,12 @@ impl CommitDiscovery for Session<'_> {
         {
             return Ok(json!({"error":"rejected"}));
         }
-        let batch = DiscoveryBatch::from_wire(wire)?;
+        let batch = match DiscoveryBatch::from_wire(wire, self.progressive) {
+            Err(error) if error.downcast_ref::<super::DiscoveryRejected>().is_some() => {
+                return Ok(json!({"error":"rejected"}));
+            }
+            result => result?,
+        };
         let (continuation, terminal, refresh) = match batch.progress {
             DiscoveryProgress::More(value) => (Some(serde_json::to_string(&value)?), None, None),
             DiscoveryProgress::Exhaustive(refresh) => (
@@ -328,7 +338,7 @@ impl CommitDiscovery for Session<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         operations::renew(self.attempt, operations::ATTEMPT_LEASE).await?;
-        save_batch(
+        let result = save_batch(
             self.attempt,
             Batch {
                 run: self.run,
@@ -338,12 +348,180 @@ impl CommitDiscovery for Session<'_> {
                 continuation: &continuation,
                 coverage: terminal.as_deref(),
                 refresh: refresh.as_ref(),
+                expectations: &batch.expectations,
+                progressive: self.progressive,
             },
         )
-        .await?;
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.downcast_ref::<super::DiscoveryRejected>().is_some())
+        {
+            return Ok(json!({"error":"rejected"}));
+        }
+        result?;
+        crate::records_and_archives::publication_boundary("external-discovery-before-batch-ack");
         self.expected = continuation;
         self.terminal = terminal.is_some();
         Ok(json!({"ok":null}))
+    }
+}
+
+pub(super) async fn save_expectations(
+    tx: &mut AnyTransaction<'_>,
+    run: RunId,
+    observations: &[(String, DiscoveryObservation)],
+) -> Result<()> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (id, observation) in observations {
+        groups.entry(id).or_default().push(observation);
+    }
+    for (id, additions) in groups {
+        let source = SourceId(format!("{:x}", Sha256::digest(id.as_bytes())));
+        let query = DiscoveryItem::query()
+            .filter(DiscoveryItem::run_id.eq(run) & DiscoveryItem::source_id.eq(&source));
+        let item = pg::compile(&query)?
+            .on(tx)?
+            .select_one_as::<DiscoveryItem>()
+            .await?
+            .ok_or_else(|| {
+                super::DiscoveryRejected("Expectation target has not been discovered".into())
+            })?;
+        let identity: Value = serde_json::from_str(item.observation.0.get())?;
+        if identity["id"].as_str() != Some(id) {
+            return Err(super::DiscoveryRejected(
+                "Expectation target does not match the discovered Item".into(),
+            )
+            .into());
+        }
+        let mut entries = item
+            .expectation_observations
+            .as_ref()
+            .map(|doc| serde_json::from_str::<Vec<DiscoveryObservation>>(doc.0.get()))
+            .transpose()?
+            .unwrap_or_default();
+        entries.extend(additions.into_iter().cloned());
+        let mut streams = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for observation in &entries {
+            streams
+                .entry(&observation.basis)
+                .or_default()
+                .push(observation);
+        }
+        for stream in streams.into_values() {
+            DiscoveryObservation::validate_stream(stream)
+                .map_err(|error| super::DiscoveryRejected(error.to_string()))?;
+        }
+        let encoded = serde_json::to_string(&entries)?;
+        Update::new()
+            .expression(
+                DiscoveryItem::expectation_observations,
+                pg::json_text(Some(&encoded)),
+            )
+            .filter(DiscoveryItem::model_id.eq(item.model_id))
+            .statement()?
+            .on(tx)?
+            .update()
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) struct DiscoveryImport {
+    pub run: RunId,
+    pub source: SourceId,
+    pub imported: usize,
+    pub closed: bool,
+    pub basis: Option<String>,
+}
+
+impl DiscoveryImport {
+    pub(crate) async fn sync(
+        &mut self,
+        client: &std::sync::Arc<Client>,
+        scope: ScopeId,
+        grant: Grant,
+    ) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        #[derive(db::FromRow)]
+        struct Prefix {
+            expectation_observations: Option<crate::operations::models::Document>,
+            closed: bool,
+        }
+        // One PostgreSQL statement observes both the ordered contributions and
+        // the run's terminal decision. The Vault never imports a close ahead of its prefix.
+        let prefix = DiscoveryItem::query()
+            .join("discovery_runs", DiscoveryRun::id.eq(DiscoveryItem::run_id))
+            .filter(DiscoveryItem::run_id.eq(self.run) & DiscoveryItem::source_id.eq(&self.source))
+            .project((
+                DiscoveryItem::expectation_observations,
+                DiscoveryRun::coverage
+                    .is_not_null()
+                    .into_expr()
+                    .alias("closed"),
+            ))
+            .into_query()
+            .select_one_as::<Prefix>()
+            .await?
+            .ok_or_else(|| Error::msg("Bound Discovery Item is missing"))?;
+        let mut entries = prefix
+            .expectation_observations
+            .map(|doc| serde_json::from_str::<Vec<DiscoveryObservation>>(doc.0.get()))
+            .transpose()?
+            .unwrap_or_default();
+        if self.basis.is_none()
+            && let Some(first) = entries.first()
+        {
+            self.basis = Some(first.basis.clone());
+        }
+        if let Some(basis) = &self.basis {
+            entries.retain(|observation| &observation.basis == basis);
+        }
+        if entries.len() < self.imported {
+            return Err(Error::msg("Discovery expectation prefix moved backwards"));
+        }
+        let client = client.clone();
+        let imported = self.imported;
+        let closed = prefix.closed;
+        let item_closed = entries
+            .last()
+            .is_some_and(DiscoveryObservation::seals_scope);
+        self.imported = laravel::task::spawn_blocking(move || {
+            if imported == 0 {
+                client.call::<()>(Request::ImportDiscovery {
+                    scope,
+                    grant,
+                    index: 0,
+                    observation: None,
+                    closed: false,
+                })?;
+            }
+            let length = entries.len();
+            for (index, observation) in entries.into_iter().enumerate().skip(imported) {
+                client.call::<()>(Request::ImportDiscovery {
+                    scope,
+                    grant,
+                    index,
+                    observation: Some(observation),
+                    closed: false,
+                })?;
+            }
+            if closed {
+                client.call::<()>(Request::ImportDiscovery {
+                    scope,
+                    grant,
+                    index: length,
+                    observation: None,
+                    closed: true,
+                })?;
+            }
+            Ok::<_, Error>(length)
+        })
+        .await??;
+        self.closed = closed || item_closed;
+        Ok(())
     }
 }
 

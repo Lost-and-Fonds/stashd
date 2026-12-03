@@ -3,6 +3,7 @@ use laravel::{Error, Result};
 use laravel_postgres::{self as pg, Insert, ProjectExt, SelectExt, Update, Wait};
 use serde::Serialize;
 
+use crate::integration::external::ExternalInputPin;
 use crate::integration::models::{
     AcquisitionRow, CatalogueSource, Component, DiscoveryItem, DiscoveryRun, Input, InputId, RunId,
     SourceId, TransactionId,
@@ -22,8 +23,16 @@ pub(super) async fn admission(
 ) -> Result<(Admission, Vec<Candidate>)> {
     let input: Admission = Input::query()
         .join("discovery_runs", DiscoveryRun::input_id.eq(Input::id))
+        .left_join(
+            "external_input_pins",
+            ExternalInputPin::input_id.eq(Input::id),
+        )
         .filter(DiscoveryRun::id.eq(run))
-        .filter(DiscoveryRun::coverage.is_not_null())
+        .filter(
+            DiscoveryRun::coverage.is_not_null()
+                | (ExternalInputPin::producer_namespace.is_not_null()
+                    & DiscoveryRun::abandoned_at.is_null()),
+        )
         .project((Input::id.expr().alias("input_id"), Input::component))
         .no_key_update_of("inputs", Wait::Block)?
         .on(tx)?
@@ -100,6 +109,7 @@ pub(super) async fn admission(
             CatalogueSource::item_uri,
             AcquisitionRow::transaction_id,
             AcquisitionRow::assignment_id,
+            Demand::input.expr().alias("previous_input"),
         ));
     let unadmitted = rows
         .filter(AcquisitionRow::assignment_id.expr().is_null())
@@ -110,6 +120,7 @@ pub(super) async fn admission(
             CatalogueSource::item_uri,
             pg::null().alias("transaction_id"),
             pg::null().alias("assignment_id"),
+            pg::null().alias("previous_input"),
         ));
     Ok((
         input,
@@ -126,6 +137,7 @@ pub(super) struct Candidate {
     pub item_uri: String,
     pub transaction_id: Option<TransactionId>,
     pub assignment_id: Option<AssignmentId>,
+    pub previous_input: Option<Document>,
 }
 
 fn observation_join() -> db::Condition {
@@ -191,6 +203,87 @@ pub(super) async fn for_assignment(
         .transpose()
 }
 
+pub(super) async fn successor(prior: AssignmentId) -> Result<Option<AssignmentId>> {
+    AcquisitionRow::query()
+        .join(
+            "assignments",
+            Assignment::id.eq(AcquisitionRow::assignment_id),
+        )
+        .filter(Assignment::predecessor.eq(prior))
+        .select_column(AcquisitionRow::assignment_id)
+        .value::<AssignmentId>(AcquisitionRow::assignment_id)
+        .await
+}
+
+pub(super) async fn follow_up(
+    prior: AssignmentId,
+    job: &super::Acquisition,
+    item: &str,
+    resume: bool,
+) -> Result<AssignmentId> {
+    db::transaction(async |tx| {
+        let row = AcquisitionRow::query()
+            .filter(AcquisitionRow::run_id.eq(job.run) & AcquisitionRow::source_id.eq(&job.source))
+            .no_key_update_of("acquisitions", Wait::Block)?
+            .on(tx)?
+            .select_one_as::<AcquisitionRow>()
+            .await?
+            .ok_or_else(|| Error::msg("Acquisition schedule is missing"))?;
+        if row.assignment_id != prior {
+            let successor = Assignment::query()
+                .filter(Assignment::id.eq(row.assignment_id) & Assignment::predecessor.eq(prior));
+            if pg::compile(&successor)?
+                .on(tx)?
+                .select_one_as::<Assignment>()
+                .await?
+                .is_some()
+            {
+                return Ok(row.assignment_id);
+            }
+            return Err(Error::msg(
+                "Acquisition Assignment has already been replaced",
+            ));
+        }
+        let stopped = Assignment::query()
+            .filter(Assignment::id.eq(prior) & Assignment::ended_at.is_not_null())
+            .filter(if resume {
+                Assignment::cancelled_at.is_not_null()
+            } else {
+                Assignment::cancelled_at.is_null()
+            });
+        if pg::compile(&stopped)?
+            .on(tx)?
+            .select_one_as::<Assignment>()
+            .await?
+            .is_none()
+        {
+            return Err(Error::msg(
+                "Reconcile the prior acquisition before requesting follow-up work",
+            ));
+        }
+        let key = crate::operations::WorkKey::new(format!("{}/{}", job.run, item))?;
+        let assignment = crate::operations::admit_saved(
+            tx,
+            super::EXTERNAL_ACQUISITION,
+            &key,
+            &serde_json::to_string(job)?,
+            crate::operations::Priority::Interactive,
+            Some(prior),
+        )
+        .await?;
+        Update::new()
+            .set(AcquisitionRow::transaction_id, job.transaction)
+            .set(AcquisitionRow::assignment_id, assignment)
+            .filter(AcquisitionRow::transaction_id.eq(row.transaction_id))
+            .statement()?
+            .on(tx)?
+            .update()
+            .await?;
+        Ok(assignment)
+    })
+    .await
+}
+
 fn saved(job: &super::Acquisition, assignment: AssignmentId) -> db::Builder<DiscoveryItem> {
     with_catalogue(
         DiscoveryItem::query()
@@ -204,7 +297,6 @@ fn saved(job: &super::Acquisition, assignment: AssignmentId) -> db::Builder<Disc
     .filter(AcquisitionRow::source_id.eq(&job.source))
     .filter(AcquisitionRow::transaction_id.eq(job.transaction))
     .filter(AcquisitionRow::assignment_id.eq(assignment))
-    .filter(DiscoveryRun::coverage.is_not_null())
 }
 
 #[derive(db::FromRow)]
@@ -222,6 +314,7 @@ pub(super) async fn filesystem(
     saved(job, assignment)
         .join("inputs", Input::id.eq(DiscoveryRun::input_id))
         .filter(Input::component.eq(Component::Filesystem))
+        .filter(DiscoveryRun::coverage.is_not_null())
         .project((
             DiscoveryRun::input_id,
             Input::root,
@@ -247,12 +340,24 @@ pub(super) async fn external(
 ) -> Result<External> {
     saved(job, assignment)
         .join(
+            "external_input_pins",
+            ExternalInputPin::input_id.eq(DiscoveryRun::input_id),
+        )
+        .filter(
+            DiscoveryRun::coverage.is_not_null()
+                | ExternalInputPin::producer_namespace.is_not_null(),
+        )
+        .join(
             "demands",
             Demand::assignment_id.eq(DiscoveryRun::assignment_id),
         )
         .project((
             Demand::input.expr().alias("discovery"),
-            DiscoveryItem::observation,
+            pg::call(
+                pg::Function::Coalesce,
+                (DiscoveryItem::first_observation, DiscoveryItem::observation),
+            )?
+            .alias("observation"),
             CatalogueSource::item_uri,
         ))
         .into_query()
