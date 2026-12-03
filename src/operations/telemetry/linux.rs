@@ -37,6 +37,7 @@ pub struct CgroupResources {
     pub visible_cpu_limit_millicores: VisibleLimit,
     pub visible_memory_limit_bytes: VisibleLimit,
     pub visible_memory_headroom_bytes: VisibleLimit,
+    pub visible_memory_headroom_after_inactive_file_bytes: VisibleLimit,
     pub memory_current_bytes: Option<u64>,
     pub cpu_used_millicores: Option<f64>,
     pub io_rate: Option<ByteRate>,
@@ -139,6 +140,7 @@ impl ResourceSampler {
                     .minimum(|path| read_limit(&path.join("cpu.max"), cpu_limit)),
                 visible_memory_limit_bytes: limit,
                 visible_memory_headroom_bytes: headroom,
+                visible_memory_headroom_after_inactive_file_bytes: group.memory_headroom(true),
                 memory_current_bytes: read_number(&group.leaf.join("memory.current")),
                 cpu_used_millicores: (|| {
                     let used = cpu_usec?.checked_sub(previous_group?.cpu_usec?)?;
@@ -264,16 +266,31 @@ impl Group {
     }
 
     fn memory_limits(&self) -> (VisibleLimit, VisibleLimit) {
-        let limit = |path: &Path| read_limit(&path.join("memory.max"), |value| value.parse().ok());
-        let hard = self.minimum(limit);
-        let headroom = self.minimum(|path| match limit(path)? {
-            Some(maximum) => Some(Some(
-                maximum.saturating_sub(read_number(&path.join("memory.current"))?),
-            )),
-            None => Some(None),
-        });
-        (hard, headroom)
+        (self.minimum(memory_limit), self.memory_headroom(false))
     }
+
+    fn memory_headroom(&self, discount_inactive_file: bool) -> VisibleLimit {
+        self.minimum(|path| {
+            let Some(maximum) = memory_limit(path)? else {
+                return Some(None);
+            };
+            let mut current = read_number(&path.join("memory.current"))?;
+            if discount_inactive_file {
+                let stats = fs::read_to_string(path.join("memory.stat")).ok()?;
+                let inactive = stats
+                    .lines()
+                    .find_map(|line| line.strip_prefix("inactive_file "))?
+                    .parse()
+                    .ok()?;
+                current = current.saturating_sub(inactive);
+            }
+            Some(Some(maximum.saturating_sub(current)))
+        })
+    }
+}
+
+fn memory_limit(path: &Path) -> Option<Option<u64>> {
+    read_limit(&path.join("memory.max"), |value| value.parse().ok())
 }
 
 fn read_limit(path: &Path, finite: impl Fn(&str) -> Option<u64>) -> Option<Option<u64>> {

@@ -11,6 +11,7 @@ use laravel::Result;
 use serde::Serialize;
 use tracing::Instrument;
 
+pub use super::capacity::{Bundle, CapacityAdjustment, CapacityReason, CapacityStatus};
 use super::models::AttemptOutcome;
 pub use linux::{
     ByteRate, CgroupResources, Pressure, ResourceSampler, Resources, Storage, VisibleLimit,
@@ -87,6 +88,8 @@ pub enum Disposition {
 pub struct Timing {
     pub elapsed_micros: u64,
     pub disposition: Disposition,
+    #[serde(skip)]
+    at: Instant,
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
@@ -104,6 +107,7 @@ pub struct LiveSnapshot {
     pub workloads: BTreeMap<Workload, WorkloadTotals>,
     /// Most recent completed measurement of each activity; absent until observed.
     pub activities: BTreeMap<Activity, Timing>,
+    pub capacity: Option<CapacityStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +127,7 @@ struct State {
     activities: BTreeMap<Activity, Timing>,
     history: VecDeque<Arc<ResourceSample>>,
     last_sample_at: Option<Instant>,
+    capacity: Option<CapacityStatus>,
 }
 
 fn local() -> std::sync::MutexGuard<'static, State> {
@@ -137,6 +142,7 @@ impl State {
             observed_at: jiff::Timestamp::now(),
             workloads: self.workloads.clone(),
             activities: self.activities.clone(),
+            capacity: self.capacity,
         }
     }
 
@@ -190,10 +196,54 @@ pub fn history() -> Vec<Arc<ResourceSample>> {
     local().history.iter().cloned().collect()
 }
 
+pub(super) fn capacity(mut status: CapacityStatus) {
+    let changed = {
+        let mut state = local();
+        let previous = state.capacity;
+        let changed = previous.is_none_or(|prior| prior.target != status.target);
+        status.latest_adjustment = if changed {
+            Some(CapacityAdjustment {
+                observed_at: jiff::Timestamp::now(),
+                previous: previous.map(|prior| prior.target),
+                target: status.target,
+                reason: status.reason,
+            })
+        } else {
+            previous.and_then(|prior| prior.latest_adjustment)
+        };
+        state.capacity = Some(status);
+        changed
+    };
+    if changed {
+        let span = tracing::info_span!(
+            parent: None,
+            "operations.capacity.adjustment",
+            target_concurrency = status.target,
+            active_attempts = status.active,
+            reason = ?status.reason,
+        );
+        span.in_scope(|| {
+            tracing::info!(
+                target_concurrency = status.target,
+                active_attempts = status.active,
+                reason = ?status.reason,
+                "Operations capacity adjusted"
+            )
+        });
+    }
+}
+
+pub(super) fn recent_slow(activity: Activity, age: Duration, limit: Duration) -> bool {
+    local().activities.get(&activity).is_some_and(|timing| {
+        timing.at.elapsed() <= age && timing.elapsed_micros as u128 > limit.as_micros()
+    })
+}
+
 fn timing(start: Instant, disposition: Disposition) -> Timing {
     Timing {
         elapsed_micros: start.elapsed().as_micros() as u64,
         disposition,
+        at: Instant::now(),
     }
 }
 

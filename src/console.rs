@@ -119,6 +119,10 @@ async fn custody_work(
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
+    let _host = laravel::config()
+        .section::<operations::host::HostConfig>()
+        .lock(false)
+        .await?;
     if let Some(execution) = operations::custody::work(config.root()?, source).await? {
         console.line(serde_json::to_string(&execution)?);
     }
@@ -437,6 +441,8 @@ async fn work(
     #[arg(long)] limit: Option<u32>,
     #[arg(long)] once: bool,
     #[arg(long)] watch: bool,
+    #[arg(long)] adaptive: bool,
+    #[arg(long)] concurrency: Option<u32>,
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
@@ -446,17 +452,53 @@ async fn work(
     if watch && once {
         return Err(Error::msg("Choose either --watch or --once"));
     }
+    if adaptive && concurrency.is_some() {
+        return Err(Error::msg("Choose adaptive or fixed concurrency"));
+    }
+    let supervised = adaptive || concurrency.is_some();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stopping = AtomicBool::new(false);
     let maximum = limit.unwrap_or(if once || watch { u32::MAX } else { 1 });
+    let vault = if supervised {
+        Some(config.root()?)
+    } else {
+        None
+    };
+    let _host = laravel::config()
+        .section::<operations::host::HostConfig>()
+        .lock(supervised)
+        .await?;
     let worker = operations::register_worker().await?;
-    let sampling = operations::telemetry::sample_while_watching(config.root().ok());
-    let drain = drain_work(worker, maximum, watch, &stopping, config, console);
+    let drain = async {
+        if let Some(vault) = vault {
+            operations::supervisor::run(
+                operations::supervisor::Settings {
+                    worker,
+                    limit: maximum,
+                    watch,
+                    fixed: concurrency,
+                    vault,
+                },
+                &stopping,
+                |attempt| {
+                    let config: ArchiveConfig = (*config).clone();
+                    async move { run_attempt(&attempt, &config).await }
+                },
+                |id| console.line(serde_json::json!({ "assignment_id": id }).to_string()),
+            )
+            .await
+        } else {
+            let sampling = operations::telemetry::sample_while_watching(config.root().ok());
+            tokio::select! {
+                result = drain_work(worker, maximum, watch, &stopping, config, console) => result,
+                never = sampling, if watch => match never {},
+            }
+        }
+    };
     tokio::pin!(drain);
     let result = tokio::select! {
         result = &mut drain => result,
-        never = sampling, if watch => match never {},
         _ = async { tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} } } => {
             stopping.store(true, Ordering::Relaxed);
             drain.await
@@ -483,12 +525,16 @@ async fn drain_work(
             }
             break;
         };
-        let workload = operations::telemetry::Workload::for_job(attempt.job_type());
-        operations::telemetry::run_attempt(workload, execute_attempt(&attempt, &config)).await?;
+        run_attempt(&attempt, &config).await?;
         console.line(serde_json::json!({ "assignment_id": attempt.assignment() }).to_string());
         executed += 1;
     }
     Ok(())
+}
+
+async fn run_attempt(attempt: &Attempt, config: &ArchiveConfig) -> Result<()> {
+    let workload = operations::telemetry::Workload::for_job(attempt.job_type());
+    operations::telemetry::run_attempt(workload, execute_attempt(attempt, config)).await
 }
 
 async fn execute_attempt(
@@ -496,27 +542,34 @@ async fn execute_attempt(
     config: &ArchiveConfig,
 ) -> Result<Option<operations::models::AttemptOutcome>> {
     let result = async {
+        // Keep the large departmental futures off Tokio worker stacks in debug builds too.
         match attempt.job_type() {
-            VERIFY_OBJECT => verify_work(attempt, config.root()?).await,
-            crate::integration::DISCOVERY => crate::integration::discover(attempt).await,
+            VERIFY_OBJECT => Box::pin(verify_work(attempt, config.root()?)).await,
+            crate::integration::DISCOVERY => Box::pin(crate::integration::discover(attempt)).await,
             crate::integration::EXTERNAL_DISCOVERY => {
-                crate::integration::discover_external(attempt, || {
+                Box::pin(crate::integration::discover_external(attempt, || {
                     laravel::config().section::<PluginConfig>().root()
-                })
+                }))
                 .await
             }
-            crate::integration::ACQUISITION => crate::integration::acquire(attempt, config.root()?)
-                .await
-                .map(Outcome::Succeeded),
+            crate::integration::ACQUISITION => {
+                Box::pin(crate::integration::acquire(attempt, config.root()?))
+                    .await
+                    .map(Outcome::Succeeded)
+            }
             crate::integration::EXTERNAL_ACQUISITION => {
-                crate::integration::acquire_external(attempt, config.root()?, || {
-                    laravel::config().section::<PluginConfig>().root()
-                })
+                Box::pin(crate::integration::acquire_external(
+                    attempt,
+                    config.root()?,
+                    || laravel::config().section::<PluginConfig>().root(),
+                ))
                 .await
             }
-            crate::integration::BROADCAST => crate::integration::build(attempt, config.root()?)
-                .await
-                .map(Outcome::Succeeded),
+            crate::integration::BROADCAST => {
+                Box::pin(crate::integration::build(attempt, config.root()?))
+                    .await
+                    .map(Outcome::Succeeded)
+            }
             _ => Err(Error::msg("No executor installed for the Job type")),
         }
     }

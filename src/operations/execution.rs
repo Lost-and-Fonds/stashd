@@ -6,6 +6,7 @@ use laravel_postgres::{self as pg, Function, Insert, ProjectExt, SelectExt, Upda
 use serde::Serialize;
 
 use super::admission::save_demand;
+use super::capacity::CapacityReason;
 use super::models::{
     Assignment, AssignmentId, AttemptId, AttemptOutcome, AttemptRecord, Demand, DemandId, Document,
     FailureKind, JobType, Pause, Priority, WorkerId,
@@ -99,12 +100,12 @@ struct Candidate {
 }
 
 pub(crate) async fn claim(worker: WorkerId, lease: Duration) -> Result<Option<Attempt>> {
-    claim_lane(worker, lease, ClaimLane::Ordinary).await
+    claim_lane(worker, lease, ClaimLane::Ordinary { external: true }).await
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum ClaimLane<'a> {
-    Ordinary,
+    Ordinary { external: bool },
     Custody(&'a str),
 }
 
@@ -113,10 +114,34 @@ pub(super) async fn claim_lane(
     lease: Duration,
     lane: ClaimLane<'_>,
 ) -> Result<Option<Attempt>> {
+    match claim_reserved(worker, lease, lane, None, |_| Ok(())).await? {
+        Claim::Leased(attempt, ()) => Ok(Some(attempt)),
+        Claim::Empty => Ok(None),
+        Claim::Blocked { .. } => unreachable!("unrestricted worker has no capacity filter"),
+    }
+}
+
+pub(super) enum Claim<T> {
+    Leased(Attempt, T),
+    Empty,
+    Blocked {
+        routine_turn: bool,
+        reason: CapacityReason,
+    },
+}
+
+pub(super) async fn claim_reserved<T>(
+    worker: WorkerId,
+    lease: Duration,
+    lane: ClaimLane<'_>,
+    held_turn: Option<bool>,
+    reserve: impl FnOnce(&str) -> std::result::Result<T, CapacityReason>,
+) -> Result<Claim<T>> {
     let millis = lease_millis(lease)?;
     let claim = db::transaction(async |tx| {
-        let reserve_routine = match lane {
-            ClaimLane::Ordinary => {
+        let reserve_routine = match (lane, held_turn) {
+            (ClaimLane::Ordinary { .. }, Some(turn)) => turn,
+            (ClaimLane::Ordinary { .. }, None) => {
                 pg::select([(pg::next_value("operation_claim_turn") % pg::integer(8))
                     .eq(pg::integer(0))
                     .into_expr()])?
@@ -126,7 +151,7 @@ pub(super) async fn claim_lane(
                     == Some(true)
             }
             // Proof offers are all routine and must not consume an ordinary turn.
-            ClaimLane::Custody(_) => false,
+            (ClaimLane::Custody(_), _) => false,
         };
         let reserved = if reserve_routine {
             candidate(tx, true, lane).await?
@@ -138,7 +163,16 @@ pub(super) async fn claim_lane(
             None => candidate(tx, false, lane).await?,
         };
         let Some(selected) = selected else {
-            return Ok(None);
+            return Ok(Claim::Empty);
+        };
+        let permit = match reserve(&selected.job_type.0) {
+            Ok(permit) => permit,
+            Err(reason) => {
+                return Ok(Claim::Blocked {
+                    routine_turn: reserve_routine,
+                    reason,
+                });
+            }
         };
 
         // The fresh READ COMMITTED snapshots after selection are intentional.
@@ -180,17 +214,24 @@ pub(super) async fn claim_lane(
         .on(tx)?
         .scalar()
         .await?;
-        Ok(id.map(|id| Attempt {
-            assignment: selected.assignment,
-            demand: selected.demand,
-            id,
-            job_type: selected.job_type,
-            input: selected.input,
-        }))
+        Ok(match id {
+            Some(id) => Claim::Leased(
+                Attempt {
+                    assignment: selected.assignment,
+                    demand: selected.demand,
+                    id,
+                    job_type: selected.job_type,
+                    input: selected.input,
+                },
+                permit,
+            ),
+            None => Claim::Empty,
+        })
     });
     telemetry::measure(Activity::Claim, claim, |result| match result {
-        Ok(Some(_)) => Disposition::Accepted,
-        Ok(None) => Disposition::NoWork,
+        Ok(Claim::Leased(..)) => Disposition::Accepted,
+        Ok(Claim::Empty) => Disposition::NoWork,
+        Ok(Claim::Blocked { .. }) => Disposition::Capacity,
         Err(_) => Disposition::Failed,
     })
     .await
@@ -201,6 +242,23 @@ async fn candidate(
     routine_only: bool,
     lane: ClaimLane<'_>,
 ) -> Result<Option<Candidate>> {
+    candidates(routine_only, lane)?
+        .no_key_update_of("assignments", Wait::SkipLocked)?
+        .on(tx)?
+        .select_one_as()
+        .await
+}
+
+pub(super) async fn next_workload(lane: ClaimLane<'_>) -> Result<Option<telemetry::Workload>> {
+    let next = candidates(false, lane)?.select([Assignment::job_type.expr()]);
+    Ok(pg::compile(&next)?
+        .query()?
+        .scalar::<JobType>()
+        .await?
+        .map(|job| telemetry::Workload::for_job(&job.0)))
+}
+
+fn candidates(routine_only: bool, lane: ClaimLane<'_>) -> Result<db::Builder> {
     // Test readiness only after locating the oldest unfinished Demand.
     let oldest = Demand::query()
         .project((
@@ -220,7 +278,7 @@ async fn candidate(
         .filter(AttemptRecord::demand_id.expr().eq(col("pending.id")))
         .filter(AttemptRecord::ended_at.is_null())
         .filter(AttemptRecord::lease_until.expr().gt(pg::clock()));
-    Assignment::query()
+    Ok(Assignment::query()
         .project((
             Assignment::id.expr().alias("assignment"),
             col("pending.id").alias("demand"),
@@ -230,7 +288,18 @@ async fn candidate(
         .cross_join(pg::lateral(&oldest, "pending")?)
         .filter(Assignment::ended_at.is_null())
         .filter(match lane {
-            ClaimLane::Ordinary => Assignment::job_type.ne(JobType(super::custody::JOB.into())),
+            ClaimLane::Ordinary { external } => {
+                let ordinary = Assignment::job_type.ne(JobType(super::custody::JOB.into()));
+                if external {
+                    ordinary
+                } else {
+                    ordinary
+                        & Assignment::job_type
+                            .ne(JobType(crate::integration::EXTERNAL_DISCOVERY.into()))
+                        & Assignment::job_type
+                            .ne(JobType(crate::integration::EXTERNAL_ACQUISITION.into()))
+                }
+            }
             ClaimLane::Custody(vault) => {
                 Assignment::job_type.eq(JobType(super::custody::JOB.into()))
                     & Assignment::work_key.expr().starts_with(format!("{vault}/"))
@@ -247,11 +316,7 @@ async fn candidate(
         .filter(!exists(active))
         .order_by(Assignment::priority.desc())
         .order_by(Assignment::id.asc())
-        .limit(1)
-        .no_key_update_of("assignments", Wait::SkipLocked)?
-        .on(tx)?
-        .select_one_as()
-        .await
+        .limit(1))
 }
 
 /// Commit a bounded departmental checkpoint under the Attempt's PostgreSQL fence.

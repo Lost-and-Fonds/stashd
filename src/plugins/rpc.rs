@@ -227,10 +227,11 @@ async fn invoke(
         // The Operations worker drains its claimed Attempt at shutdown.
         None
     };
+    crate::operations::capacity::external_started();
     let (mut child, info, ready) = sandbox(input, admission.as_ref())?;
     // The launcher is already a member of the reserved group by the time
     // spawn returns. Other processes can now count its physical reservation.
-    let _plugin_lock = admission
+    let plugin_lock = admission
         .take()
         .map(|Admission { plugin_lock, .. }| plugin_lock);
     let launcher = child.id().ok_or_else(|| Error::from(TeardownFailed))?;
@@ -261,7 +262,18 @@ async fn invoke(
     };
     telemetry::measure(
         Activity::PluginTeardown,
-        stop_namespace(&namespace, &mut child),
+        async {
+            stop_namespace(&namespace, &mut child).await?;
+            if let Some(group) = plugin_lock
+                && task::spawn_blocking(move || super::capacity::populated(&group))
+                    .await
+                    .map_err(|_| TeardownFailed)?
+                    .map_err(|_| TeardownFailed)?
+            {
+                return Err(TeardownFailed.into());
+            }
+            Ok(())
+        },
         |result| {
             if result.is_ok() {
                 Disposition::Accepted
@@ -271,6 +283,7 @@ async fn invoke(
         },
     )
     .await?;
+    crate::operations::capacity::external_finished();
     let result = result?;
     if result["error"]["tag"] == "rate-limited"
         && result["error"]["value"]["retryable"] == true
