@@ -119,7 +119,11 @@ a second job ledger to approximate equivalence.
 
 ## 002: Read Stashd's acknowledged OCFL format directly
 
-**Accepted for the local reader.** `rocfl` 1.7.0 was inspected without S3 features.
+**Concluded: retain Stashd's existing OCFL reader and writer.** The feasibility
+investigation did not select a `rocfl` production dependency, fork, or
+format-layer extraction project.
+
+`rocfl` 1.7.0 was inspected without S3 features.
 It provides an independent OCFL validator (`validate_object_at`) and mature
 standard layout/staging helpers. Its `ocfl/store/fs.rs::write_new_version`
 renames the version directory and `copy_inventory_files` then uses separate
@@ -148,9 +152,11 @@ PHP reserializes historical `created` values at UTC seconds precision on its
 next append; use that exact wire format for new Rust versions so this leaves
 the historical inventory blocks unchanged. Keep the v1 UUID preimages as
 public format, including existing JSON escaping rules for Asset identity keys.
-No power-loss or distributed-writer guarantee is asserted. Revisit rocfl for
-independent standard validation and an upstream atomic writer that meets the
-crash contract.
+No power-loss or distributed-writer guarantee is asserted here. The feasibility
+probes found that normal `rocfl` reads could return a newer root inventory
+before the acknowledgement changed, and that its filesystem writer could not
+participate in the Vault authority and replay protocol. Adopting it would
+require replacing a substantial part of the storage and publication path.
 
 The first version has no previous acknowledgement to fall back to. Rust
 builds and verifies the complete Object in a private scratch slot under

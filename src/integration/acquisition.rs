@@ -218,12 +218,36 @@ pub async fn acquire_external(
         .await?;
     let result = async {
         let discovered = source.discovered;
-        let (reply, artifacts) = invoke_acquire(
+        use crate::operations::telemetry::{self, Activity, Disposition};
+
+        let invocation = invoke_acquire(
             Packages::open(&store()?)?,
             (discovered.plugin, discovered.revision, discovered.component),
             source.item,
             external::DEADLINE,
             authority.maintain_grant(grant),
+        );
+        let (reply, artifacts) = telemetry::measure(
+            Activity::ExternalAcquire,
+            invocation,
+            |result| match result {
+                Ok((reply, _)) if reply["result"].get("ok").is_some() => Disposition::Accepted,
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::plugins::ProviderWait>()
+                        .is_some() =>
+                {
+                    Disposition::ProviderWait
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::plugins::CapacityBusy>()
+                        .is_some() =>
+                {
+                    Disposition::Busy
+                }
+                _ => Disposition::Failed,
+            },
         )
         .await?;
         if let Some(failure) = external::invocation_failure(&reply, "acquisition") {

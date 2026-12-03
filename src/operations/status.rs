@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use laravel::db::{self, IntoExpr, Json, col};
 use laravel::{Error, Result};
@@ -10,6 +13,7 @@ use super::models::{
     Assignment, AssignmentId, AttemptId, AttemptRecord, Demand, DemandId, FailureKind, JobType,
     Priority, WorkerId,
 };
+use super::telemetry::{self, Activity, Disposition, ResourceSample, Workload};
 use super::workers::{ProcessSummary, observe_workers};
 use super::{TransitionError, WorkKey};
 
@@ -160,9 +164,81 @@ pub(crate) struct Summary {
     leased_attempts: i64,
     expired_attempts: i64,
     processes: ProcessSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity_observations: Option<CapacityObservations>,
 }
 
-pub(crate) async fn summary() -> Result<Summary> {
+#[derive(Serialize)]
+struct CapacityObservations {
+    work_by_department: BTreeMap<Workload, BTreeMap<Phase, i64>>,
+    database_configured_connections: Option<u32>,
+    database_work_summary_micros: u64,
+    local: Arc<ResourceSample>,
+}
+
+#[derive(db::FromRow)]
+struct WorkCount {
+    job_type: JobType,
+    phase: Phase,
+    total: i64,
+}
+
+async fn capacity_observations(vault: Option<PathBuf>) -> Result<CapacityObservations> {
+    let phase = col("operation_assignment_states.phase");
+    let workloads = async {
+        let start = Instant::now();
+        let grouped: Vec<WorkCount> = Assignment::query()
+            .join(
+                "operation_assignment_states",
+                col("operation_assignment_states.id").eq(Assignment::id),
+            )
+            .group_by([Assignment::job_type.expr(), phase.clone()])
+            .project((Assignment::job_type, phase, col("*").count().alias("total")))
+            .into_query()
+            .select_as()
+            .await?;
+        let mut workloads = BTreeMap::<_, BTreeMap<_, i64>>::new();
+        for row in grouped {
+            *workloads
+                .entry(Workload::for_job(&row.job_type.0))
+                .or_default()
+                .entry(row.phase)
+                .or_default() += row.total;
+        }
+        Ok::<_, Error>((workloads, start.elapsed().as_micros() as u64))
+    };
+    let (work_by_department, database_work_summary_micros) = workloads.await?;
+    let database_configured_connections = db::default_connection()
+        .ok()
+        .map(|connection| connection.configuration().max_connections);
+    // This probe uses the framework's writer checkout, including pool routing.
+    // It is a local latency sample rather than a server-wide occupancy estimate.
+    let _ = telemetry::measure(
+        Activity::DatabaseCheckout,
+        async {
+            match tokio::time::timeout(Duration::from_millis(500), telemetry::checkout()).await {
+                Ok(result) => result,
+                Err(_) => Err(Error::msg("Database checkout probe timed out")),
+            }
+        },
+        |result| {
+            if result.is_ok() {
+                Disposition::Accepted
+            } else {
+                Disposition::Unconfirmed
+            }
+        },
+    )
+    .await;
+    Ok(CapacityObservations {
+        work_by_department,
+        database_configured_connections,
+        database_work_summary_micros,
+        local: telemetry::observe_resources(vault).await?,
+    })
+}
+
+pub(crate) async fn summary(resources: bool, vault: Option<PathBuf>) -> Result<Summary> {
     let grouped = db::table("operation_assignment_states")
         .group_by(["phase"])
         .select((col("phase"), col("*").count().alias("total")));
@@ -195,5 +271,10 @@ pub(crate) async fn summary() -> Result<Summary> {
         leased_attempts: ledger.leased_attempts,
         expired_attempts: ledger.expired_attempts,
         processes: observe_workers().await?,
+        capacity_observations: if resources {
+            Some(capacity_observations(vault).await?)
+        } else {
+            None
+        },
     })
 }

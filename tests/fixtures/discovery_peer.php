@@ -36,6 +36,12 @@ $reply = function (mixed $value) use ($header, $call): void {
 
 switch ($call['method']) {
     case 'stashd:plugin/input-plugin.can-resolve':
+        if ($params['source']['reference'] === 'capacity-survivor') {
+            $descendant = pcntl_fork();
+            need($descendant >= 0);
+            sleep(45);
+            exit;
+        }
         $reply(true);
         exit;
     case 'stashd:plugin/input-plugin.resolve':
@@ -70,6 +76,16 @@ if ($call['method'] === 'stashd:plugin/input-plugin.acquire') {
     $writer = $io('staging-area.create', ['self' => $area, 'media-type' => 'application/octet-stream',
         'metadata' => $evidence])['ok'];
     need($io('staged-writer.write', ['self' => $writer, 'bytes' => [0, 255, 128, 65]]) === ['ok' => null]);
+    if ($mode === 'acq-paced') {
+        $chunk = array_fill(0, 16384, 65);
+        for ($i = 0; $i < 20; ++$i) {
+            usleep(550000);
+            need($io('staged-writer.write', ['self' => $writer, 'bytes' => $chunk]) === ['ok' => null]);
+        }
+        $staged = $io('staged-writer.finish', ['self' => $writer])['ok'];
+        $reply(['ok' => ['artifacts' => [$staged], 'outcome' => 'complete']]);
+        exit;
+    }
     if ($mode === 'acq-invalid-byte') {
         $io('staged-writer.write', ['self' => $writer, 'bytes' => [0, 256]]);
         exit(3);

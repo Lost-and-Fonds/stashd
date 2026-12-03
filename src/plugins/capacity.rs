@@ -8,7 +8,7 @@ use rustix::fs::{CWD, Dir, FlockOperation, Mode, OFlags, ResolveFlags, flock, fs
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Section)]
-pub(super) struct CapacityConfig {
+pub(crate) struct CapacityConfig {
     #[env("STASHD_PLUGIN_CGROUP")]
     root: Option<PathBuf>,
 }
@@ -31,7 +31,24 @@ pub(super) struct Admission {
 }
 
 impl CapacityConfig {
-    pub fn reserve(&self, plugin: &str) -> Result<Option<Admission>> {
+    pub(crate) fn deployment(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
+    pub(crate) fn configured(&self) -> bool {
+        self.root.is_some()
+    }
+
+    /// Admission and restart inspect the same deployment, under the same lock.
+    pub(crate) fn has_survivors(&self) -> Result<bool> {
+        let Some(root) = self.open_root()? else {
+            return Ok(false);
+        };
+        try_lock(&root)?;
+        populated(&root)
+    }
+
+    fn open_root(&self) -> Result<Option<File>> {
         let Some(root) = self.root.as_deref() else {
             return Ok(None);
         };
@@ -40,11 +57,10 @@ impl CapacityConfig {
                 "Plugin cgroup must be an absolute cgroup v2 directory",
             ));
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let root = File::from(openat2(
             CWD,
             root,
-            flags,
+            DIRECTORY,
             Mode::empty(),
             ResolveFlags::NO_SYMLINKS,
         )?);
@@ -53,8 +69,15 @@ impl CapacityConfig {
                 "Plugin capacity requires a delegated cgroup v2 directory",
             ));
         }
+        Ok(Some(root))
+    }
+
+    pub(super) fn reserve(&self, plugin: &str) -> Result<Option<Admission>> {
+        let Some(root) = self.open_root()? else {
+            return Ok(None);
+        };
         let key = format!("{:x}", Sha256::digest(plugin.as_bytes()));
-        let group = open(&root, &key, flags)
+        let group = open(&root, &key, DIRECTORY)
             .map_err(|_| Error::msg("No cgroup was provisioned for the selected plugin ID"))?;
         try_lock(&group)?;
         try_lock(&root)?;
@@ -76,7 +99,7 @@ impl CapacityConfig {
                 continue;
             }
             if entry.file_type() == rustix::fs::FileType::Directory {
-                let other = open(&root, name, flags)?;
+                let other = open(&root, name, DIRECTORY)?;
                 if populated(&other)? {
                     let used = Limits::read(&other)?;
                     allocated.tasks = allocated.tasks.saturating_add(used.tasks);
@@ -95,6 +118,10 @@ impl CapacityConfig {
         }))
     }
 }
+
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
 
 fn try_lock(file: &File) -> Result<()> {
     match flock(file, FlockOperation::NonBlockingLockExclusive) {
@@ -133,7 +160,7 @@ impl Limits {
     }
 }
 
-fn populated(group: &File) -> Result<bool> {
+pub(super) fn populated(group: &File) -> Result<bool> {
     match read(group, "cgroup.events")?
         .lines()
         .find_map(|line| line.strip_prefix("populated "))

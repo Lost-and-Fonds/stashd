@@ -7,6 +7,7 @@ use laravel::{Error, Result, task};
 use serde_json::Value;
 
 use super::Acquisition;
+use crate::operations::telemetry::{self, AcquisitionPhase};
 use crate::operations::{self, Attempt};
 use crate::records_and_archives::custody::{
     Binding, Capture, Client, Component, Failure, FailureKind, Grant, MAXIMUM_CAPTURE_BYTES,
@@ -75,7 +76,8 @@ impl Authority {
         };
         let client = self.client.clone();
         let work = task::spawn_blocking(move || client.prepare(request, &source));
-        self.while_preparing(grant, work).await
+        self.while_preparing(grant, work, AcquisitionPhase::FilesystemPreparation)
+            .await
     }
 
     pub(super) async fn prepare_bundle(&self, grant: Grant, file: File) -> Result<PreparationId> {
@@ -89,17 +91,23 @@ impl Authority {
         };
         let client = self.client.clone();
         let work = task::spawn_blocking(move || client.prepare_bundle(request, file));
-        self.while_preparing(grant, work).await
+        self.while_preparing(grant, work, AcquisitionPhase::ExternalPreparation)
+            .await
     }
 
     async fn while_preparing(
         &self,
         grant: Grant,
         mut work: tokio::task::JoinHandle<Result<crate::records_and_archives::custody::Prepared>>,
+        phase: AcquisitionPhase,
     ) -> Result<PreparationId> {
         loop {
             tokio::select! {
-                result = &mut work => return Ok(result??.id),
+                result = &mut work => {
+                    let prepared = result??;
+                    telemetry::acquisition_bytes(phase, prepared.evidence.size);
+                    return Ok(prepared.id);
+                },
                 _ = tokio::time::sleep(Duration::from_millis(LEASE_MS / 3)) => {
                     if let Err(error) = self.renew(grant).await {
                         let _ = work.await;

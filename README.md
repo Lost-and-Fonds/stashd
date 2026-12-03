@@ -47,13 +47,13 @@ Commands implemented so far:
 - `vault:audit-transactions` emits one JSON line per retained journal entry in a quiescent Vault or consistent snapshot.
 - `vault:release-custody <id>` verifies completion and releases redundant private copies.
 - `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
-- `operations:work [--once | --watch] [--limit <attempts>]` runs eligible work. `--watch` waits for more work and drains its active Attempt on SIGTERM or SIGINT.
+- `operations:work [--once | --watch] [--limit <attempts>]` runs eligible work and drains active Attempts on SIGTERM or SIGINT. Use `--watch --adaptive` or `--concurrency N` with a [shared host lock and resource policy](docs/operations-resources.md#deployment-and-authority) for concurrent execution.
 - `operations:status <assignment-uuid>` reads operational results.
 - `operations:retry <assignment-uuid>` resumes the same Assignment after its
   automatic retry allowance is exhausted.
 - `operations:pause <assignment-uuid>` pauses unclaimed work or requests a safe checkpoint pause for active Filesystem Discovery. `operations:resume <assignment-uuid>` clears the request or resumes the same Work.
 - `operations:cancel <assignment-uuid>` requests cancellation of Discovery, fixity, or acquisition. For acquisition the Vault's ordered stop and worker teardown are separate facts.
-- `operations:summary` reports durable Work phases, leases and independently observed local worker processes. `operations:status <assignment-uuid>` includes the open Attempt and its Worker ID.
+- `operations:summary [--resources]` reports durable Work phases, leases and independently observed local worker processes. `--resources` adds [local resource observations and a workload breakdown](docs/operations-resources.md). `operations:status <assignment-uuid>` includes the open Attempt and its Worker ID.
 - `vault:request-inspection <object-id>` joins active fixity work for the same Object. A newer acknowledged version retains one follow-up if the current inspection does not verify through it.
 - `input:create filesystem <absolute-root>` configures a source. `input:discover <id>` admits a durable scan; `input:discovery` and `input:discoveries` show saved coverage and observations.
 - `input:restore-filesystem <original-input-id> <confirmed-absolute-root>` restores a known Input and its verified source associations in a replacement database. Run it with the old application stopped and the original Vault configured, before starting discovery in the replacement database.

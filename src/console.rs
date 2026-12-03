@@ -79,6 +79,10 @@ async fn custody_prepare(
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
+    let _host = laravel::config()
+        .section::<operations::host::HostConfig>()
+        .lock(false)
+        .await?;
     let root = config.root()?;
     let prepared =
         task::spawn_blocking(move || custody::prepare(&root, &request, &source)).await??;
@@ -119,6 +123,10 @@ async fn custody_work(
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
+    let _host = laravel::config()
+        .section::<operations::host::HostConfig>()
+        .lock(false)
+        .await?;
     if let Some(execution) = operations::custody::work(config.root()?, source).await? {
         console.line(serde_json::to_string(&execution)?);
     }
@@ -370,7 +378,7 @@ async fn release_custody(
     Ok(())
 }
 
-const VERIFY_OBJECT: &str = "records.verify-object.v1";
+pub(crate) const VERIFY_OBJECT: &str = "records.verify-object.v1";
 
 /// Stream one evidence report per journal entry in an offline Vault snapshot.
 #[command("vault:audit-transactions")]
@@ -432,11 +440,13 @@ async fn request_inspection(
 }
 
 /// Execute up to the requested number of eligible Operations Attempts.
-#[command("operations:work")]
+#[command("operations:work", long_running)]
 async fn work(
     #[arg(long)] limit: Option<u32>,
     #[arg(long)] once: bool,
     #[arg(long)] watch: bool,
+    #[arg(long)] adaptive: bool,
+    #[arg(long)] concurrency: Option<u32>,
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
@@ -446,12 +456,50 @@ async fn work(
     if watch && once {
         return Err(Error::msg("Choose either --watch or --once"));
     }
+    if adaptive && concurrency.is_some() {
+        return Err(Error::msg("Choose adaptive or fixed concurrency"));
+    }
+    let supervised = adaptive || concurrency.is_some();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stopping = AtomicBool::new(false);
     let maximum = limit.unwrap_or(if once || watch { u32::MAX } else { 1 });
+    let vault = if supervised {
+        Some(config.root()?)
+    } else {
+        None
+    };
+    let _host = laravel::config()
+        .section::<operations::host::HostConfig>()
+        .lock(supervised)
+        .await?;
     let worker = operations::register_worker().await?;
-    let drain = drain_work(worker, maximum, watch, &stopping, config, console);
+    let drain = async {
+        if let Some(vault) = vault {
+            operations::supervisor::run(
+                operations::supervisor::Settings {
+                    worker,
+                    limit: maximum,
+                    watch,
+                    fixed: concurrency,
+                    vault,
+                },
+                &stopping,
+                |attempt| {
+                    let config: ArchiveConfig = (*config).clone();
+                    async move { run_attempt(&attempt, &config).await }
+                },
+                |id| console.line(serde_json::json!({ "assignment_id": id }).to_string()),
+            )
+            .await
+        } else {
+            let sampling = operations::telemetry::sample_while_watching(config.root().ok());
+            tokio::select! {
+                result = drain_work(worker, maximum, watch, &stopping, config, console) => result,
+                never = sampling, if watch => match never {},
+            }
+        }
+    };
     tokio::pin!(drain);
     let result = tokio::select! {
         result = &mut drain => result,
@@ -481,85 +529,99 @@ async fn drain_work(
             }
             break;
         };
-        let result = async {
-            match attempt.job_type() {
-                VERIFY_OBJECT => verify_work(&attempt, config.root()?).await,
-                crate::integration::DISCOVERY => crate::integration::discover(&attempt).await,
-                crate::integration::EXTERNAL_DISCOVERY => {
-                    crate::integration::discover_external(&attempt, || {
-                        laravel::config().section::<PluginConfig>().root()
-                    })
-                    .await
-                }
-                crate::integration::ACQUISITION => {
-                    crate::integration::acquire(&attempt, config.root()?)
-                        .await
-                        .map(Outcome::Succeeded)
-                }
-                crate::integration::EXTERNAL_ACQUISITION => {
-                    crate::integration::acquire_external(&attempt, config.root()?, || {
-                        laravel::config().section::<PluginConfig>().root()
-                    })
-                    .await
-                }
-                crate::integration::BROADCAST => {
-                    crate::integration::build(&attempt, config.root()?)
-                        .await
-                        .map(Outcome::Succeeded)
-                }
-                _ => Err(Error::msg("No executor installed for the Job type")),
-            }
-        }
-        .await;
-        if crate::integration::custody_backed(attempt.job_type())
-            && let Ok(Outcome::Succeeded(published)) = &result
-        {
-            crate::records_and_archives::publication_boundary("acquisition-before-projection");
-            operations::finish_published(&attempt, published).await?;
-            console.line(serde_json::json!({ "assignment_id": attempt.assignment() }).to_string());
-            executed += 1;
-            continue;
-        }
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(error)
-                if error
-                    .downcast_ref::<crate::plugins::TeardownFailed>()
-                    .is_some() =>
-            {
-                return Err(error);
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<crate::plugins::CapacityBusy>()
-                    .is_some() =>
-            {
-                Outcome::Deferred
-            }
-            Err(error)
-                if matches!(
-                    crate::integration::custody_failure_kind(&error),
-                    Some(
-                        crate::records_and_archives::custody::FailureKind::Busy
-                            | crate::records_and_archives::custody::FailureKind::Capacity
-                            | crate::records_and_archives::custody::FailureKind::Unavailable
-                            | crate::records_and_archives::custody::FailureKind::Uncertain
-                            | crate::records_and_archives::custody::FailureKind::StaleAuthority
-                    )
-                ) =>
-            {
-                Outcome::Deferred
-            }
-            Err(error) => match error.downcast_ref::<crate::plugins::ProviderWait>() {
-                Some(wait) => Outcome::ProviderWait(wait.0),
-                None => Outcome::Failed(error.to_string()),
-            },
-        };
-        operations::finish(&attempt, outcome).await?;
+        run_attempt(&attempt, &config).await?;
         console.line(serde_json::json!({ "assignment_id": attempt.assignment() }).to_string());
         executed += 1;
     }
     Ok(())
+}
+
+async fn run_attempt(attempt: &Attempt, config: &ArchiveConfig) -> Result<()> {
+    let workload = operations::telemetry::Workload::for_job(attempt.job_type());
+    operations::telemetry::run_attempt(workload, execute_attempt(attempt, config)).await
+}
+
+async fn execute_attempt(
+    attempt: &Attempt,
+    config: &ArchiveConfig,
+) -> Result<Option<operations::models::AttemptOutcome>> {
+    let result = async {
+        // Keep the large departmental futures off Tokio worker stacks in debug builds too.
+        match attempt.job_type() {
+            VERIFY_OBJECT => Box::pin(verify_work(attempt, config.root()?)).await,
+            crate::integration::DISCOVERY => Box::pin(crate::integration::discover(attempt)).await,
+            crate::integration::EXTERNAL_DISCOVERY => {
+                Box::pin(crate::integration::discover_external(attempt, || {
+                    laravel::config().section::<PluginConfig>().root()
+                }))
+                .await
+            }
+            crate::integration::ACQUISITION => {
+                Box::pin(crate::integration::acquire(attempt, config.root()?))
+                    .await
+                    .map(Outcome::Succeeded)
+            }
+            crate::integration::EXTERNAL_ACQUISITION => {
+                Box::pin(crate::integration::acquire_external(
+                    attempt,
+                    config.root()?,
+                    || laravel::config().section::<PluginConfig>().root(),
+                ))
+                .await
+            }
+            crate::integration::BROADCAST => {
+                Box::pin(crate::integration::build(attempt, config.root()?))
+                    .await
+                    .map(Outcome::Succeeded)
+            }
+            _ => Err(Error::msg("No executor installed for the Job type")),
+        }
+    }
+    .await;
+    if crate::integration::custody_backed(attempt.job_type())
+        && let Ok(Outcome::Succeeded(published)) = &result
+    {
+        crate::records_and_archives::publication_boundary("acquisition-before-projection");
+        return Ok(operations::finish_published(attempt, published)
+            .await?
+            .then_some(operations::models::AttemptOutcome::Succeeded));
+    }
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error)
+            if error
+                .downcast_ref::<crate::plugins::TeardownFailed>()
+                .is_some() =>
+        {
+            return Err(error);
+        }
+        Err(error)
+            if error
+                .downcast_ref::<crate::plugins::CapacityBusy>()
+                .is_some() =>
+        {
+            Outcome::Deferred
+        }
+        Err(error)
+            if matches!(
+                crate::integration::custody_failure_kind(&error),
+                Some(
+                    crate::records_and_archives::custody::FailureKind::Busy
+                        | crate::records_and_archives::custody::FailureKind::Capacity
+                        | crate::records_and_archives::custody::FailureKind::Unavailable
+                        | crate::records_and_archives::custody::FailureKind::Uncertain
+                        | crate::records_and_archives::custody::FailureKind::StaleAuthority
+                )
+            ) =>
+        {
+            Outcome::Deferred
+        }
+        Err(error) => match error.downcast_ref::<crate::plugins::ProviderWait>() {
+            Some(wait) => Outcome::ProviderWait(wait.0),
+            None => Outcome::Failed(error.to_string()),
+        },
+    };
+    Ok(Some(operations::finish_recorded(attempt, outcome).await?))
 }
 
 async fn verify_work(attempt: &Attempt, path: PathBuf) -> Result<Outcome<serde_json::Value>> {
@@ -813,8 +875,15 @@ async fn status(assignment: Uuid, console: &mut Console) -> Result<()> {
 
 /// Report durable Job phases, leased Attempts and independently observed local workers.
 #[command("operations:summary")]
-async fn operations_summary(console: &mut Console) -> Result<()> {
-    console.line(serde_json::to_string(&operations::summary().await?)?);
+async fn operations_summary(
+    #[arg(long)] resources: bool,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    let vault = config.root().ok();
+    console.line(serde_json::to_string(
+        &operations::summary(resources, vault).await?,
+    )?);
     Ok(())
 }
 
@@ -842,21 +911,27 @@ async fn resume_assignment(assignment: Uuid) -> Result<()> {
 /// Cancel discovery or fixity without removing accepted observations or archives.
 #[command("operations:cancel")]
 async fn cancel_assignment(assignment: Uuid, config: Section<ArchiveConfig>) -> Result<()> {
-    if let Some(root) = &config.root
-        && crate::integration::reconcile_acquisition(assignment.into(), root.into(), true).await?
-    {
-        return Ok(());
-    }
-    operations::cancel(assignment.into(), async |tx, kind| match kind {
-        VERIFY_OBJECT => Ok(()),
-        crate::integration::DISCOVERY | crate::integration::EXTERNAL_DISCOVERY => {
-            crate::integration::abandon_discovery(tx, assignment.into()).await
+    use operations::telemetry::{self, Activity};
+
+    let cancellation = async {
+        if let Some(root) = &config.root
+            && crate::integration::reconcile_acquisition(assignment.into(), root.into(), true)
+                .await?
+        {
+            return Ok(());
         }
-        _ => Err(Error::msg(
-            "This operation has no safe cancellation boundary",
-        )),
-    })
-    .await
+        operations::cancel(assignment.into(), async |tx, kind| match kind {
+            VERIFY_OBJECT => Ok(()),
+            crate::integration::DISCOVERY | crate::integration::EXTERNAL_DISCOVERY => {
+                crate::integration::abandon_discovery(tx, assignment.into()).await
+            }
+            _ => Err(Error::msg(
+                "This operation has no safe cancellation boundary",
+            )),
+        })
+        .await
+    };
+    telemetry::measure(Activity::Cancel, cancellation, telemetry::classify).await
 }
 
 /// Finish publication and rebuild the SQL receipt for accepted acquisition custody.

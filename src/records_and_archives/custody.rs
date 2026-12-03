@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use tokio::task::{self, JoinSet};
 use uuid::Uuid;
 
+use crate::operations::telemetry::{self, Activity, Disposition};
+
 use super::{Evidence, Vault, publication_boundary};
 pub(super) use capture::LINK as CAPTURE_LINK;
 pub(crate) use capture::{Capture, Published};
@@ -169,7 +171,7 @@ impl Preparation {
 pub(crate) struct Prepared {
     pub id: PreparationId,
     request: Preparation,
-    evidence: Evidence,
+    pub(crate) evidence: Evidence,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -659,6 +661,14 @@ impl Service {
     }
 
     fn publish(&self, scope: ScopeId) -> Result<Published> {
+        telemetry::measure_blocking(
+            Activity::PreservationPublication,
+            || self.publish_to_vault(scope),
+            classify_decision,
+        )
+    }
+
+    fn publish_to_vault(&self, scope: ScopeId) -> Result<Published> {
         // Neither byte verification nor OCFL I/O holds the custody decision mutex.
         let _payloads = self.storage.read_preparations()?;
         let publication = self.vault.durable_publication()?;
@@ -778,6 +788,14 @@ impl Client {
     }
 
     pub(crate) fn require_deployment(&self) -> Result<()> {
+        telemetry::measure_blocking(
+            Activity::CustodyStatus,
+            || self.check_deployment(),
+            classify_decision,
+        )
+    }
+
+    fn check_deployment(&self) -> Result<()> {
         let reply = send(&self.storage, false, r#"{"op":"status"}"#)?;
         match reply.get("durability").and_then(Value::as_str) {
             Some("attested-abrupt-host-restart" | "attested-power-loss") => Ok(()),
@@ -803,6 +821,19 @@ impl Client {
     }
 
     pub(crate) fn call<T: serde::de::DeserializeOwned>(&self, request: Request) -> Result<T> {
+        let activity = match request {
+            Request::Status => Activity::CustodyStatus,
+            Request::Activate { .. } => Activity::CustodyActivate,
+            Request::Renew { .. } => Activity::CustodyRenew,
+            Request::Prepare { .. } => Activity::CustodyPrepareDecision,
+            Request::Accept { .. } | Request::Adopt { .. } => Activity::CustodyAccept,
+            Request::Publish { .. } => Activity::CustodyPublish,
+            _ => Activity::CustodyControl,
+        };
+        telemetry::measure_blocking(activity, || self.exchange(request), classify_decision)
+    }
+
+    fn exchange<T: serde::de::DeserializeOwned>(&self, request: Request) -> Result<T> {
         let reply = send(
             &self.storage,
             request.data(),
@@ -827,14 +858,36 @@ impl Client {
         let limits = self.call(Request::Prepare {
             preparation: request.clone(),
         })?;
-        self.storage.prepare(request, source, limits)
+        telemetry::measure_blocking(
+            Activity::CustodyPrepare,
+            || self.storage.prepare(request, source, limits),
+            classify_decision,
+        )
     }
 
     pub(crate) fn prepare_bundle(&self, request: Preparation, file: File) -> Result<Prepared> {
         let limits = self.call(Request::Prepare {
             preparation: request.clone(),
         })?;
-        self.storage.prepare_file(request, file, None, limits)
+        telemetry::measure_blocking(
+            Activity::CustodyPrepare,
+            || self.storage.prepare_file(request, file, None, limits),
+            classify_decision,
+        )
+    }
+}
+
+fn classify_decision<T>(result: &Result<T>) -> Disposition {
+    match result {
+        Ok(_) => Disposition::Accepted,
+        Err(error) => match error.downcast_ref::<Failure>().map(|failure| failure.kind) {
+            Some(FailureKind::Busy) => Disposition::Busy,
+            Some(FailureKind::Capacity) => Disposition::Capacity,
+            Some(FailureKind::Cancelled) => Disposition::Cancelled,
+            Some(FailureKind::UnknownScope) => Disposition::NoWork,
+            Some(FailureKind::Uncertain | FailureKind::Unavailable) => Disposition::Unconfirmed,
+            _ => Disposition::Failed,
+        },
     }
 }
 

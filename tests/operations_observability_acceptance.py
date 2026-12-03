@@ -18,8 +18,8 @@ def proof(workspace, url, sql, fault, size):
     cli(env, "migrate", "--force")
     vault_id = reply(env, "vault:init")["identifier"]
 
-    def summary():
-        return reply(env, "operations:summary")
+    def summary(*args):
+        return reply(env, "operations:summary", *args)
 
     assert summary()["assignments"] == {}
     with child(env, "operations:work", "--watch") as idle:
@@ -56,6 +56,14 @@ def proof(workspace, url, sql, fault, size):
 
     first, second = job("first"), job("second")
     assert summary()["assignments"] == {"queued": size - 1, "paused": 1}
+    observed = summary("--resources")["capacity_observations"]
+    assert observed["work_by_department"] == {"fixity": {"queued": size - 1, "paused": 1}}
+    assert observed["database_configured_connections"] > 0
+    assert observed["local"]["operations"]["activities"]["database_checkout"]["disposition"] == "accepted"
+    resources = observed["local"]["resources"]
+    assert resources["sample_interval_ms"] >= 200
+    assert resources["affinity_millicores"] > 0
+    assert resources["vault_storage"]["available_bytes"] > 0
     point = "fixity-read-acknowledged-snapshot"
     with stopped_at(fault, env, ["operations:work"], point) as old:
         with stopped_at(fault, env, ["operations:work"], point) as other:
@@ -116,6 +124,18 @@ def proof(workspace, url, sql, fault, size):
     assert state["processes"] == {"observed": 0, "workers": [], "gone": 1, "unknown": 0}
     print(f"{size:,} durable jobs; two real overlapping workers ({rss_kib:,} KiB summed RSS), "
           "death observed separately from lease expiry and same-job restart", flush=True)
+
+    current, following = job("draining"), job("after-stop")
+    with stopped_at(fault, env, ["operations:work", "--watch"], point) as draining:
+        assert reply(env, "operations:status", current)["state"] == "running"
+        draining.send_signal(signal.SIGTERM)
+        draining.send_signal(signal.SIGCONT)
+        output, error = draining.communicate(timeout=5)
+        assert draining.returncode == 0, error
+        assert json.loads(output)["assignment_id"] == current
+    assert reply(env, "operations:status", current)["state"] == "completed"
+    assert reply(env, "operations:status", following)["state"] == "queued"
+    print("SIGTERM drained an active Attempt while an interactive Assignment remained queued", flush=True)
 
 
 def fairness(workspace, url, sql):

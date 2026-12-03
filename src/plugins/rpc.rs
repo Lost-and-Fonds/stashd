@@ -22,6 +22,7 @@ use super::http::{Http, HttpConfig};
 use super::packages::{Input, Packages};
 use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
+use crate::operations::telemetry::{self, Activity, Disposition};
 
 const HELLO_LIMIT: u32 = 4096;
 const RECEIVE_LIMIT: u32 = 1_048_576;
@@ -96,6 +97,10 @@ pub(crate) async fn run_input(
     reference: String,
     deadline: Duration,
 ) -> Result<Value> {
+    let _host = laravel::config()
+        .section::<crate::operations::host::HostConfig>()
+        .lock(false)
+        .await?;
     let source = json!({ "reference": reference, "values": [] });
     let args = match method {
         InputMethod::CanResolve => json!({"source": source}),
@@ -200,7 +205,23 @@ async fn invoke(
             _ => params["credentials"] = bindings,
         }
     }
-    let mut admission = task::spawn_blocking(move || capacity.reserve(&plugin)).await??;
+    let mut admission = telemetry::measure(
+        Activity::PluginAdmission,
+        async { task::spawn_blocking(move || capacity.reserve(&plugin)).await? },
+        |result| match result {
+            Ok(Some(_)) => Disposition::Accepted,
+            Ok(None) => Disposition::NotConfigured,
+            Err(error)
+                if error
+                    .downcast_ref::<super::capacity::CapacityBusy>()
+                    .is_some() =>
+            {
+                Disposition::Busy
+            }
+            Err(_) => Disposition::Failed,
+        },
+    )
+    .await?;
     let mut console_signals = if matches!(method, InputMethod::CanResolve | InputMethod::Resolve) {
         Some((
             signal(SignalKind::terminate())?,
@@ -211,9 +232,10 @@ async fn invoke(
         None
     };
     let (mut child, info, ready) = sandbox(input, admission.as_ref())?;
+    crate::operations::capacity::external_started();
     // The launcher is already a member of the reserved group by the time
     // spawn returns. Other processes can now count its physical reservation.
-    let _plugin_lock = admission
+    let plugin_lock = admission
         .take()
         .map(|Admission { plugin_lock, .. }| plugin_lock);
     let launcher = child.id().ok_or_else(|| Error::from(TeardownFailed))?;
@@ -242,7 +264,30 @@ async fn invoke(
         } => Err(Error::msg("Plugin invocation cancelled")),
         stopped = stop => stopped.and(Err(Error::msg("Plugin invocation authority revoked"))),
     };
-    stop_namespace(&namespace, &mut child).await?;
+    telemetry::measure(
+        Activity::PluginTeardown,
+        async {
+            stop_namespace(&namespace, &mut child).await?;
+            if let Some(group) = plugin_lock
+                && task::spawn_blocking(move || super::capacity::populated(&group))
+                    .await
+                    .map_err(|_| TeardownFailed)?
+                    .map_err(|_| TeardownFailed)?
+            {
+                return Err(TeardownFailed.into());
+            }
+            Ok(())
+        },
+        |result| {
+            if result.is_ok() {
+                Disposition::Accepted
+            } else {
+                Disposition::Unconfirmed
+            }
+        },
+    )
+    .await?;
+    crate::operations::capacity::external_finished();
     let result = result?;
     if result["error"]["tag"] == "rate-limited"
         && result["error"]["value"]["retryable"] == true
