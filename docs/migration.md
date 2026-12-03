@@ -25,3 +25,49 @@ Run the target's reconciliation and repeat export/replay without making a
 second version. Only then can an operator consider switching the sole writer.
 Once Rust publishes new effects, reversal needs its own reconciliation;
 restarting PHP against the former database is not a rollback procedure.
+
+## Rust Core: PostgreSQL 18 to 19
+
+Development and CI use **PostgreSQL 19.0**. Application statements still work
+on 18.7 and use the same Laravel Rust 0.1.4 and SQLx PostgreSQL 0.9.1 driver.
+Use the [PostgreSQL 19 release notes](https://www.postgresql.org/docs/release/19.0/#RELEASE-19-MIGRATION)
+when evaluating cluster configuration and other schemas.
+
+- Move data between major versions with dump/restore, `pg_upgrade`, or
+  logical replication. The rehearsal uses the 19.0 dump and restore tools.
+  PostgreSQL 19 requires `standard_conforming_strings=on`; recreate older
+  dumps produced with it off. The fixture uses SCRAM, so the new MD5
+  authentication warning and removal of RADIUS support do not affect it.
+- Stashd's schema uses no `btree_gist` `inet`/`cidr` indexes, text-search or
+  trigram indexes, `postgres_fdw`, or `json_array()` calls affected by 19.
+  Review any local overrides of `max_locks_per_transaction` and the removed
+  `io_workers`; a logical restore does not carry over server settings.
+  JIT now defaults off and the default TOAST compression
+  is LZ4. Compare actual plans and storage metrics after loading data.
+- `pg_stat_lock` and `EXPLAIN (ANALYZE, IO)` can help investigate claim
+  contention and read I/O. Concurrent `REPACK` is a candidate for maintaining
+  busy tables. `ON CONFLICT DO SELECT … RETURNING` could eventually simplify
+  idempotent lookups; requiring it here would drop 18 compatibility.
+
+The [upgrade test](../tests/postgres_upgrade_acceptance.py) creates a fresh
+18.7 database with the `e6a610b` executable and a disposable Vault, then
+restores into a fresh 19.0 database. It compares schema, old row fields and
+sequence positions before applying the new Core migrations. It resumes
+pending work, checks the frozen Broadcast and rebuilds the archived projection
+and Filesystem identities from the Vault. Both servers use separate loopback
+ports; the fixture does not discover or connect to existing clusters.
+
+```sh
+podman pull docker.io/library/postgres:18.7-alpine
+podman pull docker.io/library/postgres:19.0-alpine
+python3 -B tests/postgres_upgrade_acceptance.py BASELINE_FAULT_BINARY CURRENT_FAULT_BINARY
+STASHD_TEST_POSTGRES=18.7 python3 -B tests/persistence_acceptance.py
+```
+
+Build both binaries with `--locked --features custody-fault-injection` from
+their respective checkouts. The six new scalar model keys on composite-key
+tables are backfilled by PostgreSQL and leave the domain keys and constraints
+in place. That `ALTER TABLE` takes an exclusive lock and rewrites the affected
+tables; the fixture does not establish a production maintenance-window budget.
+The rehearsal verifies a database-scoped logical restore, not a cluster-wide
+physical upgrade, deployment role/ACL migration, or storage qualification.

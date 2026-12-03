@@ -66,7 +66,7 @@ python3 -B tests/custody_acceptance.py .local/stashd-core-custody-operations-fau
   --binary target/debug/stashd-core
 python3 -B tests/custody_operations_acceptance.py .local/stashd-core-custody-operations-fault
 python3 -B tests/persistence_acceptance.py
-python3 -B tests/persistence_architecture.py 2b551e4
+python3 -B tests/persistence_architecture.py
 cargo build --release --locked --features custody-fault-injection
 python3 -B tests/custody_replay.py target/release/stashd-core
 ```

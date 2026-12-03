@@ -1,14 +1,11 @@
 # Model-first persistence and Operations
 
-Reference baseline: custody PR #2 at `a761631`. The repository rules are
-the `AGENTS.md` from main `4fab737`. This migration changes neither schema
-nor the custody authority, and keeps the existing SQL scheduling policy.
+The Operations reference conversion started at custody PR #2 (`a761631`).
+It kept the existing SQL scheduling policy and Vault custody authority.
 
-The baseline figures and focused custody findings below describe the
-Operations conversion at that point. The acquisition conversion subsequently
-removed 11 SQL calls and one import and modeled five more tables. The current
-ledger is 56 calls, six imports, and 11 unmodeled tables; see the
-[cutover guide](acquisition-cutover.md) for the implemented custody controls.
+Operation Zero completes the migration from consolidated Core `e6a610b`.
+See the [cutover guide](acquisition-cutover.md) for the implemented custody
+controls.
 
 ## Framework audit and extension choice
 
@@ -78,32 +75,39 @@ inference and byte-exact conflict checking. Completion still consumes
 rolls back if the final Attempt fence loses. No trigger, migration,
 priority, retry limit, or scheduling policy changed.
 
-## Migration debt and enforcement
+## Model coverage and enforcement
 
-The baseline had 34 Operations/CLI SQL calls and 67 other application
-calls. The converted Operations and its CLI have no raw-call exceptions.
-The [debt ledger](../tests/persistence_sql_debt.json) tracks the remaining
-67 exact macro invocations and their seven imports by file and fingerprint,
-plus 16 unmodeled tables. Raw DDL stays in `database/migrations/`. The
-derived Assignment phase view and sequence are database objects, not
-additional persistent entities.
+Consolidated Core had 56 raw application calls, six imports, and 11
+unmodeled tables. All three counts are zero. The new models are `Stash`,
+`StashInput`, `ExternalInputPin`, `Broadcast`, `BroadcastSelection`,
+`BroadcastEntry`, `BroadcastName`, `ArchiveItem`, `ArchivePin`,
+`ArchiveIncident`, and `ProviderCooldown`. Discovery and acquisition now
+share the same Input, Run, observation, source and acquisition models.
 
-| Owner | SQL calls | Relational and typing debt |
-|---|---:|---|
-| Integration / Discovery (`integration.rs`, `integration/external.rs`) | 23 | Inputs, runs, discovery items and external pin. String UUIDs and anonymous join rows; typed job structs already exist where workers decode a Demand. Standardize typed binding, phase/outcome causes and externally opaque continuation. |
-| Acquisition | 11 | Acquisition rows link run/source, Assignment, Vault and transaction. String identifiers and tuples in joined reads; plugin and preservation results still use generic JSON maps. Keep the authority cutover separate. |
-| Broadcast | 20 | Broadcasts, selections, entries, reserved names. Several anonymous multi-column rows and JSON selection/report state; model frozen graph and per-entry outcome first. |
-| Catalogue / Stashes | 6 | Sources, Stashes and Stash–Input membership. The last is a relation, not an arbitrary JSON attribute. Untyped pages are presentation debt; writes include relational set operations. |
-| Preservation projection | 5 | Inventory-backed Item rows, version pins and incidents; PostgreSQL is a rebuildable projection. Replace projection payloads/tuples with named rows independently of physical Vault evidence. |
-| Plugin HTTP | 2 | Per-origin cooldown. Native time/newtype origin and typed throttle outcome; keep grant config and secrets outside the relational model. |
+The framework models relationships through scalar keys. The six tables with
+composite domain keys gained scalar model identifiers; their originals
+remain the unique keys used for conflict handling, lookup and cascades.
+Archive pins still reference the exact `(vault_id, item_id, item_version)`
+triple. Laravel Rust 0.1.4 cannot express that composite relationship;
+the foreign key preserves it without duplicating the parent identity.
+Existing opaque protocol tokens and lexical JSON remain encoded as before.
+Batch writes send typed values directly rather than building JSON arrays
+for recordset expansion.
 
-`python3 -B tests/persistence_architecture.py [BASE_REVISION]` checks direct
-raw entry points, SQL-like literals/fragments and model declarations for
-recognized table DDL. CI compares against the PR base, so adding a debt
-fingerprint or a new unmodeled table fails even if the ledger is edited.
-Removing a violation requires removing its entry. The source check is
-lexical, rather than a Rust type checker or whole-program taint analyzer.
-PostgreSQL fixtures are outside application code.
+The builder adds uniform batched inserts, `DO NOTHING`, ordered
+`DISTINCT ON` as an `INSERT … SELECT` source, table locking, JSON extraction
+without text conversion, and ceiling-rounded epoch milliseconds. They
+cover statements Laravel Rust 0.1.4 cannot express as one operation. For
+example, native `create_many` issues individual inserts; it cannot perform
+the conditional conflict handling of one Broadcast reservation batch.
+
+The static architecture check rejects raw entry points, SQL-like literals
+and fragments, and unmodeled tables in application schema definitions.
+It has no legacy allowances. The only SQL-generation paths are the
+independent builder and schema migrations. The PostgreSQL acceptance test
+also compares the actual catalog with the application model declarations,
+excluding the framework's migration bookkeeping and physical partitions.
+The source check is lexical; code review still owns semantic model quality.
 
 ## Verification
 
@@ -111,11 +115,11 @@ PostgreSQL fixtures are outside application code.
 cargo build --locked
 cargo test --workspace --locked --all-features
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-python3 -B tests/persistence_architecture.py a761631
+python3 -B tests/persistence_architecture.py
 python3 -B tests/persistence_acceptance.py
 ```
 
-The last command starts disposable PostgreSQL 18. It independently checks
+The last command starts disposable PostgreSQL 19.0. It independently checks
 extension SQL and binding order, real partial-index and conditional conflict
 behavior, insert-select, locked-row skipping, old/new values and rollback
 of a CTE update. Core's test checks exact saved JSON, live renewal, expiry
