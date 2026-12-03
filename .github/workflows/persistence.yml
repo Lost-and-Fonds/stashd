@@ -15,5 +15,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --locked --all-features
-      - run: cargo build --locked
+      - run: cargo build --locked --all-features
       - run: python3 -B tests/persistence_acceptance.py
+      - run: python3 -B tests/operations_supervisor_acceptance.py target/debug/stashd-core
+      - run: python3 -B tests/operations_trace_acceptance.py target/debug/stashd-core

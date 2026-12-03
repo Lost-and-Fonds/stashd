@@ -1,5 +1,10 @@
 # Operations resource observations
 
+`operations:work --watch --adaptive` starts the single-host supervisor.
+`--concurrency N` uses the same supervisor, claims, and resource checks with a
+fixed target. Without either flag, `operations:work` remains serial. Both
+supervised modes require a configured Vault and a host lock.
+
 `operations:summary --resources` adds a local Linux sample and a breakdown of
 Assignments by workload and existing Operations phase. The original summary
 avoids the extra grouped query and sampling interval. The `queued` count describes
@@ -28,9 +33,11 @@ worker cgroup; an administrative shell in a different cgroup measures its own.
 
 `app::operations::telemetry` exposes typed `snapshot()` and `history()`
 readers. The former exposes current active Attempts, process-lifetime
-completion counts, and the latest typed admission/control timings. A watching
-worker samples on a five-second interval and retains up to 60 process-local
-samples, including successful Attempts per workload per elapsed second.
+completion counts, the latest typed admission/control timings, and the
+supervisor's target, active count, reservation totals, budget, constraint and
+latest target adjustment. A supervised worker samples every two seconds (a
+legacy watching worker every five) and retains up to 60 process-local samples,
+including successful Attempts per workload per elapsed second.
 Unconfirmed completion and already-projected receipts do not increment
 throughput. The lifetime of this history is the process. PostgreSQL still owns
 Assignments, Demands, Attempts and worker registrations; the custody journal
@@ -83,15 +90,18 @@ meters fed by these same typed observations; metric dimensions should be
 limited to workload, activity and disposition. Neither a governor nor the
 dashboard should read from sampled traces or an external metrics backend.
 
-## Admission and supervision boundaries
+## Deployment and authority
 
-The serial worker and its shutdown behavior remain the active execution
-policy. The consolidated baseline (PR #9) uses PostgreSQL's existing claim
-order: oldest unfinished Demand, open predecessor check, priority and
-assignment order, every eighth ordinary claim giving routine first refusal, and
-`SKIP LOCKED`. [PR #10](https://github.com/Lost-and-Fonds/stashd-core-rust/pull/10)
-passed CI, but its review is not recorded on GitHub. The foundations were
-verified before incorporating that PR.
+The supervisor uses PostgreSQL's existing claim order: oldest unfinished
+Demand, open predecessor check, priority and Assignment order, every eighth
+ordinary claim giving routine first refusal, and `SKIP LOCKED`. The code
+retains the [Operation Zero](https://github.com/Lost-and-Fonds/stashd-core-rust/pull/10)
+model-first boundary and PostgreSQL 19 baseline. One producer selects the
+preferred row, reserves its whole bundle under one mutex, then inserts the
+Attempt in the same existing claim transaction. A reservation failure creates
+no Attempt and holds the routine preference for the next claim. The supervisor
+waits for that preferred work to fit rather than letting younger work bypass
+it. A preferred job that can never fit needs operator attention.
 
 The older PHP checkpoint (`cf5f552`) used a fixed Tempest child pool with
 readiness, owner-only supervision, signal-all-before-reaping and unexpected exit
@@ -104,40 +114,79 @@ propagates application and trace context. Started blocking work cannot be
 aborted, so a supervisor must await it rather than using task cancellation as
 proof of cleanup.
 
-The next execution change needs a host-shared exclusion point and a positive
-teardown result before reusing external capacity. Today, plugin teardown
-errors stop a serial worker; in a concurrent supervisor an ordinary task
-return or drop would otherwise release its in-memory capacity. For plugin
-work, share the host owner lock across entry points and make delegated cgroup
-population plus the existing PID namespace teardown the reuse check, including
-after supervisor death. Custody already has separate control/data listeners,
-preparation-byte and entry limits, verification limits, a decision mutex, and
-Vault publication authority. These stay independent. Per-origin provider
-cooldowns and HTTP/staging limits remain binding.
+Provision one regular lock file on a local filesystem, in an operator-owned
+directory. Set `STASHD_OPERATIONS_LOCK` to its absolute path for every worker on
+the host and bind-mount the same inode into each worker container. Leave it
+empty for local-only work, or write the absolute path from
+`STASHD_PLUGIN_CGROUP` followed by a newline. Keep the inode and deployment
+cgroup stable; do not change either while a worker or old plugin may still be
+running. An exclusive `flock` excludes other supervisors, even for another
+database or Vault. Serial worker entry points use a shared lock when configured.
+An unconfigured legacy worker cannot participate in this host-wide contract.
 
-An execution permit should own an atomic bundle, with short nonblocking
-reservation changes at safe phase boundaries. Reserve execution space before
-claiming, then try the workload-specific bundle against the selected row
-before inserting an Attempt. Keep the same ordering and routine-turn
-semantics; prove fairness when a preferred candidate cannot fit before
-admitting complementary work around it. The estimates to calibrate are metadata
-I/O and short transactions for Filesystem Discovery; network, plugin resources,
-and spool limits for external acquisition; CPU and read I/O for fixity;
-preparation/verification and serialized publication for preservation; and
-database and destination I/O for Broadcast. Reserve renewal/cancellation and
-reconciliation resources separately from bulk execution. A bundle is a local
-admission estimate, not a replacement for custody or kernel enforcement.
+On startup the supervisor waits for the **deployment cgroup** to report
+`populated 0` while holding the existing plugin deployment admission lock.
+Expired leases are irrelevant to that check. Supervised external work requires
+the delegated plugin cgroup; without it, external Discovery and acquisition
+are left queued. Each invocation continues to use the per-plugin lock and
+deployment budget. The external/network reservation is held from claim until
+PID namespace teardown and cgroup emptiness are confirmed. If teardown
+cannot be proved, the supervisor stops admitting, drains its other Attempts,
+and exits with the uncertain Attempt still recoverable. It does not kill
+unidentified survivors on restart. Direct plugin commands have their existing
+cgroup limits; outside admission remains possible after startup.
 
-Start the later controller at one bulk admission, grow by one only after
-multiple healthy observation windows with eligible work, and compare the
-resulting successful throughput at a comparable workload mix. Back off on
-sustained pressure, slow control calls, or a failed throughput trial; let
-healthy Attempts drain. Treat missing critical data as a reason to stop
-growing. Operator CPU and memory headroom, storage floor and explicit safety
-ceilings belong in one validated policy, with fixed mode for baselining. A
-network target is soft unless an actual traffic shaper enforces it. Until
-those boundaries and workload sweeps are verified, the recommended policy is
-one watching worker with native trace export disabled by default.
+The resource permit moves with the Tokio task. A decrease changes new
+admission; the `JoinSet` is drained on signals or execution errors. Blocking
+filesystem and hash work uses the existing blocking paths. SQL lease renewal
+and authority checks remain in the executors. The database bundle leaves two
+writer connections outside bulk budgeting; the headroom is a local scheduling
+reserve, not a PostgreSQL service-wide guarantee. Custody keeps separate
+control/data listeners, preparation and verification quotas, and exclusive
+Vault publication authority. Per-origin provider cooldowns and staging
+limits remain in those components.
+
+## Operator policy and feedback
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `STASHD_OPERATIONS_MAX_ATTEMPTS` | 8 | Admission ceiling, 1–32 |
+| `STASHD_OPERATIONS_CPU_MILLICORES` | detected | Optional maximum for estimated CPU reservations, bounded by affinity and visible quota |
+| `STASHD_OPERATIONS_CPU_HEADROOM_PERCENT` | 15 | Percentage of that allowance excluded from bulk reservations; a sub-core budget allows one throttled CPU-heavy job |
+| `STASHD_OPERATIONS_MEMORY_MIB` | 2048 | Estimated reservation budget, capped by visible `memory.max` |
+| `STASHD_OPERATIONS_MEMORY_HEADROOM_MIB` | 64 | Excluded from reservations, and a measured free-memory admission floor |
+| `STASHD_OPERATIONS_MIN_FREE_MIB` | 64 | Admission floor on Vault free bytes; zero available inodes also blocks |
+| `STASHD_OPERATIONS_NETWORK_TARGET_MIB_PER_SECOND` | unset | Optional combined receive/send pressure target, with no traffic shaping |
+| `STASHD_OPERATIONS_RESPONSIVENESS_MS` | 100 | End-to-end claim/renewal and scheduling probe pressure threshold, 20–2000 ms |
+
+Profiles reserve CPU, memory, I/O, network, database and external slots.
+Filesystem Discovery emphasizes metadata I/O and short transactions, fixity
+CPU and read I/O, Broadcast destination writes, and acquisitions staging and
+custody publication. The network and external slots for plugin acquisition
+are released before custody preparation. These are estimates: Linux and
+custody enforce their own limits. The cgroup floor discounts `inactive_file`
+as a reclaimability estimate and falls back to raw headroom if the estimate
+is missing. New reservations also have to fit measured free memory beyond
+that floor. Memory PSI separately detects real stalls.
+
+Adaptive starts at one. Every two seconds it looks for eligible backlog,
+resource pressure, slow control calls, and successful completions. After two
+healthy busy windows it tries one more slot if the observed workload mix
+can fit. It keeps an increase only if two comparable saturated windows show
+at least a 5% gain for the dominant workload. A failed trial backs off and
+waits before retrying. Two constrained windows halve the target, rounded up;
+keep at least one unless a storage or memory floor stops new admission.
+Missing critical readings prevent growth. Two idle samples return it to one.
+No pressure decision cancels an active Attempt. This coarse controller can
+be slow to ramp on short bursts, and different workloads within one
+department may make successive rate windows incomparable.
+
+Recommended for an operator with an exclusive host lock and delegated plugin
+budget: opt into `--watch --adaptive` with the defaults, without trace export
+unless needed. Keep the serial default for deployments that cannot share the
+host lock or provide containment for external jobs. Use `--concurrency N` to
+compare a fixed target under the same local checks; it can execute fewer than
+`N` simultaneously when a reservation would exceed a budget.
 
 ## Verification
 
@@ -154,14 +203,58 @@ one watching worker with native trace export disabled by default.
 - `tests/operations_trace_acceptance.py target/debug/stashd-core` (build with
   `--features opentelemetry`) uses a disposable HTTP sink for field checks
   and exporter timeout. It requires no running collector.
-- `tests/operations_fixed_baseline.py target/release/stashd-core` measures 1,
-  2 and 4 single-Attempt workers on real Vault reads without manually clearing
-  the page cache. It records the typed resource summary, useful fixity
-  completions, an interactive enqueue, and per-process high-water RSS.
-  This exercises the existing serial worker entry point and cannot establish
-  controller quality.
+- `tests/operations_supervisor_acceptance.py` runs real Discovery,
+  acquisition, Broadcast and fixity in one supervisor, checks an interactive
+  arrival during a held checkpoint, rejects a second worker, verifies seven
+  interactive claims followed by a routine claim, and drains on SIGTERM.
+  `--pressure` runs a longer fixity queue and saturates the same CPU affinity
+  with eight competing processes. The target backed off, successful
+  completions continued, the target rose again after stopping the competitors,
+  and it returned to one when eligible work ran out.
+- The delegated `tests/plugin_capacity_acceptance.py` kills a supervisor
+  during one real plugin call while descendants of a second, separately
+  supervised invocation are still running. After lease expiry PostgreSQL
+  was ready to offer the old work, but the replacement supervisor refused
+  admission until both plugin groups actually emptied.
+- `tests/operations_fixed_baseline.py target/release/stashd-core
+  --compare-adaptive --jobs 320 --mib 32 --repeat 2` compares the existing
+  fixed-process baseline against a single adaptive supervisor. The typed
+  resource report and adjustment logs are collected with OTLP export off.
 
-### Fixed-worker baseline
+### PostgreSQL 19 comparison
+
+Two runs per row, rotated order, 320 distinct 32 MiB fixity inspections,
+including one interactive arrival with all 319 routine inspections still
+unfinished. Release build with two Tokio runtime threads per process, real
+Vault reads, normal page cache, and PostgreSQL 19.0 in a disposable container
+outside the worker scope. The constrained sweep used `CPUQuota=100%` and
+`MemoryMax=640M`; it reused the same Vault and policy.
+
+| Core envelope | Mode | Peak concurrent Attempts (both runs) | Median fixity/s | Median interactive admit-to-complete (ms) | Median summed worker high-water RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Shared host | Fixed 1 | 1 | 12.3 | 182 | 32.8 |
+| Shared host | Fixed 2 | 2 | 22.4 | 168 | 65.4 |
+| Shared host | Fixed 4 | 4 | 33.5 | 132 | 130.1 |
+| Shared host | Adaptive | 3 | 24.2 | 137 | 33.8 |
+| 1 CPU, 640 MiB | Fixed 1 | 1 | 14.5 | 165 | 32.9 |
+| 1 CPU, 640 MiB | Fixed 2 | 2 | 14.2 | 341 | 65.4 |
+| 1 CPU, 640 MiB | Fixed 4 | 4 | 12.2 | 271 | 131.0 |
+| 1 CPU, 640 MiB | Adaptive | 1 | 13.9 | 193 | 33.4 |
+
+The shared-host controller passed its trial at two and reached three before
+each queue drained. It delivered 72% of the best fixed throughput on this
+short queue with close to one worker's RSS. On the small cgroup it stayed at
+one, reaching 96% of the best fixed throughput. Claim-to-complete throughput
+includes ramp-up. These are two runs, not an estimate of tail latency or proof
+that steady-state adaptive execution matches the best fixed profile. Sampled
+grouped queries took 1.5–4.2 ms and writer checkout at the reporting process
+12–27 µs at this queue size. The constrained cgroup reached roughly its
+memory limit, largely from charged file pages; the adaptive worker's own
+high-water RSS was roughly 33 MiB. The small mixed-work test and provider and
+custody acceptance suites establish behavior under contention; they are not
+storage- or network-throughput benchmarks.
+
+### Previous fixed-worker baseline
 
 Release build, PostgreSQL 18.7, 48 distinct 24 MiB OCFL Assets, three runs per
 row. Each run assigned 47 routine inspections and a separate interactive

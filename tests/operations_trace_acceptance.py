@@ -43,19 +43,23 @@ def proof(root, url):
             source.write_bytes(b"test payload")
             asset = reply(env, "asset:import", "urn:example:do-not-export-uri", "test",
                           "payload.bin", str(source))
+            lock = root.parent / "host.lock"
+            lock.touch()
             endpoint = f"http://127.0.0.1:{server.server_port}"
             settings = {**env, "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
+                        "STASHD_OPERATIONS_LOCK": str(lock),
                         "OTEL_EXPORTER_OTLP_TIMEOUT": "200"}
             for export in (settings, {
                 **settings, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"{endpoint}/slow",
                 "OTEL_BSP_MAX_QUEUE_SIZE": "4", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "2",
             }):
                 assignment = reply(env, "vault:request-inspection", asset["object_id"])["assignment_id"]
-                assert reply(export, "operations:work")["assignment_id"] == assignment
+                assert reply(export, "operations:work", "--concurrency", "1")["assignment_id"] == assignment
                 assert reply(env, "operations:status", assignment)["state"] == "completed"
             trace = b"".join(bodies)
             assert slow_request.is_set()
             assert b"operations.attempt" in trace and b"operations.activity" in trace
+            assert b"operations.capacity.adjustment" in trace
             assert b"elapsed_micros" in trace and b"Fixity" in trace
             assert b"do-not-export" not in trace and str(root).encode() not in trace
             assert url.encode() not in trace

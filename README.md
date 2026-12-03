@@ -47,7 +47,7 @@ Commands implemented so far:
 - `vault:audit-transactions` emits one JSON line per retained journal entry in a quiescent Vault or consistent snapshot.
 - `vault:release-custody <id>` verifies completion and releases redundant private copies.
 - `vault:request-inspection <object-urn> [--interactive]` admits a durable fixity inspection.
-- `operations:work [--once | --watch] [--limit <attempts>]` runs eligible work. `--watch` waits for more work and drains its active Attempt on SIGTERM or SIGINT.
+- `operations:work [--once | --watch] [--limit <attempts>]` runs eligible work and drains active Attempts on SIGTERM or SIGINT. Use `--watch --adaptive` or `--concurrency N` with a [shared host lock and resource policy](docs/operations-resources.md#deployment-and-authority) for concurrent execution.
 - `operations:status <assignment-uuid>` reads operational results.
 - `operations:retry <assignment-uuid>` resumes the same Assignment after its
   automatic retry allowance is exhausted.

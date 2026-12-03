@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import signal
 import tempfile
 
 from acceptance import PROJECT, application, await_state, child, cli, database, reply
@@ -99,6 +100,57 @@ def proof(workspace, deployment, url, sql):
             WHERE d.assignment_id='{waiting_id}'
         """) == "deferred,succeeded"
     print("Real cgroup membership, kernel fork rejection and deployment-wide admission/release: passed", flush=True)
+
+    # A separately supervised plugin's descendants survive this worker's death.
+    group_limits(deployment, 12, 512 * 1024**2, 100000)
+    lock = workspace / "host.lock"
+    lock.write_text(f"{deployment}\n")
+    env["STASHD_OPERATIONS_LOCK"] = str(lock)
+    Path(env["VAULT_ROOT"]).mkdir()
+    cli(env, "vault:init")
+    left_again = reply(env, "input:discover", left)["assignment_id"]
+    with child(env, "operations:work", "--adaptive", "--watch") as owner:
+        def plugin_started():
+            if owner.poll() is not None:
+                raise AssertionError(owner.communicate())
+            return int((limited / "pids.current").read_text()) == 6
+        await_state(plugin_started)
+        denied = cli(env, "operations:work", "--concurrency", "2", check=False)
+        assert denied.returncode and "already owned" in denied.stderr
+        with child(env, *other_probe[:-1], "capacity-survivor") as survivor:
+            try:
+                def descendants():
+                    pids = (other / "cgroup.procs").read_text().split()
+                    if len(pids) >= 4:
+                        return pids
+                survivors = await_state(descendants)
+                owner.kill()
+                assert owner.wait(timeout=5) == -signal.SIGKILL
+                await_state(lambda: (limited / "cgroup.procs").read_text().strip() == "")
+                sql(f"""
+                    UPDATE attempts SET lease_until=clock_timestamp()-interval '1 second'
+                    WHERE ended_at IS NULL AND demand_id IN (
+                        SELECT id FROM demands WHERE assignment_id='{left_again}'
+                    )
+                """)
+                refused = cli(env, "operations:work", "--adaptive", check=False)
+                assert refused.returncode and "physical plugin capacity" in refused.stderr
+                without_deployment = {key: value for key, value in env.items() if key != "STASHD_PLUGIN_CGROUP"}
+                wrong = cli(without_deployment, "operations:work", "--adaptive", check=False)
+                assert wrong.returncode and "must name the configured plugin cgroup" in wrong.stderr
+                assert survivor.poll() is None
+                assert set(survivors) <= set((other / "cgroup.procs").read_text().split())
+                assert sql(f"""
+                    SELECT count(*) FROM attempts t JOIN demands d ON d.id=t.demand_id
+                    WHERE d.assignment_id='{left_again}'
+                """) == "1"
+            finally:
+                survivor.send_signal(signal.SIGTERM)
+                survivor.communicate(timeout=5)
+    await_state(lambda: (deployment / "cgroup.events").read_text().startswith("populated 0"))
+    cli(env, "operations:cancel", left_again)
+    cli(env, "operations:work", "--adaptive")
+    print("Supervisor death: its plugin drained; real surviving plugin descendants blocked replacement after lease expiry", flush=True)
 
 
 if __name__ == "__main__":

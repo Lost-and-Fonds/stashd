@@ -36,6 +36,12 @@ $reply = function (mixed $value) use ($header, $call): void {
 
 switch ($call['method']) {
     case 'stashd:plugin/input-plugin.can-resolve':
+        if ($params['source']['reference'] === 'capacity-survivor') {
+            $descendant = pcntl_fork();
+            need($descendant >= 0);
+            sleep(45);
+            exit;
+        }
         $reply(true);
         exit;
     case 'stashd:plugin/input-plugin.resolve':
