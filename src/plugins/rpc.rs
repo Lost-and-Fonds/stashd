@@ -707,10 +707,20 @@ async fn exchange(
                 params,
             } => {
                 validate_invocation(protocol, &peer, invocation)?;
+                // These sequential calls can stream gigabytes. Their IDs only
+                // correlate the current reply; resource handles carry authority.
+                let streaming = matches!(&services, Services::Progressive(_))
+                    && matches!(
+                        capability.as_str(),
+                        "stashd:plugin/io-host.staged-writer.write"
+                            | "stashd:plugin/io-host.byte-stream.read"
+                            | "stashd:plugin/io-host.helper-process.next-event"
+                    );
                 if id.is_empty()
                     || id == request_id
-                    || callbacks.len() >= 16_384
-                    || !callbacks.insert(<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
+                    || !streaming
+                        && (callbacks.len() >= 16_384
+                            || !callbacks.insert(<[u8; 32]>::from(Sha256::digest(id.as_bytes()))))
                 {
                     return Err(Error::msg("Unexpected or excessive RPC capability call"));
                 }

@@ -373,7 +373,7 @@ def stream_trial(vault, revision, sql, mode, size):
         with log.open("w") as errors, child(pause, "operations:work", stderr=errors) as worker:
             await_state(lambda: worker.poll() is not None
                         or "\nState:\tT" in Path(f"/proc/{worker.pid}/status").read_text(), 150)
-            assert worker.poll() is None, log.read_text()[-6000:]
+            assert worker.poll() is None, (reply(env, "operations:status", assignment), log.read_text()[-6000:])
             charges = sorted(json.loads(path.read_bytes()) for path in
                              (vault.journal / "prepared").glob(".partial-*/allocation.json"))
             assert max(size, 65536) in charges, charges
@@ -404,7 +404,9 @@ def stream_trial(vault, revision, sql, mode, size):
             assert hashlib.file_digest(file, "sha512").hexdigest() == digest == component["sha512"]
         assert vault.submit("inspect", scope=scope)["accepted"] == 1
         assert not list((vault.journal / "prepared").iterdir())
-        received = sum(map(int, re.findall(r"Progressive acquisition progress progress=BytesReceived increase=(\d+)", log.read_text())))
+        received_progress = re.compile(r"Progressive acquisition progress progress=BytesReceived increase=(\d+)")
+        with log.open() as events:
+            received = sum(int(match[1]) for line in events if (match := received_progress.search(line)))
         assert received == size, (received, size)
         print(json.dumps({
             "mode": mode, "bytes": size, "clearance_seconds": round(elapsed, 3),
