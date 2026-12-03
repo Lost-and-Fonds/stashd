@@ -65,6 +65,7 @@ impl Statement {
 pub struct Insert<M> {
     columns: Vec<&'static str>,
     values: Vec<Selection>,
+    additional_rows: Vec<Vec<Selection>>,
     model: std::marker::PhantomData<M>,
 }
 
@@ -73,6 +74,7 @@ impl<M: Model> Insert<M> {
         Self {
             columns: Vec::new(),
             values: Vec::new(),
+            additional_rows: Vec::new(),
             model: std::marker::PhantomData,
         }
     }
@@ -101,12 +103,49 @@ impl<M: Model> Insert<M> {
         Ok(sql)
     }
 
-    pub fn returning(self, returning: impl IntoSelections) -> Result<Statement> {
+    /// Combine uniform rows into one statement, so conflict handling covers the whole batch.
+    pub fn batch(rows: impl IntoIterator<Item = Self>) -> Result<Option<Self>> {
+        let mut rows = rows.into_iter();
+        let Some(mut first) = rows.next() else {
+            return Ok(None);
+        };
+        for row in rows {
+            if row.columns != first.columns {
+                return Err(Error::msg("Batch insert rows must have the same columns"));
+            }
+            first.additional_rows.push(row.values);
+            first.additional_rows.extend(row.additional_rows);
+        }
+        Ok(Some(first))
+    }
+
+    fn write_values(self) -> Result<Sql> {
         let mut sql = Self::target(&self.columns)?;
         sql.push("values (");
         sql.projection(self.values)?;
+        for row in self.additional_rows {
+            if row.len() != self.columns.len() {
+                return Err(Error::msg("Batch insert rows must have the same columns"));
+            }
+            sql.push("), (");
+            sql.projection(row)?;
+        }
         sql.push(")");
-        finish(sql, returning)
+        Ok(sql)
+    }
+
+    pub fn statement(self) -> Result<Statement> {
+        Ok(Statement::write(self.write_values()?))
+    }
+
+    pub fn ignore_conflicts(self) -> Result<Statement> {
+        let mut sql = self.write_values()?;
+        sql.push(" on conflict do nothing");
+        Ok(Statement::write(sql))
+    }
+
+    pub fn returning(self, returning: impl IntoSelections) -> Result<Statement> {
+        finish(self.write_values()?, returning)
     }
 
     /// Insert a Laravel SELECT's rows and return a projection.
@@ -115,8 +154,21 @@ impl<M: Model> Insert<M> {
         source: &Builder<N>,
         returning: impl IntoSelections,
     ) -> Result<Statement> {
+        Self::from_query(columns, super::compile(source)?, returning)
+    }
+
+    /// Insert a read statement compiled by a PostgreSQL select extension.
+    pub fn from_query(
+        columns: &[&str],
+        source: Statement,
+        returning: impl IntoSelections,
+    ) -> Result<Statement> {
+        if source.writer {
+            return Err(Error::msg("INSERT source must be a read statement"));
+        }
         let mut sql = Self::target(columns)?;
-        sql.select(source)?;
+        sql.text.push_str(&source.sql.text);
+        sql.bindings = source.sql.bindings;
         finish(sql, returning)
     }
 
@@ -132,10 +184,8 @@ impl<M: Model> Insert<M> {
         if unique.is_empty() {
             return Err(Error::msg("Conflict target requires key columns"));
         }
-        let mut sql = Self::target(&self.columns)?;
-        sql.push("values (");
-        sql.projection(self.values)?;
-        sql.push(") on conflict (");
+        let mut sql = self.write_values()?;
+        sql.push(" on conflict (");
         names(&mut sql, unique);
         sql.push(")");
         if let Some(index) = index {
@@ -287,7 +337,7 @@ fn filter(sql: &mut Sql, condition: Option<Condition>) -> Result<()> {
     Ok(())
 }
 
-fn names(sql: &mut Sql, columns: &[&str]) {
+pub(super) fn names(sql: &mut Sql, columns: &[&str]) {
     for (index, column) in columns.iter().enumerate() {
         if index > 0 {
             sql.push(", ");
@@ -297,7 +347,10 @@ fn names(sql: &mut Sql, columns: &[&str]) {
 }
 
 fn finish(mut sql: Sql, returning: impl IntoSelections) -> Result<Statement> {
-    sql.push(" returning ");
-    sql.projection(returning)?;
+    let returning = returning.into_selections();
+    if !returning.is_empty() {
+        sql.push(" returning ");
+        sql.projection(returning)?;
+    }
     Ok(Statement::write(sql))
 }

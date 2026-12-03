@@ -17,7 +17,7 @@ struct Revisions {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL 18 database; use tests/persistence_acceptance.py"]
+#[ignore = "requires a disposable PostgreSQL database; use tests/persistence_acceptance.py"]
 async fn structured_clauses() -> laravel::Result<()> {
     let url = std::env::var("DATABASE_URL").expect("disposable PostgreSQL URL");
     laravel::Application::configure()
@@ -106,6 +106,43 @@ async fn structured_clauses() -> laravel::Result<()> {
             assert!(extracted.sql().contains(" ->> "));
             assert!(extracted.bindings().is_empty());
             assert_eq!(extracted.query()?.scalar::<String>().await?.as_deref(), Some(name));
+
+            db::transaction(async |tx| {
+                let lock = pg::share_row_exclusive(&["extension_items"])?;
+                assert_eq!(lock.sql(), "lock table \"extension_items\" in share row exclusive mode");
+                lock.on(tx)?.statement().await?;
+                assert_eq!(db::query!(tx,
+                    "select mode from pg_locks where pid = pg_backend_pid()
+                       and relation = 'extension_items'::regclass and mode = 'ShareRowExclusiveLock'"
+                ).scalar::<String>().await?.as_deref(), Some("ShareRowExclusiveLock"));
+
+                assert!(Insert::<Item>::batch([])?.is_none());
+                assert!(Insert::batch([insert(8), Insert::new().value(Item::name, "missing")]).is_err());
+                let batch = Insert::batch([insert(10), Insert::new().value(Item::name, "next").value(Item::revision, 11_i64)])?
+                    .unwrap().ignore_conflicts()?;
+                assert!(batch.sql().ends_with("values ($1, $2), ($3, $4) on conflict do nothing"));
+                assert!(matches!(batch.bindings(), [
+                    Value::Text(Some(first)), Value::BigInteger(Some(10)),
+                    Value::Text(Some(second)), Value::BigInteger(Some(11)),
+                ] if first == name && second == "next"));
+                assert_eq!(batch.on(tx)?.insert().await?.rows_affected(), 1);
+                let latest = Item::query().filter(Item::revision.ge(0_i64))
+                    .order_by(Item::name.asc()).order_by(Item::revision.desc())
+                    .project((Item::name, expr(true), Item::revision));
+                assert!(pg::distinct_on(&latest.clone().distinct(), [Item::name]).is_err());
+                let latest = pg::distinct_on(&latest, [Item::name])?;
+                let copy = Insert::<Item>::from_query(&["name", "finished", "revision"], latest, [Item::revision])?;
+                assert!(copy.sql().contains("select distinct on (\"extension_items\".\"name\")"));
+                assert!(matches!(copy.bindings(), [Value::Boolean(Some(true)), Value::BigInteger(Some(0))]));
+                assert_eq!(copy.on(tx)?.select_as::<i64>().await?, [3, 11]);
+
+                let timestamp = pg::call(pg::Function::Named("to_timestamp"), [
+                    pg::cast(pg::text_literal("0.123001")?, pg::Cast::Double)?,
+                ])?;
+                let milliseconds = pg::select([pg::epoch_milliseconds_ceil(timestamp)?])?;
+                assert_eq!(milliseconds.on(tx)?.scalar::<i64>().await?, Some(124));
+                Ok(())
+            }).await?;
             Ok(())
         })
         .await

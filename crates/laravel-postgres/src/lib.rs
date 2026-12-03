@@ -153,6 +153,40 @@ pub fn compile<M>(builder: &Builder<M>) -> Result<Statement> {
     Ok(Statement::read(sql))
 }
 
+/// Serialize writes to these tables, preserving the caller's lock order.
+pub fn share_row_exclusive(tables: &[&str]) -> Result<Statement> {
+    check(db::default_connection()?.driver())?;
+    if tables.is_empty() {
+        return Err(Error::msg("Table lock requires at least one relation"));
+    }
+    let mut sql = Sql::default();
+    sql.push("lock table ");
+    statement::names(&mut sql, tables);
+    sql.push(" in share row exclusive mode");
+    Ok(Statement::write(sql))
+}
+
+/// Keep the first row of each group in the native query's order.
+pub fn distinct_on<M>(
+    query: &Builder<M>,
+    keys: impl IntoIterator<Item = impl IntoExpr>,
+) -> Result<Statement> {
+    check(db::default_connection()?.driver())?;
+    let keys: Vec<Selection> = keys.into_iter().map(|key| key.into_expr().into()).collect();
+    if keys.is_empty() {
+        return Err(Error::msg("DISTINCT ON requires at least one expression"));
+    }
+    let mut sql = Sql::default();
+    sql.push("select distinct on (");
+    sql.projection(keys)?;
+    sql.push(") ");
+    sql.append(query.to_sql()?, |text| {
+        text.strip_prefix("select ")
+            .filter(|body| !body.starts_with("distinct "))
+    })?;
+    Ok(Statement::read(sql))
+}
+
 /// Waiting policy for a relation-specific `NO KEY UPDATE` lock.
 #[derive(Clone, Copy)]
 pub enum Wait {
@@ -250,6 +284,15 @@ pub fn second() -> Expr {
     db::raw!("interval '1 second'").into()
 }
 
+/// Convert a binding-free timestamp expression to Unix milliseconds, rounded up.
+pub fn epoch_milliseconds_ceil(timestamp: impl IntoExpr) -> Result<Expr> {
+    let mut sql = Sql::default();
+    sql.push("ceil(extract(epoch from ");
+    sql.expression(timestamp)?;
+    sql.push(") * 1000)::bigint");
+    Ok(raw_unbound(sql)?.into())
+}
+
 /// A database sequence value. The sequence name is a bound value, not SQL.
 pub fn next_value(sequence: &str) -> Expr {
     db::raw!("nextval({sequence}::text::regclass)").into()
@@ -316,10 +359,19 @@ pub fn text_literal(value: &str) -> Result<Expr> {
 
 /// Extract a JSON object field as text from a binding-free expression.
 pub fn json_field(value: impl IntoExpr, field: &str) -> Result<Expr> {
+    json_extract(value, field, " ->> ")
+}
+
+/// Extract a JSON object field without converting the result to text.
+pub fn json_value(value: impl IntoExpr, field: &str) -> Result<Expr> {
+    json_extract(value, field, " -> ")
+}
+
+fn json_extract(value: impl IntoExpr, field: &str, operator: &str) -> Result<Expr> {
     let mut sql = Sql::default();
     sql.push("(");
     sql.expression(value)?;
-    sql.push(" ->> ");
+    sql.push(operator);
     sql.expression(text_literal(field)?)?;
     sql.push(")");
     Ok(raw_unbound(sql)?.into())
