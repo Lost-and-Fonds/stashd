@@ -266,6 +266,26 @@ present. Reproducible runs use `--jobs 48 --mib 24 --copies 120 --warmup 32
 repeated independent inspections of the bounded fixture, not uncached
 storage benchmarks.
 
+| Shared host, sustained fixity | First 32 s (completions/s) | Next 12 s (completions/s) | Worker high-water RSS, summed (MiB) |
+| --- | ---: | ---: | ---: |
+| 1 independent process | 17.7 | 23.1 | 32.9 |
+| 2 independent processes | 23.0 | 33.3 | 64.6 |
+| 4 independent processes | 29.8 | 66.6 | 127.8 |
+| Fixed Tokio, target 1 | 17.4 | 22.8 | 33.3 |
+| Fixed Tokio, target 2 | 36.7 | 49.0 | 34.2 |
+| Fixed Tokio, target 4 | 56.7 | 70.7 | 34.5 |
+| Adaptive Tokio, ceiling 4 | 43.3 | 73.3 | 34.3 |
+
+One release-build sweep, PostgreSQL 19.0, 5,641 queued inspections across
+48 distinct 24 MiB OCFL assets. The same local safety ceiling of four was
+used in both supervised modes for this comparison. Adaptive reached four
+before the late window and stayed there while backlog remained. Its startup
+window trailed fixed Tokio at four; the late rates were comparable. The one
+interactive inspection took 211 ms in adaptive mode versus 150 ms at fixed
+Tokio four, so this run does not establish a latency win. Rates can vary
+with cache and other host load, and a single sweep cannot establish a
+performance ranking.
+
 Long acquisition comparison uses `tests/plugin_capacity_acceptance.py
 --binary target/debug/stashd-core --paced MODE` in the delegated service
 described in [storage requirements](storage.md), one service per mode
