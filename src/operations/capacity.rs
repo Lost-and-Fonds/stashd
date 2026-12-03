@@ -59,12 +59,7 @@ impl Policy {
         self.maximum
     }
 
-    pub(super) fn budget(
-        &self,
-        resources: &Resources,
-        database: u32,
-        reserved_memory: u64,
-    ) -> Bundle {
+    pub(super) fn budget(&self, resources: &Resources, database: u32) -> Bundle {
         let group = resources.cgroup.as_ref();
         let cpu = resources
             .affinity_millicores
@@ -82,18 +77,28 @@ impl Policy {
                 .unwrap_or(memory),
         );
         let headroom = self.memory_headroom * MIB;
-        let observed = memory_available(resources)
-            .map(|available| reserved_memory.saturating_add(available.saturating_sub(headroom)));
         Bundle {
             cpu_millicores: (cpu * (100 - self.cpu_headroom) / 100).max(u64::from(cpu > 0)),
-            memory_bytes: memory
-                .saturating_sub(headroom)
-                .min(observed.unwrap_or(memory)),
+            memory_bytes: memory.saturating_sub(headroom),
             io: self.maximum,
             network: self.maximum,
             database: database - 2,
             external: self.maximum,
         }
+    }
+
+    pub(super) fn observed_budget(
+        &self,
+        mut budget: Bundle,
+        resources: &Resources,
+        reserved: u64,
+    ) -> Bundle {
+        if let Some(available) = memory_available(resources) {
+            budget.memory_bytes = budget
+                .memory_bytes
+                .min(reserved.saturating_add(available.saturating_sub(self.memory_headroom * MIB)));
+        }
+        budget
     }
 
     pub(super) fn stop(&self, resources: &Resources) -> Option<CapacityReason> {
@@ -183,6 +188,9 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    pub(super) fn single_constraint(self, workload: Workload) -> Option<CapacityReason> {
+        Self::for_work(workload, self).exceeds(self)
+    }
     pub(super) fn pair_constraint(
         self,
         current: Workload,
@@ -202,7 +210,8 @@ impl Bundle {
             ExternalDiscovery => (500, 128, 1, 1, 2, 1),
             ExternalAcquisition => (750, 192, 2, 1, 2, 1),
             Broadcast => (500, 128, 2, 0, 1, 0),
-            CustodyProof | Other => (1000, 128, 1, 0, 1, 0),
+            CustodyProof => (1000, 128, 1, 0, 1, 0),
+            Other => (1, 0, 0, 0, 1, 0),
         };
         Self {
             // A throttled CPU can still run one task; these are admission weights.
@@ -259,6 +268,8 @@ pub enum CapacityReason {
     Io,
     External,
     ExternalReconciliation,
+    ComplementaryAdmission,
+    PriorityDrain,
     CpuPressure,
     MemoryPressure,
     IoPressure,
@@ -266,12 +277,13 @@ pub enum CapacityReason {
     MissingTelemetry,
     ControlLatency,
     ThroughputTrial,
+    AcquisitionProgressTrial,
     ThroughputRegressed,
     ThroughputImproved,
     Draining,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CapacityStatus {
     pub target: u32,
     pub active: u32,
@@ -280,6 +292,7 @@ pub struct CapacityStatus {
     pub plugin_containment: bool,
     pub reason: CapacityReason,
     pub latest_adjustment: Option<CapacityAdjustment>,
+    pub excluded_workloads: std::collections::BTreeMap<Workload, CapacityReason>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -295,12 +308,36 @@ struct Reservations {
     active: u32,
     used: Bundle,
     quarantined: bool,
+    excluded: std::collections::BTreeMap<Workload, CapacityReason>,
 }
 
 #[derive(Default)]
 pub(super) struct Pool(Arc<Mutex<Reservations>>);
 
 impl Pool {
+    pub(super) fn exclude(&self, excluded: std::collections::BTreeMap<Workload, CapacityReason>) {
+        let mut state = self.0.lock().expect("capacity reservation mutex poisoned");
+        if state.excluded != excluded {
+            state.excluded = excluded;
+            if !state.excluded.is_empty() {
+                tracing::info!(workloads = ?state.excluded, "Operations workloads cannot fit the configured envelope");
+            }
+        }
+    }
+    pub(super) fn fitting_jobs(&self, budget: Bundle) -> Vec<super::models::JobType> {
+        let state = self.0.lock().expect("capacity reservation mutex poisoned");
+        Workload::ORDINARY
+            .into_iter()
+            .filter(|(workload, _)| {
+                state
+                    .used
+                    .combine(Bundle::for_work(*workload, budget), true)
+                    .exceeds(budget)
+                    .is_none()
+            })
+            .map(|(_, job)| super::models::JobType(job.into()))
+            .collect()
+    }
     pub(super) fn quarantined(&self) -> bool {
         self.0
             .lock()
@@ -359,6 +396,7 @@ impl Pool {
             plugin_containment,
             reason,
             latest_adjustment: None,
+            excluded_workloads: state.excluded.clone(),
         }
     }
 }

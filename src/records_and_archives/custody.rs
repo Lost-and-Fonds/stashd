@@ -171,7 +171,7 @@ impl Preparation {
 pub(crate) struct Prepared {
     pub id: PreparationId,
     request: Preparation,
-    evidence: Evidence,
+    pub(crate) evidence: Evidence,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

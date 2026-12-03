@@ -8,12 +8,16 @@ use tokio::task::JoinSet;
 
 use super::capacity::{Bundle, CapacityReason as Reason, Policy, Pool};
 use super::execution::{Claim, ClaimLane, claim_reserved, next_workload};
-use super::telemetry::{self, Activity, Disposition, ResourceSampler, Resources, Workload};
+use super::models::JobType;
+use super::telemetry::{
+    self, AcquisitionPhase, Activity, Disposition, ResourceSampler, Resources, Workload,
+};
 use super::{ATTEMPT_LEASE, AssignmentId, Attempt, WorkerId};
 use crate::plugins::{CapacityBusy, CapacityConfig};
 
 const WINDOW: Duration = Duration::from_secs(2);
 const IDLE_POLL: Duration = Duration::from_millis(250);
+const MAX_BYPASSES: u8 = 3;
 
 pub(crate) struct Settings {
     pub worker: WorkerId,
@@ -40,12 +44,6 @@ where
     let database = db::default_connection()?.configuration().max_connections;
     policy.validate(settings.fixed, database)?;
     let external = plugins.configured();
-    if external && database < 4 {
-        return Err(Error::msg(
-            "Supervised plugin execution requires at least four DB connections",
-        ));
-    }
-    let lane = ClaimLane::Ordinary { external };
     let pool = Pool::default();
     while !stopping.load(Ordering::Relaxed) {
         let plugins = plugins.clone();
@@ -80,6 +78,8 @@ where
     let mut inhibit = Some(Reason::Starting);
     let mut reason = Reason::Starting;
     let mut held_turn = None;
+    let mut bypasses = 0;
+    let mut excluded = Vec::new();
     let mut reached_target = false;
     let mut progress = Progress::new();
 
@@ -136,16 +136,63 @@ where
                     continue;
                 }
             }
-            budget = policy.budget(&resources, database, pool.reserved_memory());
+            let ceiling = policy.budget(&resources, database);
+            let mut constraints = std::collections::BTreeMap::new();
+            excluded.clear();
+            for (workload, job) in Workload::ORDINARY {
+                let missing_containment = !external
+                    && matches!(
+                        workload,
+                        Workload::ExternalDiscovery | Workload::ExternalAcquisition
+                    );
+                if let Some(reason) = missing_containment
+                    .then_some(Reason::External)
+                    .or_else(|| ceiling.single_constraint(workload))
+                {
+                    constraints.insert(workload, reason);
+                    excluded.push(JobType(job.into()));
+                }
+            }
+            pool.exclude(constraints);
+            let lane = ClaimLane::Ordinary(&excluded);
+            budget = policy.observed_budget(ceiling, &resources, pool.reserved_memory());
             inhibit = policy.stop(&resources);
-            let rate = progress.window();
+            let rate = progress.window(governor.trial.as_ref().map(|trial| trial.before));
             if settings.fixed.is_none() {
                 let limit = Duration::from_millis(policy.responsiveness_ms);
                 let probe = if reached_target || governor.target > 1 {
                     Some(
                         telemetry::measure(
                             Activity::SchedulingProbe,
-                            async { tokio::time::timeout(limit, next_workload(lane)).await? },
+                            async {
+                                tokio::time::timeout(limit, async {
+                                    let waiting = next_workload(lane, None).await?;
+                                    if let Some((current, preferred)) = rate.zip(waiting)
+                                        && governor.target == 1
+                                        && budget
+                                            .pair_constraint(current.workload, preferred)
+                                            .is_some()
+                                    {
+                                        let fitting = Workload::ORDINARY
+                                            .into_iter()
+                                            .filter(|(work, _)| {
+                                                budget
+                                                    .pair_constraint(current.workload, *work)
+                                                    .is_none()
+                                            })
+                                            .map(|(_, job)| JobType(job.into()))
+                                            .collect::<Vec<_>>();
+                                        if !fitting.is_empty()
+                                            && let Some(other) =
+                                                next_workload(lane, Some(&fitting)).await?
+                                        {
+                                            return Ok(Some(other));
+                                        }
+                                    }
+                                    Ok(waiting)
+                                })
+                                .await?
+                            },
                             |result| match result {
                                 Ok(Some(_)) => Disposition::Accepted,
                                 Ok(None) => Disposition::NoWork,
@@ -210,13 +257,28 @@ where
             && Instant::now() >= next_claim
             && tasks.len() < governor.target as usize
         {
-            let claim = claim_reserved(settings.worker, ATTEMPT_LEASE, lane, held_turn, |job| {
-                pool.reserve(Workload::for_job(job), budget, governor.target)
-            })
+            let claim = claim_reserved(
+                settings.worker,
+                ATTEMPT_LEASE,
+                ClaimLane::Ordinary(&excluded),
+                held_turn,
+                || {
+                    if bypasses < MAX_BYPASSES {
+                        pool.fitting_jobs(budget)
+                    } else {
+                        Vec::new()
+                    }
+                },
+                |job| pool.reserve(Workload::for_job(job), budget, governor.target),
+            )
             .await;
             match claim {
-                Ok(Claim::Leased(attempt, permit)) => {
-                    held_turn = None;
+                Ok(Claim::Leased(attempt, permit, bypass)) => {
+                    held_turn = bypass;
+                    bypasses = if bypass.is_some() { bypasses + 1 } else { 0 };
+                    if bypass.is_some() {
+                        reason = Reason::ComplementaryAdmission;
+                    }
                     launched += 1;
                     let assignment = attempt.assignment();
                     let work = execute(attempt);
@@ -231,6 +293,7 @@ where
                 }
                 Ok(Claim::Empty) => {
                     held_turn = None;
+                    bypasses = 0;
                     if tasks.is_empty() && !settings.watch {
                         return Ok(());
                     }
@@ -246,7 +309,11 @@ where
                             "Next Operations Attempt exceeds capacity: {blocked:?}"
                         )));
                     }
-                    reason = blocked;
+                    reason = if bypasses >= MAX_BYPASSES {
+                        Reason::PriorityDrain
+                    } else {
+                        blocked
+                    };
                 }
                 Err(failure) => {
                     error = Some(failure);
@@ -295,28 +362,45 @@ async fn sample(
 #[derive(Clone, Copy)]
 struct Rate {
     workload: Workload,
-    successes_per_second: f64,
+    phase: Option<AcquisitionPhase>,
+    per_second: f64,
+}
+
+impl Rate {
+    fn comparable(self, other: Self) -> bool {
+        self.workload == other.workload && self.phase == other.phase
+    }
 }
 
 struct Progress {
     at: Instant,
     totals: std::collections::BTreeMap<Workload, telemetry::WorkloadTotals>,
+    bytes: std::collections::BTreeMap<AcquisitionPhase, u64>,
 }
 
 impl Progress {
     fn new() -> Self {
+        let snapshot = telemetry::snapshot();
         Self {
             at: Instant::now(),
-            totals: telemetry::snapshot().workloads,
+            totals: snapshot.workloads,
+            bytes: snapshot.acquisition_bytes,
         }
     }
 
-    fn window(&mut self) -> Option<Rate> {
+    fn window(&mut self, comparing: Option<Rate>) -> Option<Rate> {
         let previous = std::mem::replace(self, Self::new());
         let seconds = self.at.duration_since(previous.at).as_secs_f64();
+        if seconds == 0.0 {
+            return None;
+        }
+        // Never compare units across phases; prefer successes over provisional bytes.
         let best = self
             .totals
             .iter()
+            .filter(|(work, _)| {
+                comparing.is_none_or(|rate| rate.phase.is_none() && rate.workload == **work)
+            })
             .map(|(&workload, totals)| {
                 (
                     totals.succeeded
@@ -327,11 +411,27 @@ impl Progress {
                     workload,
                 )
             })
-            .max()?;
-        (seconds > 0.0 && best.0 > 0).then(|| Rate {
-            workload: best.1,
-            successes_per_second: best.0 as f64 / seconds,
-        })
+            .max();
+        if let Some((count, workload)) = best.filter(|(count, _)| *count > 0) {
+            return Some(Rate {
+                workload,
+                phase: None,
+                per_second: count as f64 / seconds,
+            });
+        }
+        let mut advancing = self.bytes.iter().filter_map(|(&phase, &total)| {
+            if comparing.is_some_and(|rate| rate.phase != Some(phase)) {
+                return None;
+            }
+            let bytes = total - previous.bytes.get(&phase).copied().unwrap_or(0);
+            (bytes > 0).then_some(Rate {
+                workload: phase.workload(),
+                phase: Some(phase),
+                per_second: bytes as f64 / seconds,
+            })
+        });
+        let rate = advancing.next()?;
+        advancing.next().is_none().then_some(rate)
     }
 }
 
@@ -339,6 +439,7 @@ struct Governor {
     target: u32,
     maximum: u32,
     healthy: u8,
+    baseline: Option<Rate>,
     unhealthy: u8,
     idle: u8,
     cooldown: u8,
@@ -357,6 +458,7 @@ impl Governor {
             target: fixed.unwrap_or(1),
             maximum,
             healthy: 0,
+            baseline: None,
             unhealthy: 0,
             idle: 0,
             cooldown: 0,
@@ -399,19 +501,19 @@ impl Governor {
         if let Some(trial) = &mut self.trial {
             trial.windows += 1;
             if let Some(after) =
-                rate.filter(|after| ready && full && after.workload == trial.before.workload)
+                rate.filter(|after| ready && full && after.comparable(trial.before))
             {
                 if let Some(first) = trial.first {
-                    let required = trial.before.successes_per_second * 1.05;
+                    let required = trial.before.per_second * 1.05;
                     self.trial = None;
-                    if (first + after.successes_per_second) / 2.0 < required {
+                    if (first + after.per_second) / 2.0 < required {
                         self.target -= 1;
                         self.cooldown = 3;
                         return Reason::ThroughputRegressed;
                     }
                     return Reason::ThroughputImproved;
                 }
-                trial.first = Some(after.successes_per_second);
+                trial.first = Some(after.per_second);
             } else if (!full && ready) || trial.windows >= 4 {
                 self.trial = None;
                 self.target -= 1;
@@ -429,6 +531,10 @@ impl Governor {
             };
         }
         if let Some(before) = rate.filter(|_| self.target < self.maximum) {
+            if self.baseline.is_none_or(|prior| !before.comparable(prior)) {
+                self.healthy = 0;
+            }
+            self.baseline = Some(before);
             self.healthy += 1;
             if self.healthy >= 2 {
                 self.target += 1;
@@ -438,7 +544,11 @@ impl Governor {
                     first: None,
                     windows: 0,
                 });
-                return Reason::ThroughputTrial;
+                return if before.phase.is_some() {
+                    Reason::AcquisitionProgressTrial
+                } else {
+                    Reason::ThroughputTrial
+                };
             }
         } else {
             self.healthy = 0;
@@ -454,8 +564,39 @@ mod tests {
     fn fixity(successes_per_second: f64) -> Option<Rate> {
         Some(Rate {
             workload: Workload::Fixity,
-            successes_per_second,
+            phase: None,
+            per_second: successes_per_second,
         })
+    }
+
+    #[test]
+    fn acquisition_trials_never_compare_staging_with_preparation_or_completions() {
+        let mut governor = Governor::new(None, 4);
+        let staging = Rate {
+            workload: Workload::ExternalAcquisition,
+            phase: Some(AcquisitionPhase::ExternalStaging),
+            per_second: 1024.0,
+        };
+        let prepared = Rate {
+            phase: Some(AcquisitionPhase::ExternalPreparation),
+            per_second: 8000.0,
+            ..staging
+        };
+        let completed = Rate {
+            phase: None,
+            per_second: 3.0,
+            ..staging
+        };
+        governor.observe(true, false, true, None, true, Some(staging));
+        assert_eq!(
+            governor.observe(true, false, true, None, true, Some(staging)),
+            Reason::AcquisitionProgressTrial
+        );
+        assert_eq!(governor.target, 2);
+        for wrong in [prepared, completed, prepared, completed] {
+            governor.observe(true, false, true, None, true, Some(wrong));
+        }
+        assert_eq!(governor.target, 1);
     }
 
     #[test]

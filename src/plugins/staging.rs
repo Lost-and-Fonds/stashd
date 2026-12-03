@@ -160,6 +160,10 @@ impl Staging {
                     opened.size += size;
                     *writer = Some(opened);
                     self.written += size;
+                    crate::operations::telemetry::acquisition_bytes(
+                        crate::operations::telemetry::AcquisitionPhase::ExternalStaging,
+                        size,
+                    );
                     json!({"ok":null})
                 }
             }

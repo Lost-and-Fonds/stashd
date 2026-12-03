@@ -31,18 +31,29 @@ pub enum Workload {
 }
 
 impl Workload {
+    pub(super) const ORDINARY: [(Self, &'static str); 6] = [
+        (Self::FilesystemDiscovery, crate::integration::DISCOVERY),
+        (
+            Self::ExternalDiscovery,
+            crate::integration::EXTERNAL_DISCOVERY,
+        ),
+        (Self::FilesystemAcquisition, crate::integration::ACQUISITION),
+        (
+            Self::ExternalAcquisition,
+            crate::integration::EXTERNAL_ACQUISITION,
+        ),
+        (Self::Fixity, crate::console::VERIFY_OBJECT),
+        (Self::Broadcast, crate::integration::BROADCAST),
+    ];
+
     pub(crate) fn for_job(job: &str) -> Self {
-        use crate::integration;
-        match job {
-            integration::DISCOVERY => Self::FilesystemDiscovery,
-            integration::EXTERNAL_DISCOVERY => Self::ExternalDiscovery,
-            integration::ACQUISITION => Self::FilesystemAcquisition,
-            integration::EXTERNAL_ACQUISITION => Self::ExternalAcquisition,
-            crate::console::VERIFY_OBJECT => Self::Fixity,
-            integration::BROADCAST => Self::Broadcast,
-            super::custody::JOB => Self::CustodyProof,
-            _ => Self::Other,
+        if job == super::custody::JOB {
+            return Self::CustodyProof;
         }
+        Self::ORDINARY
+            .into_iter()
+            .find(|(_, name)| *name == job)
+            .map_or(Self::Other, |(workload, _)| workload)
     }
 }
 
@@ -101,6 +112,23 @@ pub struct WorkloadTotals {
     pub last: Option<Timing>,
 }
 
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcquisitionPhase {
+    ExternalStaging,
+    FilesystemPreparation,
+    ExternalPreparation,
+}
+
+impl AcquisitionPhase {
+    pub(super) fn workload(self) -> Workload {
+        match self {
+            Self::FilesystemPreparation => Workload::FilesystemAcquisition,
+            Self::ExternalStaging | Self::ExternalPreparation => Workload::ExternalAcquisition,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveSnapshot {
     pub observed_at: jiff::Timestamp,
@@ -108,6 +136,7 @@ pub struct LiveSnapshot {
     pub workloads: BTreeMap<Workload, WorkloadTotals>,
     /// Most recent completed measurement of each activity; absent until observed.
     pub activities: BTreeMap<Activity, Timing>,
+    pub acquisition_bytes: BTreeMap<AcquisitionPhase, u64>,
     pub capacity: Option<CapacityStatus>,
 }
 
@@ -126,6 +155,7 @@ static LOCAL: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::defaul
 struct State {
     workloads: BTreeMap<Workload, WorkloadTotals>,
     activities: BTreeMap<Activity, Timing>,
+    acquisition_bytes: BTreeMap<AcquisitionPhase, u64>,
     history: VecDeque<Arc<ResourceSample>>,
     last_sample_at: Option<Instant>,
     capacity: Option<CapacityStatus>,
@@ -143,7 +173,8 @@ impl State {
             observed_at: jiff::Timestamp::now(),
             workloads: self.workloads.clone(),
             activities: self.activities.clone(),
-            capacity: self.capacity,
+            acquisition_bytes: self.acquisition_bytes.clone(),
+            capacity: self.capacity.clone(),
         }
     }
 
@@ -187,6 +218,13 @@ pub fn snapshot() -> LiveSnapshot {
     local().snapshot()
 }
 
+pub(crate) fn acquisition_bytes(phase: AcquisitionPhase, bytes: u64) {
+    if bytes != 0 {
+        let mut state = local();
+        let count = state.acquisition_bytes.entry(phase).or_default();
+        *count = count.saturating_add(bytes);
+    }
+}
 /// Publish a local observation after sampling. The exporter and reader do not drive sampling.
 pub fn record_resources(resources: Resources) -> Arc<ResourceSample> {
     local().record(resources)
@@ -200,7 +238,7 @@ pub fn history() -> Vec<Arc<ResourceSample>> {
 pub(super) fn capacity(mut status: CapacityStatus) {
     let changed = {
         let mut state = local();
-        let previous = state.capacity;
+        let previous = state.capacity.as_ref();
         let changed = previous.is_none_or(|prior| prior.target != status.target);
         status.latest_adjustment = if changed {
             Some(CapacityAdjustment {
@@ -212,7 +250,7 @@ pub(super) fn capacity(mut status: CapacityStatus) {
         } else {
             previous.and_then(|prior| prior.latest_adjustment)
         };
-        state.capacity = Some(status);
+        state.capacity = Some(status.clone());
         changed
     };
     if changed {
