@@ -3,17 +3,63 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use laravel::db::{self, AnyTransaction, query};
+use laravel::db::{self, AnyTransaction};
+use laravel::model::model;
 use laravel::{Error, Result, task};
+use laravel_postgres::{self as pg, Insert};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
-use super::{Pin, Vault, Version, confined_open, directory_names, is_urn, object_path, read_small};
+use crate::identifiers::uuid_ids;
+use crate::operations::models::Document;
+
+use super::{
+    AssetObjectId, ItemObjectId, Pin, Vault, VaultId, Version, confined_open, directory_names,
+    is_urn, object_path, read_small,
+};
+
+uuid_ids!(ArchiveItemId, ArchivePinId, ArchiveIncidentId);
+
+#[model(table = "archive_items")]
+struct ArchiveItem {
+    #[key]
+    model_id: ArchiveItemId,
+    vault_id: VaultId,
+    object_id: ItemObjectId,
+    version: Version,
+    uri: String,
+    metadata: Document,
+}
+
+#[model(table = "archive_pins")]
+struct ArchivePin {
+    #[key]
+    model_id: ArchivePinId,
+    // The owner is referenced by the Vault, Item and version together.
+    vault_id: VaultId,
+    item_id: ItemObjectId,
+    item_version: Version,
+    asset_id: AssetObjectId,
+    asset_version: Version,
+}
+
+#[model(table = "archive_incidents")]
+struct ArchiveIncident {
+    #[key]
+    model_id: ArchiveIncidentId,
+    vault_id: VaultId,
+    path: String,
+    object_id: Option<ItemObjectId>,
+    item_version: Option<Version>,
+    dependency_id: Option<AssetObjectId>,
+    dependency_version: Option<Version>,
+    reason: String,
+}
 
 #[derive(Serialize)]
 pub struct Report {
-    vault_id: String,
+    vault_id: VaultId,
     items: u64,
     incidents: u64,
 }
@@ -68,13 +114,12 @@ pub async fn rebuild_projection(root: PathBuf) -> Result<Report> {
         Ok(())
     });
     let published = db::transaction(async |tx| {
-        query!(
-            tx,
-            "DELETE FROM archive_incidents WHERE vault_id = {vault_id}"
-        )
-        .delete()
-        .await?;
-        query!(tx, "DELETE FROM archive_items WHERE vault_id = {vault_id}")
+        ArchiveIncident::query()
+            .filter(ArchiveIncident::vault_id.eq(vault_id))
+            .delete()
+            .await?;
+        ArchiveItem::query()
+            .filter(ArchiveItem::vault_id.eq(vault_id))
             .delete()
             .await?;
         while let Some(entry) = receive.recv().await {
@@ -90,33 +135,64 @@ pub async fn rebuild_projection(root: PathBuf) -> Result<Report> {
     Ok(report)
 }
 
-async fn write_projection(tx: &mut AnyTransaction<'_>, vault_id: &str, entry: Entry) -> Result<()> {
+async fn write_projection(
+    tx: &mut AnyTransaction<'_>,
+    vault_id: &VaultId,
+    entry: Entry,
+) -> Result<()> {
     match entry {
         Entry::Item(item) => {
-            let version = item.version.to_string();
-            let metadata = item.metadata.get();
-            let pins = serde_json::to_string(&item.pins)?;
-            query!(tx,
-                "INSERT INTO archive_items (vault_id, object_id, version, uri, metadata)
-                 VALUES ({vault_id}, {item.object_id}, {version}, {item.uri}, {metadata}::text::json)"
-            ).insert().await?;
-            query!(tx,
-                "INSERT INTO archive_pins (vault_id, item_id, item_version, asset_id, asset_version)
-                 SELECT {vault_id}, {item.object_id}, {version}, p.object_id, p.version
-                 FROM json_to_recordset({pins}::text::json) AS p(object_id text, version text)"
-            )
-            .insert()
-            .await?;
+            let object_id = ItemObjectId(item.object_id);
+            Insert::new()
+                .value(ArchiveItem::vault_id, vault_id)
+                .value(ArchiveItem::object_id, &object_id)
+                .value(ArchiveItem::version, item.version)
+                .value(ArchiveItem::uri, item.uri)
+                .expression(
+                    ArchiveItem::metadata,
+                    pg::json_text(Some(item.metadata.get())),
+                )
+                .statement()?
+                .on(tx)?
+                .insert()
+                .await?;
+            // Keep large histories below PostgreSQL's parameter limit.
+            for pins in item.pins.chunks(1000) {
+                let rows = pins.iter().map(|pin| {
+                    Insert::new()
+                        .value(ArchivePin::vault_id, vault_id)
+                        .value(ArchivePin::item_id, &object_id)
+                        .value(ArchivePin::item_version, item.version)
+                        .value(ArchivePin::asset_id, AssetObjectId(pin.object_id.clone()))
+                        .value(ArchivePin::asset_version, pin.version)
+                });
+                if let Some(batch) = Insert::batch(rows)? {
+                    batch.statement()?.on(tx)?.insert().await?;
+                }
+            }
         }
         Entry::Incident(incident) => {
-            let version = incident.item_version.map(|version| version.to_string());
-            let dependency = incident
-                .dependency_version
-                .map(|version| version.to_string());
-            query!(tx,
-                "INSERT INTO archive_incidents (vault_id, path, object_id, item_version, dependency_id, dependency_version, reason)
-                 VALUES ({vault_id}, {incident.path}, {incident.object_id}, {version}, {incident.dependency_id}, {dependency}, {incident.reason})"
-            ).insert().await?;
+            Insert::new()
+                .value(ArchiveIncident::vault_id, vault_id)
+                .value(ArchiveIncident::path, incident.path)
+                .value(
+                    ArchiveIncident::object_id,
+                    incident.object_id.map(ItemObjectId),
+                )
+                .value(ArchiveIncident::item_version, incident.item_version)
+                .value(
+                    ArchiveIncident::dependency_id,
+                    incident.dependency_id.map(AssetObjectId),
+                )
+                .value(
+                    ArchiveIncident::dependency_version,
+                    incident.dependency_version,
+                )
+                .value(ArchiveIncident::reason, incident.reason)
+                .statement()?
+                .on(tx)?
+                .insert()
+                .await?;
         }
     }
     Ok(())
@@ -216,7 +292,7 @@ pub(super) fn insert_source_claim(
 
 fn scan(vault: &Vault) -> Result<(Report, File)> {
     let mut report = Report {
-        vault_id: vault.identity().urn().into(),
+        vault_id: VaultId(vault.identity().urn().into()),
         items: 0,
         incidents: 0,
     };

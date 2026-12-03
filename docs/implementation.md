@@ -5,7 +5,7 @@
 Build Stashd Core as a native Rust and Laravel Rust application. The current
 Core is the behavioural reference. Preserve the departmental responsibilities,
 terms and invariants, and the independently specified acceptance outcomes.
-Keep PostgreSQL 18 as operational authority and OCFL Vaults as preservation
+Keep PostgreSQL as operational authority (development and CI use 19.0) and OCFL Vaults as preservation
 authority. A lost or corrupt projection cannot authorize archival changes or
 invalidate previously preserved evidence. No production dependencies on sibling
 workspaces, PHP Core, or private checkouts. The Plugin API, its WIT, manifests,

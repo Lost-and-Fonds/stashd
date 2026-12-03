@@ -51,6 +51,30 @@ impl FromStr for Version {
     }
 }
 
+impl laravel::db::Decode for Version {
+    fn decode(row: &laravel::db::AnyRow, index: usize) -> Result<Self> {
+        String::decode(row, index)?.parse()
+    }
+}
+
+impl From<Version> for laravel::db::Value<'_> {
+    fn from(version: Version) -> Self {
+        version.to_string().into()
+    }
+}
+
+impl From<&Version> for laravel::db::Value<'_> {
+    fn from(version: &Version) -> Self {
+        (*version).into()
+    }
+}
+
+impl laravel::db::Nullable for Version {
+    fn null() -> laravel::db::Value<'static> {
+        None::<String>.into()
+    }
+}
+
 impl Version {
     pub(crate) fn number(self) -> u32 {
         self.0

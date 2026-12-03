@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use laravel::db::{self, AnyTransaction, query};
+use laravel::db::{self, AnyTransaction};
+use laravel::model::{BelongsTo, Model, model};
 use laravel::{Error, Result};
+use laravel_postgres::{self as pg, Insert, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,10 +15,40 @@ use crate::plugins::{
     invoke_discovery, run_input,
 };
 
-use super::{Batch, Intent, encode_observations, save_batch};
+use super::models::{Component, DiscoveryRun, Input, InputId, RunId, SourceId};
+use super::{Batch, Intent, Observation, current_run, save_batch};
 
 pub const EXTERNAL_DISCOVERY: &str = "integration.external-discovery.v1";
 pub(super) const DEADLINE: Duration = Duration::from_secs(20);
+
+// Keep the existing text encoding: a protocol token may contain NUL.
+#[derive(Clone, Debug, Deserialize, Serialize, laravel::Newtype)]
+#[serde(transparent)]
+pub(super) struct EncodedToken(String);
+
+impl EncodedToken {
+    fn encode(value: &str) -> Result<Self> {
+        Ok(Self(serde_json::to_string(value)?))
+    }
+
+    fn decode(&self) -> Result<String> {
+        Ok(serde_json::from_str(&self.0)?)
+    }
+}
+
+#[model(table = "external_input_pins")]
+struct ExternalInputPin {
+    #[key]
+    input_id: InputId,
+    plugin: String,
+    revision: String,
+    component: String,
+    resolved: EncodedToken,
+    resolved_key: Vec<u8>,
+    refresh_state: Option<EncodedToken>,
+    #[belongs_to]
+    input: BelongsTo<Input>,
+}
 
 pub async fn configure_external(
     store: PathBuf,
@@ -52,24 +84,26 @@ pub async fn configure_external(
     let id = resolved["result"]["ok"]["id"]
         .as_str()
         .ok_or_else(|| Error::msg("Selected Input returned a typed resolution failure"))?;
-    let identity = serde_json::to_string(id)?;
+    let identity = EncodedToken::encode(id)?;
+    let key = Sha256::digest(identity.0.as_bytes()).to_vec();
     db::transaction(async |tx| {
-        query!(tx, "LOCK TABLE external_input_pins IN SHARE ROW EXCLUSIVE MODE").statement().await?;
-        let saved = query!(tx,
-            "SELECT input_id::text FROM external_input_pins
-             WHERE plugin={plugin} AND revision={revision} AND component={component}
-                   AND resolved_key=sha256(convert_to({identity}, 'UTF8')) AND resolved={identity}"
-        ).scalar::<String>().await?;
+        pg::share_row_exclusive(&[ExternalInputPin::META.table])?.on(tx)?.statement().await?;
+        let saved = ExternalInputPin::query().filter(
+            ExternalInputPin::plugin.eq(&plugin) & ExternalInputPin::revision.eq(&revision)
+                & ExternalInputPin::component.eq(&component) & ExternalInputPin::resolved_key.eq(&key)
+                & ExternalInputPin::resolved.eq(&identity),
+        ).select_column(ExternalInputPin::input_id);
+        let saved = pg::compile(&saved)?.on(tx)?.scalar::<InputId>().await?;
         let input = match saved {
             Some(input) => input,
             None => {
-                let input = query!(tx, "INSERT INTO inputs (component) VALUES ('external') RETURNING id::text")
-                    .scalar::<String>().await?.ok_or_else(|| Error::msg("External Input was not saved"))?;
-                query!(tx,
-                    "INSERT INTO external_input_pins (input_id,plugin,revision,component,resolved,resolved_key)
-                     VALUES ({input}::text::uuid,{plugin},{revision},{component},{identity},
-                             sha256(convert_to({identity}, 'UTF8')))"
-                ).insert().await?;
+                let input = Insert::new().value(Input::component, Component::External)
+                    .returning([Input::id])?.on(tx)?.scalar::<InputId>().await?
+                    .ok_or_else(|| Error::msg("External Input was not saved"))?;
+                Insert::new().value(ExternalInputPin::input_id, input)
+                    .value(ExternalInputPin::plugin, &plugin).value(ExternalInputPin::revision, &revision)
+                    .value(ExternalInputPin::component, &component).value(ExternalInputPin::resolved, &identity)
+                    .value(ExternalInputPin::resolved_key, &key).statement()?.on(tx)?.insert().await?;
                 input
             }
         };
@@ -79,8 +113,8 @@ pub async fn configure_external(
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Job {
-    pub(super) run: String,
-    pub(super) input: String,
+    pub(super) run: RunId,
+    pub(super) input: InputId,
     pub(super) plugin: String,
     pub(super) revision: String,
     pub(super) component: String,
@@ -91,25 +125,28 @@ pub(super) struct Job {
 
 pub(super) async fn job(
     tx: &mut AnyTransaction<'_>,
-    input: &str,
-    run: &str,
+    input: InputId,
+    run: RunId,
     intent: Intent,
 ) -> Result<Job> {
-    let (plugin, revision, component, resolved, current) = query!(tx,
-        "SELECT plugin, revision, component, resolved, refresh_state FROM external_input_pins WHERE input_id={input}::text::uuid"
-    ).select_one_as::<(String,String,String,String,Option<String>)>().await?
+    let query = ExternalInputPin::query().filter(ExternalInputPin::input_id.eq(input));
+    let pin = pg::compile(&query)?
+        .on(tx)?
+        .select_one_as::<ExternalInputPin>()
+        .await?
         .ok_or_else(|| Error::msg("External Input pin not found"))?;
     Ok(Job {
-        run: run.into(),
-        input: input.into(),
-        plugin,
-        revision,
-        component,
+        run,
+        input,
+        plugin: pin.plugin,
+        revision: pin.revision,
+        component: pin.component,
         intent,
-        resolved: serde_json::from_str(&resolved)?,
+        resolved: pin.resolved.decode()?,
         refresh: if intent == Intent::Refresh {
-            current
-                .map(|value| serde_json::from_str(&value))
+            pin.refresh_state
+                .as_ref()
+                .map(EncodedToken::decode)
                 .transpose()?
         } else {
             None
@@ -117,22 +154,36 @@ pub(super) async fn job(
     })
 }
 
+pub(super) async fn save_refresh(
+    tx: &mut AnyTransaction<'_>,
+    input: InputId,
+    refresh: &Option<EncodedToken>,
+) -> Result<()> {
+    Update::new()
+        .set(ExternalInputPin::refresh_state, refresh)
+        .filter(ExternalInputPin::input_id.eq(input))
+        .statement()?
+        .on(tx)?
+        .update()
+        .await?;
+    Ok(())
+}
+
 pub async fn discover_external(
     attempt: &Attempt,
     store: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Outcome<Value>> {
     let job: Job = serde_json::from_str(attempt.input())?;
-    let run = &job.run;
-    let assignment = attempt.assignment().to_string();
-    let (expected, coverage) = query!(
-        "SELECT continuation, coverage::text FROM discovery_runs WHERE id={run}::text::uuid AND assignment_id={assignment}::text::uuid"
-    ).select_one_as::<(Option<String>, Option<String>)>().await?
+    let run = job.run;
+    let saved = current_run(run, attempt.assignment())
+        .await?
         .ok_or_else(|| Error::msg("External Discovery Run no longer belongs to this Assignment"))?;
-    if let Some(coverage) = coverage {
+    if let Some(coverage) = saved.coverage {
         return Ok(Outcome::Succeeded(
-            json!({"run_id":run,"coverage":serde_json::from_str::<Value>(&coverage)?}),
+            json!({"run_id":run,"coverage":serde_json::from_str::<Value>(coverage.0.get())?}),
         ));
     }
+    let expected = saved.continuation;
     let request = json!({"request":{
         "input-id":job.resolved,"intent":job.intent,"options":[],
         "continuation":state(expected.as_deref())?,"refresh-state":job.refresh.map(|value| json!({"value":value})),
@@ -146,7 +197,7 @@ pub async fn discover_external(
         Session {
             attempt,
             run,
-            input: &job.input,
+            input: job.input,
             expected,
             terminal: false,
         },
@@ -155,21 +206,22 @@ pub async fn discover_external(
     .await;
     // A terminal commit is authoritative even if the peer or its acknowledgement
     // failed. Re-read PostgreSQL because cancellation can land at COMMIT.
-    let terminal = query!(
-        "SELECT coverage::text FROM discovery_runs WHERE id={run}::text::uuid AND coverage IS NOT NULL"
-    ).scalar::<String>().await?;
+    let terminal = DiscoveryRun::query()
+        .find(run)
+        .await?
+        .and_then(|run| run.coverage);
     if let Some(terminal) = terminal {
         if !result
             .as_ref()
             .is_ok_and(|reply| reply["result"].get("ok").is_some())
         {
             tracing::warn!(
-                run,
+                %run,
                 "External invocation ended after durable terminal discovery"
             );
         }
         return Ok(Outcome::Succeeded(
-            json!({"run_id":run,"coverage":serde_json::from_str::<Value>(&terminal)?}),
+            json!({"run_id":run,"coverage":serde_json::from_str::<Value>(terminal.0.get())?}),
         ));
     }
     let result = result?;
@@ -194,8 +246,8 @@ pub(super) fn invocation_failure(result: &Value, lifecycle: &str) -> Option<Outc
 
 struct Session<'a> {
     attempt: &'a Attempt,
-    run: &'a str,
-    input: &'a str,
+    run: RunId,
+    input: InputId,
     expected: Option<String>,
     terminal: bool,
 }
@@ -214,32 +266,37 @@ impl CommitDiscovery for Session<'_> {
             DiscoveryProgress::More(value) => (Some(serde_json::to_string(&value)?), None, None),
             DiscoveryProgress::Exhaustive(refresh) => (
                 None,
-                Some(json!({"kind":"exhaustive","refresh_state":refresh}).to_string()),
-                Some(
-                    refresh
-                        .map(|value| serde_json::to_string(&value))
-                        .transpose()?,
-                ),
+                Some(serde_json::value::to_raw_value(
+                    &json!({"kind":"exhaustive","refresh_state":refresh}),
+                )?),
+                Some(refresh.as_deref().map(EncodedToken::encode).transpose()?),
             ),
             DiscoveryProgress::Partial(value) | DiscoveryProgress::Indeterminate(value) => {
-                (None, Some(value.to_string()), None)
+                (None, Some(serde_json::value::to_raw_value(&value)?), None)
             }
         };
-        let observations = encode_observations(batch.items.iter().map(|item| {
-            let id = item["id"].as_str().expect("validated discovery identity");
-            (format!("{:x}", Sha256::digest(id.as_bytes())), item)
-        }))?;
+        let observations = batch
+            .items
+            .iter()
+            .map(|item| {
+                let id = item["id"].as_str().expect("validated discovery identity");
+                Observation::new(
+                    SourceId(format!("{:x}", Sha256::digest(id.as_bytes()))),
+                    item,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         operations::renew(self.attempt, operations::ATTEMPT_LEASE).await?;
         save_batch(
             self.attempt,
             Batch {
                 run: self.run,
                 input: self.input,
-                expected: self.expected.as_deref(),
-                batch: &observations,
-                continuation: continuation.as_deref(),
+                expected: &self.expected,
+                observations: &observations,
+                continuation: &continuation,
                 coverage: terminal.as_deref(),
-                refresh: refresh.as_ref().map(|value| value.as_deref()),
+                refresh: refresh.as_ref(),
             },
         )
         .await?;

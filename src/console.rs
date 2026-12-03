@@ -9,6 +9,11 @@ use laravel::{Error, Result, db, task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::catalogue::StashId;
+use crate::integration::{
+    BroadcastId, SelectionId,
+    models::{InputId, RunId},
+};
 use crate::operations::{self, ATTEMPT_LEASE as LEASE, Attempt, Outcome, Priority, WorkKey};
 use crate::plugins::{InputMethod, Packages, run_input};
 use crate::records_and_archives::custody;
@@ -602,7 +607,7 @@ async fn create_input(
 /// Restore a known Filesystem Input and its verified Catalogue identities in a replacement database.
 #[command("input:restore-filesystem")]
 async fn restore_input(
-    id: Uuid,
+    id: InputId,
     root: PathBuf,
     config: Section<ArchiveConfig>,
     console: &mut Console,
@@ -615,7 +620,7 @@ async fn restore_input(
 /// Admit or rejoin a discovery run.
 #[command("input:discover")]
 async fn discover_input(
-    input: Uuid,
+    input: InputId,
     #[arg(long, default_value = "complete")] intent: crate::integration::Intent,
     #[arg(long)] interactive: bool,
     config: Section<ArchiveConfig>,
@@ -627,28 +632,27 @@ async fn discover_input(
         Priority::Routine
     };
     let result =
-        crate::integration::admit_discovery(&input.to_string(), || config.root(), intent, priority)
-            .await?;
+        crate::integration::admit_discovery(input, || config.root(), intent, priority).await?;
     console.line(result.to_string());
     Ok(())
 }
 
 /// Inspect progress and coverage for a persisted Discovery Run.
 #[command("input:discovery")]
-async fn discovery_status(run: Uuid, console: &mut Console) -> Result<()> {
-    console.line(crate::integration::discovery_status(&run.to_string()).await?);
+async fn discovery_status(run: RunId, console: &mut Console) -> Result<()> {
+    console.line(crate::integration::discovery_status(run).await?);
     Ok(())
 }
 
 /// Read a bounded page of observations accepted for a Discovery Run.
 #[command("input:discoveries")]
 async fn discoveries(
-    run: Uuid,
+    run: RunId,
     #[arg(default_value = "")] after: String,
     console: &mut Console,
 ) -> Result<()> {
     console.line(
-        crate::integration::discoveries(&run.to_string(), &after)
+        crate::integration::discoveries(run, &after)
             .await?
             .to_string(),
     );
@@ -722,19 +726,15 @@ async fn create_broadcast(
 /// Freeze exact Item revisions for the preserved members of a Stash.
 #[command("stash:broadcast:select")]
 async fn select_broadcast(
-    stash: Uuid,
-    broadcast: Uuid,
+    stash: StashId,
+    broadcast: BroadcastId,
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
     console.line(
-        crate::integration::select_stash(
-            &stash.to_string(),
-            &broadcast.to_string(),
-            config.root()?,
-        )
-        .await?
-        .to_string(),
+        crate::integration::select_stash(stash, broadcast, config.root()?)
+            .await?
+            .to_string(),
     );
     Ok(())
 }
@@ -742,7 +742,7 @@ async fn select_broadcast(
 /// Admit or replay a frozen Broadcast selection.
 #[command("broadcast:build")]
 async fn build_broadcast(
-    selection: Uuid,
+    selection: SelectionId,
     #[arg(long)] interactive: bool,
     console: &mut Console,
 ) -> Result<()> {
@@ -752,7 +752,7 @@ async fn build_broadcast(
         Priority::Routine
     };
     console.line(
-        crate::integration::admit_broadcast(&selection.to_string(), priority)
+        crate::integration::admit_broadcast(selection, priority)
             .await?
             .to_string(),
     );
@@ -762,12 +762,12 @@ async fn build_broadcast(
 /// Read one bounded page of reports after Broadcast completion.
 #[command("broadcast:publication")]
 async fn publication_status(
-    selection: Uuid,
+    selection: SelectionId,
     #[arg(default_value = "")] after: String,
     console: &mut Console,
 ) -> Result<()> {
     console.line(
-        crate::integration::broadcast_status(&selection.to_string(), &after)
+        crate::integration::broadcast_status(selection, &after)
             .await?
             .to_string(),
     );
@@ -784,25 +784,20 @@ async fn create_stash(name: String, console: &mut Console) -> Result<()> {
 
 /// Make the Input's discovered Items visible in the Stash.
 #[command("stash:input:attach")]
-async fn attach_stash_input(stash: Uuid, input: Uuid) -> Result<()> {
-    crate::catalogue::attach(&stash.to_string(), &input.to_string()).await
+async fn attach_stash_input(stash: StashId, input: InputId) -> Result<()> {
+    crate::catalogue::attach(stash, input).await
 }
 
 /// Read a bounded page of the Stash's members.
 #[command("stash:items")]
 async fn stash_items(
-    stash: Uuid,
+    stash: StashId,
     #[arg(default_value = "")] after: String,
     config: Section<ArchiveConfig>,
     console: &mut Console,
 ) -> Result<()> {
     console.line(serde_json::to_string(
-        &crate::catalogue::members(
-            &stash.to_string(),
-            &after,
-            config.root.as_ref().map(PathBuf::from),
-        )
-        .await?,
+        &crate::catalogue::members(stash, &after, config.root.as_ref().map(PathBuf::from)).await?,
     )?);
     Ok(())
 }
@@ -855,7 +850,7 @@ async fn cancel_assignment(assignment: Uuid, config: Section<ArchiveConfig>) -> 
     operations::cancel(assignment.into(), async |tx, kind| match kind {
         VERIFY_OBJECT => Ok(()),
         crate::integration::DISCOVERY | crate::integration::EXTERNAL_DISCOVERY => {
-            crate::integration::abandon_discovery(tx, &assignment.to_string()).await
+            crate::integration::abandon_discovery(tx, assignment.into()).await
         }
         _ => Err(Error::msg(
             "This operation has no safe cancellation boundary",

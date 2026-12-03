@@ -19,8 +19,14 @@ import time
 
 PROJECT = Path(__file__).resolve().parents[1]
 BIN = PROJECT / "target/debug/stashd-core"
-IMAGE = "docker.io/library/postgres:18.7-alpine"
+POSTGRES = os.environ.get("STASHD_TEST_POSTGRES", "19.0")
+SERVER_VERSIONS = {"18.7": "180007", "19.0": "190000"}
 PHP_EVIDENCE = "7d50a9f4865b35d0cd095da5b273b0c273770631237ccd982e1b6ee2a00a76b7"
+
+
+def postgres_image(version):
+    assert version in SERVER_VERSIONS, version
+    return f"docker.io/library/postgres:{version}-alpine"
 
 
 def run(*args, env=None, check=True, timeout=15):
@@ -42,14 +48,14 @@ def await_state(condition):
 
 
 @contextmanager
-def database(resources=None, *, lifecycle=None):
+def database(resources=None, *, lifecycle=None, version=POSTGRES, settings=()):
     name = f"stashd-rust-acceptance-{secrets.token_hex(6)}"
     admin_password = secrets.token_hex(24)
     password = secrets.token_hex(24)
     run(
         "podman", "run", "--detach", "--pull=never", "--rm", "--name", name,
         "--publish", "127.0.0.1::5432", "--env", f"POSTGRES_PASSWORD={admin_password}",
-        IMAGE, timeout=30,
+        postgres_image(version), *settings, timeout=30,
     )
     try:
         port = run("podman", "port", name, "5432").stdout.strip().rsplit(":", 1)[1]
@@ -68,7 +74,7 @@ def database(resources=None, *, lifecycle=None):
         def sql(statement):
             return run("psql", "-XqAt", "-v", "ON_ERROR_STOP=1", url, "-c", statement).stdout.strip()
 
-        assert sql("SELECT current_setting('server_version_num')::int / 10000") == "18"
+        assert sql("SHOW server_version_num") == SERVER_VERSIONS[version]
         assert sql("SELECT rolsuper FROM pg_roles WHERE rolname=current_user") == "f"
         if lifecycle is not None:
             lifecycle["container"] = name

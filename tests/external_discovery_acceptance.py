@@ -155,8 +155,9 @@ def discovery_modes(env, input_id, independent_input, url, sql):
                 ]
                 try:
                     await_state(lambda: sql("""
-                        SELECT count(*) FROM pg_stat_activity
-                        WHERE wait_event_type='Lock' AND query LIKE 'SELECT component, root FROM inputs%'
+                        SELECT count(*) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+                        WHERE a.wait_event_type = 'Lock' AND l.relation = 'inputs'::regclass
+                          AND l.mode = 'RowShareLock' AND l.granted
                     """) == "4")
                 finally:
                     barrier.stdin.write("COMMIT;\n")

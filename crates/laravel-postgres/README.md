@@ -7,13 +7,17 @@ release cannot express. It has no Stashd models, table names, or policy.
 - `ProjectExt` uses `select_column` to preserve a model's query scope while
   projecting named rows rather than partially hydrated models.
 - `SelectExt` adds a targeted `NO KEY UPDATE` lock; `lateral` takes a
-  correlated Laravel query with no bindings.
+  correlated Laravel query with no bindings. `distinct_on` keeps the first
+  row in each ordered group and can feed `INSERT … SELECT`.
+- `share_row_exclusive` takes an ordered set of PostgreSQL table locks.
 - `Insert` and `Update` take Laravel models, columns, expressions and
   conditions. They add partial conflict targets, conditional upserts,
-  `INSERT … SELECT`, `RETURNING` including PostgreSQL 18 `old`/`new`, and
-  updates from a CTE. Ordinary model reads and updates remain native.
+  uniform value batches and `ON CONFLICT DO NOTHING`, `INSERT … SELECT`,
+  `RETURNING` including PostgreSQL 18 `old`/`new`, and updates from a CTE.
+  Ordinary model reads and updates remain native.
 - Expressions cover database clocks, exact intervals, sequences, casts,
-  conditional values and ordered JSON aggregation. Existing Laravel
+  conditional values, ceiling-rounded epoch milliseconds, JSON field
+  extraction and ordered JSON aggregation. Existing Laravel
   arithmetic, `EXISTS`, `excluded`, NULL predicates and bound values are
   used directly.
 

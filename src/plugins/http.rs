@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use laravel::config::Section;
-use laravel::db::query;
+use laravel::db::{excluded, expr};
+use laravel::model::model;
+use laravel::time::Timestamp;
 use laravel::{Error, Result, task};
+use laravel_postgres::{self as pg, Function, Insert, Update};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Method, Url};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
@@ -30,10 +33,27 @@ pub(super) struct HttpConfig {
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Policy {
-    origin: String,
+    origin: Origin,
     address: IpAddr,
     ca_pem: Option<String>,
     credential: Option<Binding>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, laravel::Newtype)]
+#[serde(transparent)]
+struct Origin(String);
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[model(table = "provider_cooldowns")]
+struct ProviderCooldown {
+    #[key]
+    origin: Origin,
+    blocked_until: Timestamp,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -165,7 +185,7 @@ impl HttpConfig {
             return Ok(None);
         };
         let origin =
-            Url::parse(&policy.origin).map_err(|_| Error::msg("Invalid HTTP grant origin"))?;
+            Url::parse(&policy.origin.0).map_err(|_| Error::msg("Invalid HTTP grant origin"))?;
         let permitted = match origin.scheme() {
             "https" => true,
             "http" => {
@@ -178,7 +198,7 @@ impl HttpConfig {
         // Require a DNS authority so reqwest must use the configured resolution.
         if !permitted
             || origin.domain().is_none()
-            || origin.origin().ascii_serialization() != policy.origin
+            || origin.origin().ascii_serialization() != policy.origin.0
         {
             return Err(Error::msg(
                 "Use a canonical HTTPS origin with a DNS name, or anonymous loopback HTTP",
@@ -211,13 +231,42 @@ impl Http {
     }
 
     pub async fn check_cooldown(&self) -> Result<Option<i64>> {
-        let origin = &self.policy.origin;
-        query!(
-            "SELECT ceil(extract(epoch FROM blocked_until)*1000)::bigint FROM provider_cooldowns
-             WHERE origin={origin} AND blocked_until>clock_timestamp()"
-        )
-        .scalar::<i64>()
-        .await
+        let query = ProviderCooldown::query()
+            .filter(ProviderCooldown::origin.eq(&self.policy.origin))
+            .filter(ProviderCooldown::blocked_until.expr().gt(pg::clock()))
+            .select_column(pg::epoch_milliseconds_ceil(
+                ProviderCooldown::blocked_until,
+            )?);
+        pg::compile(&query)?.query()?.scalar().await
+    }
+
+    async fn record_cooldown(&self, seconds: i64) -> Result<Option<i64>> {
+        Insert::new()
+            .value(ProviderCooldown::origin, &self.policy.origin)
+            .expression(
+                ProviderCooldown::blocked_until,
+                pg::clock() + expr(seconds) * pg::second(),
+            )
+            .conflict_update(
+                &[ProviderCooldown::origin.name()],
+                None,
+                Update::new().expression(
+                    ProviderCooldown::blocked_until,
+                    pg::call(
+                        Function::Greatest,
+                        (
+                            ProviderCooldown::blocked_until,
+                            excluded(ProviderCooldown::blocked_until.name()),
+                        ),
+                    )?,
+                ),
+                [pg::epoch_milliseconds_ceil(
+                    ProviderCooldown::blocked_until,
+                )?],
+            )?
+            .query()?
+            .scalar()
+            .await
     }
 
     pub async fn request(
@@ -320,18 +369,10 @@ impl Http {
             }
             429 => {
                 if self.managed {
-                    let origin = &self.policy.origin;
-                    let seconds = retry_delay(response.headers());
-                    self.blocked_until = query!(
-                        "INSERT INTO provider_cooldowns (origin, blocked_until)
-                         VALUES ({origin}, clock_timestamp()+{seconds}*interval '1 second')
-                         ON CONFLICT (origin) DO UPDATE SET blocked_until=
-                             greatest(provider_cooldowns.blocked_until, excluded.blocked_until)
-                         RETURNING ceil(extract(epoch FROM blocked_until)*1000)::bigint"
-                    )
-                    .scalar::<i64>()
-                    .await
-                    .map_err(|_| unavailable())?;
+                    self.blocked_until = self
+                        .record_cooldown(retry_delay(response.headers()))
+                        .await
+                        .map_err(|_| unavailable())?;
                 }
                 return Err(json!({"error":"rate-limited"}));
             }

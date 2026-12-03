@@ -15,7 +15,7 @@ Uses the pinned PHP producer's bytes (SHA-256
 from the reference repository. The test copies the `stages/lost-ack` snapshot
 into a private disposable `.local` directory, then creates separate copies for
 physical failure inputs. The development Vault is not used. Python 3.12+,
-Podman with local `docker.io/library/postgres:18.7-alpine`, and `psql` are needed.
+Podman with local `docker.io/library/postgres:19.0-alpine`, and `psql` are needed.
 The harness starts a uniquely named temporary server on a dynamic loopback port
 and uses a separately generated, non-superuser database login for actual app
 children. It tears down the server and the Vault copies on exit. Runtime has
@@ -29,6 +29,68 @@ confirmed process death only. The retained Attempt deadline is advanced in the
 fixture; this is not a wall-clock recovery timing measurement. The fixture
 sidecar is explicitly replaced to reproduce a PHP-shaped pre-ack state, not a
 Rust writer crash. The Rust toolchain and dependency graph are locked.
+
+## Operation Zero — PostgreSQL 19
+
+The [18.7 → 19.0 rehearsal](migration.md#rust-core-postgresql-18-to-19)
+compared the schema, all 22 tables (including Laravel's migration history),
+and two sequence positions. After applying the six model-key backfills, all
+original application fields matched. Queued fixity and external Discovery
+completed after restore, a paused Assignment stayed paused, and a finished
+Broadcast retained its Assignment. Projection rebuild reproduced the original
+rows, and a separate empty 19.0 database recovered the original Filesystem
+Input and Item URIs from the same Vault. The exact archived bytes and custody
+journals matched; authority restart changed only its fencing incarnation.
+
+On PostgreSQL 19.0 the acceptance runs exercised the foundation and projection
+checks, Filesystem and external acquisition cutovers, restoration, Broadcast
+recovery, cancellation, retry, fixity handoff, shared HTTP cooldowns, and
+published SDK and independent wire peers. Real delegated cgroups exercised
+plugin capacity. The optimized build rejected a full staging-quota overrun
+and replayed about 1.04 GB of separately retained custody payloads across
+24 scopes. The 80,000-job Operations proof observed concurrent leases,
+worker death and takeover; a separate run verified reserved routine work
+and fallback under contention. The PostgreSQL builder and typed Operations
+tests also passed on 18.7 with the same pinned Laravel Rust and SQLx.
+
+### Claim plans and performance
+
+`tests/claim_performance.py` captures the live SQL and actual execution plans
+with `auto_explain` on an isolated 80,000-Assignment mixed-priority fixture.
+Each sample completed 96 Attempts: 84 ordinary and 12 reserved routine
+claims in the exact seven-to-one sequence. Times are PostgreSQL medians in
+milliseconds; the wall interval includes the CLI and fixity work. These are
+local debug samples with plan instrumentation, so timing differences do not
+establish a general speedup.
+
+| Build and server | Ordinary claim | Reserved routine claim | Attempt insert | Wall, s |
+|---|---:|---:|---:|---:|
+| `e6a610b` on 18.7 | 284.591 | 137.301 | 0.277 | 29.387 |
+| Operation Zero on 18.7 | 204.245 | 97.530 | 0.179 | 19.902 |
+| Operation Zero on 19.0 | 187.577 | 88.881 | 0.169 | 19.003 |
+
+The claim and conditional Attempt insert SQL were identical across all three
+samples. Both versions retained `Limit → LockRows`, lateral index lookups
+on `pending_demands`, and `live_attempt` checks; Attempt inserts used primary
+key lookups. The mixed backlog still produced sequential Assignment scans
+and a sort before locking. On 19.0 the median shared hits were about 321,000
+per ordinary claim and 162,000 per reserved claim, versus 398,000 and
+200,000 on 18.7. Claim scan cost remains relevant at scale.
+
+The 100-Item Microtext round trip also passed on both servers. With live plan
+capture, Broadcast's freeze retained the same join and `Sort → Unique` shape
+(median 7.21 ms on baseline 18.7 and 3.33 ms on 19.0, over two selections
+each). Catalogue source, Discovery observation, and Broadcast name batches
+used `Values Scan` on 19.0 in place of JSON recordset `Function Scan`.
+First/unchanged ingestion took 11.62/6.92 s on baseline 18.7 and 9.42/6.63 s
+on 19.0. First/repeat Broadcast took 2.30/2.12 s and 1.23/1.18 s respectively.
+These are single fixture runs and include filesystem work.
+
+```sh
+python3 -B tests/claim_performance.py 18.7 BASELINE_BINARY
+python3 -B tests/claim_performance.py 18.7 CURRENT_BINARY
+python3 -B tests/claim_performance.py 19.0 CURRENT_BINARY
+```
 
 ## Journal
 

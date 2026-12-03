@@ -9,10 +9,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - run: |
-          if [[ "$BASE_REVISION" =~ ^0+$ ]]; then BASE_REVISION=; fi
-          python3 -B tests/persistence_architecture.py ${BASE_REVISION:+ "$BASE_REVISION"}
-        env:
-          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
+      - run: python3 -B tests/persistence_architecture.py
+      - run: sudo apt-get update && sudo apt-get install -y podman postgresql-client
+      - run: podman pull docker.io/library/postgres:19.0-alpine
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --locked --all-features
+      - run: cargo build --locked
+      - run: python3 -B tests/persistence_acceptance.py

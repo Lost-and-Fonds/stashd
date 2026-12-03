@@ -1,16 +1,11 @@
-"""Freeze existing application SQL by occurrence; reject additions and stale exceptions."""
+"""Require structured application queries and a Laravel model for each persistent table."""
 
-from collections import Counter, defaultdict
-import hashlib
-import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEBT = ROOT / "tests/persistence_sql_debt.json"
 TOKEN = re.compile(
     r'(?P<raw>(?:br|cr|r)(?P<hash>#{0,255})".*?"(?P=hash))'
     r'|(?P<string>(?:b|c)?"(?:\\.|[^"\\])*")'
@@ -20,19 +15,27 @@ TOKEN = re.compile(
 )
 COMMENT = re.compile(r"/\*|\*/")
 SQL = re.compile(
-    r"^\s*(?:select\s|values\s*\(|with\s+[\"\w]+\s+as\b|(?:insert\s+into|delete\s+from|"
-    r"update\s+[\".\w]+\s+set|create\s+(?:table|view|index|function)|"
-    r"alter\s+table|drop\s+(?:table|view|index)|truncate\s+table|"
+    r"^\s*(?:(?:select|values|returning)\s|values\s*\(|"
+    r"with\s+(?:recursive\s+)?[\"\w]+\s*(?:\([^)]*\)\s*)?as\b|"
+    r"(?:insert\s+into|delete\s+from|update\s+[\".\w]+\s+set|merge\s+into|"
+    r"(?:create|alter|drop)\s+(?:(?:or\s+replace|unique|unlogged|temp(?:orary)?|materialized)\s+)*"
+    r"(?:table|view|index|function|sequence|schema|type|trigger)|"
+    r"(?:truncate|lock)\s+table|copy\s+[\"\w]+|"
     r"for\s+(?:no\s+key\s+)?update|on\s+conflict|order\s+by|group\s+by|"
-    r"(?:cross|left|inner)\s+join|returning)\b)|::(?:uuid|text|jsonb?|bigint)\b",
+    r"(?:cross|left|right|inner|full)\s+join)\b)|::(?:uuid|text|jsonb?|bigint|regclass|timestamptz)\b",
     re.IGNORECASE,
 )
 RAW_MACROS = {"query", "query_as", "query_scalar", "raw", "__db_raw", "__db_query", "sql"}
-RAW_APIS = {"query", "query_as", "query_scalar", "raw_sql", "execute_unprepared",
-            "AssertSqlSafe", "__verbatim", "__finish_template", "__sql"}
-BRACKETS = {"(": ")", "[": "]", "{": "}"}
-TABLE_DDL = re.compile(r'\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?"?([a-z]\w*)', re.I)
-SCHEMA_CREATE = re.compile(r'\bcreate\s*\(\s*"([a-z]\w*)"')
+QUERY_APIS = {"query", "query_as", "query_scalar"}
+RAW_APIS = {"raw_sql", "select_raw", "where_raw", "order_by_raw", "group_by_raw",
+            "having_raw", "unprepared", "execute_unprepared", "AssertSqlSafe", "Raw", "SqlSafeStr", "SqlStr",
+            "__verbatim", "__finish_template", "__sql", "__db_raw", "__db_query", "sqlx"}
+TABLE_DDL = re.compile(
+    r'\bcreate\s+(?:unlogged\s+)?table\s+(?:if\s+not\s+exists\s+)?'
+    r'(?:"?[a-z]\w*"?\s*\.\s*)?"?([a-z]\w*)', re.I
+)
+SCHEMA_CREATE = re.compile(r'\. create \( "([a-z]\w*)"')
+BUILDER = {"crates/laravel-postgres/src/lib.rs", "crates/laravel-postgres/src/statement.rs"}
 
 
 def tokens(source):
@@ -59,67 +62,58 @@ def tokens(source):
     return result
 
 
-def group_end(lexed, start):
-    end = BRACKETS[lexed[start][0]]
-    i = start + 1
-    while i < len(lexed):
-        token = lexed[i][0]
-        if token == end:
-            return i + 1
-        i = group_end(lexed, i) if token in BRACKETS else i + 1
-    raise ValueError("unclosed Rust group")
-
-
 def findings(source):
     lexed = tokens(source)
     text = [token[0] for token in lexed] + ["", "", ""]
-    i = 0
-    while i < len(lexed):
-        word, offset, string = lexed[i]
-        end = i + 1
+    for i, (word, offset, string) in enumerate(lexed):
         kind = None
-        if word in RAW_MACROS and text[i + 1] == "!" and text[i + 2] in BRACKETS:
-            end = group_end(lexed, i + 2)
+        if word in RAW_MACROS and text[i + 1] == "!":
             kind = "raw SQL macro"
-        elif word in RAW_APIS and text[i + 1] == "(" and text[i + 2] != ")":
-            end = group_end(lexed, i + 1)
+        elif word in RAW_APIS or (
+            word in QUERY_APIS and (
+                text[i + 1] == "(" and text[i + 2] != ")"
+                or text[i + 1:i + 4] == [":", ":", "<"]
+            )
+        ):
             kind = "raw SQL entry point"
-        elif word == "use" and text[i + 1] != "<":
-            end = text.index(";", i + 1) + 1
+        elif word == "use" and text[i + 1] not in {"<", "("}:
+            end = text.index(";", i + 1)
             importing = set(text[i + 1:end])
-            if ("db" in importing or "sqlx" in importing) and importing & RAW_APIS:
-                kind = "raw SQL import"
+            if "db" in importing and importing & (QUERY_APIS | RAW_MACROS | {"*"}):
+                kind = "raw SQL or wildcard database import"
         elif string and SQL.search(word[word.index('"') + 1:]):
             kind = "SQL literal/fragment"
+        elif word in {"include", "include_str", "include_bytes"} and text[i + 1] == "!":
+            literal = text[i + 3]
+            if re.search(r'\.sql"', literal, re.I):
+                kind = "external SQL include"
         if kind:
-            fingerprint = hashlib.sha256("\0".join(text[i:end]).encode()).hexdigest()
-            yield source.count("\n", 0, offset) + 1, kind, fingerprint
-        i = end
+            yield source.count("\n", 0, offset) + 1, kind
 
 
 def inventory():
-    occurrences = defaultdict(list)
     paths = list((ROOT / "src").rglob("*")) + list((ROOT / "crates").glob("*/src/**/*"))
     for path in sorted(paths):
         if path.suffix not in {".rs", ".sql"}:
             continue
         relative = path.relative_to(ROOT).as_posix()
-        if relative in {"crates/laravel-postgres/src/lib.rs", "crates/laravel-postgres/src/statement.rs"}:
+        if relative in BUILDER:
             continue
         if path.suffix == ".sql":
-            raise ValueError(f"{relative}: SQL files belong to database schema or query-builder code")
-        for line, kind, digest in findings(path.read_text()):
-            occurrences[relative].append((line, kind, digest))
-    return occurrences
+            yield f"{relative}: SQL files belong to database schema or query-builder code"
+            continue
+        for line, kind in findings(path.read_text()):
+            yield f"{relative}:{line}: {kind} is forbidden in application code"
 
 
 def schema_tables(sources):
     tables = set()
     for source in sources:
-        tables.update(SCHEMA_CREATE.findall(source))
-        for text, _, is_string in tokens(source):
+        lexed = tokens(source)
+        tables.update(SCHEMA_CREATE.findall(" ".join(text for text, _, _ in lexed)))
+        for text, _, is_string in lexed:
             if is_string:
-                tables.update(TABLE_DDL.findall(text))
+                tables.update(table.lower() for table in TABLE_DDL.findall(text))
     return tables
 
 
@@ -131,67 +125,26 @@ def model_tables():
     return tables
 
 
-def baseline(ref):
-    def git(*args, check=True):
-        return subprocess.run(["git", *args], cwd=ROOT, check=check, text=True, capture_output=True)
-
-    stored = git("show", f"{ref}:tests/persistence_sql_debt.json", check=False)
-    if stored.returncode == 0:
-        return json.loads(stored.stdout)
-    # Bootstrap only from SQL actually present on the PR base before this check existed.
-    paths = git("ls-tree", "-r", "--name-only", ref, "--", "src").stdout.splitlines()
-    migrations = git("ls-tree", "-r", "--name-only", ref, "--", "database/migrations").stdout.splitlines()
-    return {
-        "sql": {path: Counter(entry[2] for entry in findings(git("show", f"{ref}:{path}").stdout))
-                for path in paths if path.endswith(".rs")},
-        "unmodeled_tables": sorted(schema_tables(git("show", f"{ref}:{path}").stdout for path in migrations)),
-    }
-
-
 def main():
-    occurrences = inventory()
-    actual = {file: dict(sorted(Counter(item[2] for item in entries).items()))
-              for file, entries in sorted(occurrences.items())}
-    debt = json.loads(DEBT.read_text())
-    expected = debt["sql"]
-    unmodeled = schema_tables(path.read_text() for path in (ROOT / "database/migrations").glob("*.rs")) - model_tables()
-    clean = True
-    if unmodeled != set(debt["unmodeled_tables"]):
-        print(f"Unapproved unmodeled tables or stale model debt: {sorted(unmodeled ^ set(debt['unmodeled_tables']))}", file=sys.stderr)
-        clean = False
-    if len(sys.argv) > 1:
-        prior = baseline(sys.argv[1])
-        for file, entries in expected.items():
-            if Counter(entries) - Counter(prior["sql"].get(file, {})):
-                print(f"{file}: a pull request may only remove SQL debt", file=sys.stderr)
-                clean = False
-        if set(debt["unmodeled_tables"]) - set(prior["unmodeled_tables"]):
-            print("A pull request may only remove unmodeled table debt", file=sys.stderr)
-            clean = False
-    for file in sorted(actual.keys() | expected.keys()):
-        remaining = Counter(expected.get(file, {}))
-        converted = file in {"src/operations.rs", "src/console.rs"} or file.startswith("src/operations/")
-        for line, kind, digest in occurrences.get(file, []):
-            if converted or remaining[digest] == 0:
-                print(f"{file}:{line}: {kind} is forbidden in application code", file=sys.stderr)
-                clean = False
-            else:
-                remaining[digest] -= 1
-        if +remaining:
-            print(f"{file}: stale SQL debt entries; remove the resolved fingerprints", file=sys.stderr)
-            clean = False
-    if clean:
-        print(f"Persistence boundary: {sum(map(sum_counts, actual.values()))} exact legacy occurrences, "
-              f"{len(unmodeled)} unmodeled tables; Operations clean")
-    return 0 if clean else 1
-
-
-def sum_counts(counts):
-    return sum(counts.values())
+    modelled = model_tables()
+    tables = schema_tables(path.read_text() for path in (ROOT / "database/migrations").rglob("*.rs"))
+    errors = list(inventory()) + [f"{table}: persistent table lacks a Laravel model"
+                                  for table in sorted(tables - modelled)]
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    print(f"Persistence boundary: no raw SQL or imports; {len(tables)} modeled tables")
+    return 0
 
 
 if __name__ == "__main__":
     assert list(findings('/* outer /* inner */ SELECT 1 */ Model::query().filter(col("id").eq(1));')) == []
     assert len(list(findings('use laravel::db::query as run; run!("SELECT 1");'))) >= 2
-    assert len(list(findings('let s = r#"select 1"#; db::raw!("val::text"); tx.query(sql);'))) == 3
+    assert {line for line, _ in findings(
+        'let s = r#"select 1"#;\ndb::raw!("val::text");\ntx.query(sql);\nRaw::__verbatim(s);\n'
+        'use laravel::db::raw as build;\ninclude_str!("../../outside.sql");\n"LOCK TABLE x";\n'
+        'command.unprepared();'
+    )} == set(range(1, 9))
+    assert schema_tables(['r#"CREATE UNLOGGED TABLE public."saved" (id uuid)"#',
+                          'schema.create("other", define);']) == {"saved", "other"}
     sys.exit(main())

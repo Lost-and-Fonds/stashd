@@ -155,15 +155,15 @@ demonstrated by this work.
 
 ## Process witnesses
 
-Build Core with `--features custody-fault-injection` and save a copy of
-the pre-cutover binary from #6 (`0d71d36`) with the same feature. Run the
-cutover tests against a disposable PostgreSQL 18 instance and Vault on
-a supported local mount:
+Build Core and the two pre-cutover binaries with
+`--features custody-fault-injection`. Use `05fc6d5` for the legacy Filesystem
+seal and `f882822` for the legacy external seal. Run against disposable
+PostgreSQL 19.0 and a Vault on a supported local mount:
 
 ```sh
-python3 -B tests/filesystem_custody_cutover.py CUTOVER_BINARY LEGACY_BINARY
+python3 -B tests/filesystem_custody_cutover.py CUTOVER_BINARY LEGACY_FILESYSTEM_BINARY
 python3 -B tests/external_acquisition_acceptance.py SDK_FIXTURE PHP_REFERENCE \
-  CUTOVER_BINARY LEGACY_BINARY
+  CUTOVER_BINARY LEGACY_EXTERNAL_BINARY
 python3 -B tests/filesystem_restore_acceptance.py CUTOVER_BINARY
 ```
 

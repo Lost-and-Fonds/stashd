@@ -586,7 +586,7 @@ mod tests {
     use crate::operations::{WorkKey, admit_saved};
 
     #[tokio::test]
-    #[ignore = "requires a disposable migrated PostgreSQL 18 database; use tests/persistence_acceptance.py"]
+    #[ignore = "requires a disposable migrated PostgreSQL database; use tests/persistence_acceptance.py"]
     async fn conditional_transitions_and_rollback() -> Result<()> {
         let url = std::env::var("DATABASE_URL").expect("disposable PostgreSQL URL");
         crate::configure()
@@ -602,7 +602,7 @@ mod tests {
                 .await?;
                 let worker = register_worker().await?;
                 let first = claim(worker, Duration::from_secs(30)).await?.unwrap();
-                assert_eq!(first.assignment.to_string(), assignment);
+                assert_eq!(first.assignment, assignment);
                 assert_eq!(first.input(), input);
                 assert!(claim(worker, Duration::from_secs(30)).await?.is_none());
 

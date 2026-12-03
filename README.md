@@ -10,20 +10,21 @@ the [decisions](docs/decisions.md), [coverage matrix](docs/coverage.md), and
 ## Isolated development
 
 Requires Linux with `openat2`, Rust (pinned by `rust-toolchain.toml`), Podman,
-and PostgreSQL 18. The example below sets up an explicitly named private
+and PostgreSQL 19.0. The example below sets up an explicitly named private
 development database container on a randomly allocated loopback port. It does
 not connect to, stop, or reconfigure another PostgreSQL server.
 
 ```sh
-podman run --detach --pull=never --name stashd-core-rust-dev \
+podman pull docker.io/library/postgres:19.0-alpine
+podman run --detach --pull=never --name stashd-core-rust-dev-19 \
   --publish 127.0.0.1::5432 --env POSTGRES_USER=stashd_rust \
   --env POSTGRES_PASSWORD=stashd_rust_local --env POSTGRES_DB=stashd_rust_dev \
-  docker.io/library/postgres:18.7-alpine
-port=$(podman port stashd-core-rust-dev 5432 | cut -d: -f2)
+  docker.io/library/postgres:19.0-alpine
+port=$(podman port stashd-core-rust-dev-19 5432 | cut -d: -f2)
 export DB_CONNECTION=postgres
 export DATABASE_URL="postgresql://stashd_rust:stashd_rust_local@127.0.0.1:$port/stashd_rust_dev"
-mkdir -p .local/vault
-export VAULT_ROOT="$PWD/.local/vault"
+mkdir -p .local/vault-pg19
+export VAULT_ROOT="$PWD/.local/vault-pg19"
 cargo build --locked
 target/debug/stashd-core migrate
 target/debug/stashd-core vault:init
@@ -62,12 +63,13 @@ Commands implemented so far:
 - `stash:create`, `stash:input:attach` and `stash:items` manage and page through discovered membership and verified archival availability.
 - `broadcast:create filesystem <absolute-root>` configures a destination. `stash:broadcast:select <stash> <broadcast>` freezes preserved Item versions. `broadcast:build` admits the selection and `broadcast:publication` shows completed reports.
 
-The [acceptance run](docs/verification.md) provisions its own PostgreSQL 18 and
+The [acceptance run](docs/verification.md) provisions its own PostgreSQL 19.0 and
 physical fixture directories. Do not point it at the development database or
 an existing Vault.
 
 See [storage requirements](docs/storage.md) for local volumes and containers,
-and [migration readiness](docs/migration.md) before considering a PHP cutover.
+and [migration readiness](docs/migration.md) for the disposable PostgreSQL
+18-to-19 rehearsal and the separate PHP cutover gates.
 
 For the external Input probe/resolve slice, create a private store and import
 an operator-prepared package:

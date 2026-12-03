@@ -25,6 +25,18 @@ const ROOT_MARKER: &str = "0=ocfl_1.1";
 const ROOT_DECLARATION: &[u8] = b"ocfl_1.1\n";
 const LAYOUT: &str = "0004-hashed-n-tuple-storage-layout";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Newtype)]
+#[serde(transparent)]
+pub(crate) struct VaultId(pub(crate) String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Newtype)]
+#[serde(transparent)]
+pub(crate) struct ItemObjectId(pub(crate) String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Newtype)]
+#[serde(transparent)]
+pub(crate) struct AssetObjectId(pub(crate) String);
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultIdentity {
