@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -18,8 +19,9 @@ use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
 use super::capacity::{Admission, CapacityConfig};
+use super::helper::Helpers;
 use super::http::{Http, HttpConfig};
-use super::packages::{Input, Packages};
+use super::packages::Packages;
 use super::progressive::Session as Progressive;
 use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
@@ -198,8 +200,14 @@ async fn invoke(
     services: Services<'_, impl CommitDiscovery + Send>,
     stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<Value> {
-    if deadline.is_zero() || deadline > Duration::from_secs(60) {
-        return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
+    let maximum = match &services {
+        Services::Progressive(_) => Duration::from_secs(1800),
+        _ => Duration::from_secs(60),
+    };
+    if deadline.is_zero() || deadline > maximum {
+        return Err(Error::msg(
+            "Plugin timeout is outside the supported interval",
+        ));
     }
     let selected = revision.clone();
     let selected_plugin = plugin.clone();
@@ -271,7 +279,22 @@ async fn invoke(
         // The Operations worker drains its claimed Attempt at shutdown.
         None
     };
-    let (mut child, info, ready) = sandbox(input, admission.as_ref())?;
+    let root = input.root;
+    let exe = Path::new("/plugin").join(input.executable);
+    let mut helpers = Helpers::new(
+        root.clone(),
+        admission
+            .as_ref()
+            .map(|admission| admission.placement.try_clone())
+            .transpose()?,
+    );
+    let (mut child, info, ready) = sandbox(
+        &root,
+        &exe,
+        &[],
+        admission.as_ref().map(|a| &a.placement),
+        false,
+    )?;
     crate::operations::capacity::external_started();
     // The launcher is already a member of the reserved group by the time
     // spawn returns. Other processes can now count its physical reservation.
@@ -294,7 +317,7 @@ async fn invoke(
     drop(ready);
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut())) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut(), &mut helpers)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = async {
@@ -309,13 +332,14 @@ async fn invoke(
     telemetry::measure(
         Activity::PluginTeardown,
         async {
+            let drained = helpers.close().await;
             stop_namespace(&namespace, &mut child).await?;
             if let Some(group) = plugin_lock {
                 task::spawn_blocking(move || wait_for_empty_cgroup(&group))
                     .await
                     .map_err(|_| TeardownFailed)??;
             }
-            Ok(())
+            drained
         },
         |result| {
             if result.is_ok() {
@@ -366,7 +390,10 @@ fn wait_for_empty_cgroup(group: &std::fs::File) -> Result<()> {
     }
 }
 
-async fn namespace_pidfd(info: tokio::net::UnixStream, launcher: u32) -> Result<AsyncFd<OwnedFd>> {
+pub(super) async fn namespace_pidfd(
+    info: tokio::net::UnixStream,
+    launcher: u32,
+) -> Result<AsyncFd<OwnedFd>> {
     #[derive(Deserialize)]
     struct Namespace {
         #[serde(rename = "child-pid")]
@@ -399,7 +426,7 @@ async fn namespace_pidfd(info: tokio::net::UnixStream, launcher: u32) -> Result<
     )
 }
 
-async fn stop_launcher(child: &mut Child) -> Result<()> {
+pub(super) async fn stop_launcher(child: &mut Child) -> Result<()> {
     if child.try_wait().map_err(|_| TeardownFailed)?.is_none() {
         child.start_kill().map_err(|_| TeardownFailed)?;
         tokio::time::timeout(NAMESPACE_TIMEOUT, child.wait())
@@ -410,7 +437,7 @@ async fn stop_launcher(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Result<()> {
+pub(super) async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Result<()> {
     match pidfd_send_signal(namespace.get_ref(), Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
         Err(error) => {
@@ -445,9 +472,12 @@ async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Resu
     Ok(())
 }
 
-fn sandbox(
-    input: Input,
-    admission: Option<&Admission>,
+pub(super) fn sandbox(
+    root: &Path,
+    executable: &Path,
+    arguments: &[String],
+    placement: Option<&File>,
+    helper: bool,
 ) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
     let (reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
@@ -456,7 +486,7 @@ fn sandbox(
     let (gated, ready) = UnixStream::pair()?;
     let gate_fd = gated.as_raw_fd();
     let parent = std::process::id() as i32;
-    let placement = admission.map(|admission| admission.placement.as_raw_fd());
+    let placement = placement.map(AsRawFd::as_raw_fd);
     let mut command = Command::new("/usr/bin/prlimit");
     command
         .args([
@@ -483,7 +513,11 @@ fn sandbox(
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if helper {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true);
     for path in RUNTIME_MOUNTS {
         if Path::new(path).is_dir() {
@@ -500,7 +534,7 @@ fn sandbox(
             "/tmp",
             "--ro-bind",
         ])
-        .arg(input.root)
+        .arg(root)
         .args([
             "/plugin",
             "--chdir",
@@ -516,7 +550,8 @@ fn sandbox(
             "",
             "--",
         ])
-        .arg(Path::new("/plugin").join(input.executable));
+        .arg(executable)
+        .args(arguments);
     // SAFETY: only Linux syscalls and errno handling run after fork. Keep
     // the stdlib error pipe until exec and pass only the two launcher FDs.
     unsafe {
@@ -599,6 +634,7 @@ async fn exchange(
     invocation: &str,
     mut services: Services<'_, impl CommitDiscovery + Send>,
     mut http: Option<&mut Http>,
+    helpers: &mut Helpers,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -728,6 +764,26 @@ async fn exchange(
                         let staging = match &mut services {
                             Services::Staging(staging) => staging,
                             Services::Progressive(session) => {
+                                if Helpers::handles(capability, &params) {
+                                    let overhead = serde_json::to_vec(&callback(
+                                        &id,
+                                        invocation,
+                                        Value::Null,
+                                    ))?
+                                    .len()
+                                        - 4;
+                                    let value = helpers
+                                        .call(
+                                            session,
+                                            capability,
+                                            params,
+                                            (limit as usize).saturating_sub(overhead),
+                                        )
+                                        .await?;
+                                    write_frame(&mut send, limit, callback(&id, invocation, value))
+                                        .await?;
+                                    continue;
+                                }
                                 if Progressive::handles(capability, &params) {
                                     let overhead = serde_json::to_vec(&callback(
                                         &id,

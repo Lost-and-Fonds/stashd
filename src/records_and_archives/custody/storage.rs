@@ -120,12 +120,29 @@ pub(crate) struct StagingAllocation {
     parent: File,
     root: File,
     name: String,
+    limits: PreparationLimits,
     _preparations: File,
 }
 
 impl StagingAllocation {
     pub(crate) fn tempfile(&self) -> std::io::Result<File> {
         tempfile::tempfile_in(descriptor_path(&self.directory))
+    }
+
+    pub(crate) fn resize(&self, bytes: u64) -> Result<()> {
+        let _budget = lock(
+            &self.root,
+            "preparation-budget.lock",
+            FlockOperation::LockExclusive,
+        )?;
+        let prior: u64 = decode(&small(read_immutable(&self.directory, "allocation.json")?)?)?;
+        if bytes == prior {
+            return Ok(());
+        }
+        if bytes > prior {
+            check_budget(&self.parent, &self.name, bytes, self.limits, false)?;
+        }
+        install_allocation(&self.directory, bytes, Install::Replace)
     }
 }
 
@@ -274,68 +291,30 @@ impl Storage {
         limits: PreparationLimits,
     ) -> Result<File> {
         let _budget = self.budget_lock()?;
-        let mut charged = bytes.saturating_add(PREPARATION_METADATA);
-        let mut pending = charged;
-        for (index, entry) in entries(&self.prepared)?.enumerate() {
-            if index + 1 >= limits.entries {
-                return Err(failure(
-                    FailureKind::Capacity,
-                    "Custody preparation entry limit reached",
-                ));
-            }
-            let name = entry?;
-            let directory = directory(&self.prepared, &name, false, true)?;
-            let charge = match read_immutable(&directory, "allocation.json") {
-                Ok(file) => decode::<u64>(&small(file)?)?,
-                Err(error) if is_missing(&error) => {
-                    match open_regular(&directory, "payload", OFlags::RDONLY) {
-                        Ok(payload) => payload.metadata()?.len(),
-                        Err(error) if is_missing(&error) => 0,
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(error) => return Err(error),
-            };
-            charged = charged
-                .saturating_add(PREPARATION_METADATA)
-                .saturating_add(charge);
-            if name.starts_with(".partial-") {
-                pending = pending.saturating_add(charge);
-            }
-        }
-        if charged > limits.charged_bytes {
-            return Err(failure(
-                FailureKind::Capacity,
-                "Custody preparation byte limit reached",
-            ));
-        }
-        let space = fs::fstatvfs(&self.prepared)?;
-        if space.f_bavail.saturating_mul(space.f_frsize)
-            < pending.saturating_add(limits.minimum_free_bytes)
-        {
-            return Err(failure(
-                FailureKind::Capacity,
-                "Custody filesystem lacks preparation headroom",
-            ));
-        }
+        check_budget(&self.prepared, name, bytes, limits, true)?;
         fs::mkdirat(&self.prepared, name, Mode::RWXU)?;
         let directory = directory(&self.prepared, name, false, true)?;
-        write_record(&directory, "allocation.json", &bytes)?;
+        install_allocation(&directory, bytes, Install::Append)?;
         self.prepared.sync_all()?;
         Ok(directory)
     }
 
-    pub(super) fn staging(&self, bytes: u64) -> Result<StagingAllocation> {
+    pub(super) fn staging(
+        &self,
+        bytes: u64,
+        limits: PreparationLimits,
+    ) -> Result<StagingAllocation> {
         let preparations = self.preparation_lock(false)?;
         let parent = self.prepared.try_clone()?;
         let root = self.root.try_clone()?;
         let name = format!(".partial-{}", Uuid::new_v4());
-        let directory = self.reserve_preparation(&name, bytes, self.limits)?;
+        let directory = self.reserve_preparation(&name, bytes, limits)?;
         Ok(StagingAllocation {
             directory,
             parent,
             root,
             name,
+            limits,
             _preparations: preparations,
         })
     }
@@ -525,6 +504,72 @@ impl Storage {
         self.prepared.sync_all()?;
         Ok(())
     }
+}
+
+fn install_allocation(directory: &File, bytes: u64, mode: Install) -> Result<()> {
+    write(
+        directory,
+        "allocation.json",
+        &serde_json::to_vec(&bytes)?,
+        mode,
+    )
+}
+
+fn check_budget(
+    parent: &File,
+    replaced: &str,
+    bytes: u64,
+    limits: PreparationLimits,
+    creating: bool,
+) -> Result<()> {
+    let mut charged = bytes.saturating_add(PREPARATION_METADATA);
+    let mut pending = charged;
+    for (index, entry) in entries(parent)?.enumerate() {
+        if index + usize::from(creating) >= limits.entries {
+            return Err(failure(
+                FailureKind::Capacity,
+                "Custody preparation entry limit reached",
+            ));
+        }
+        let name = entry?;
+        if name == replaced {
+            continue;
+        }
+        let directory = directory(parent, &name, false, true)?;
+        let charge = match read_immutable(&directory, "allocation.json") {
+            Ok(file) => decode::<u64>(&small(file)?)?,
+            Err(error) if is_missing(&error) => {
+                match open_regular(&directory, "payload", OFlags::RDONLY) {
+                    Ok(payload) => payload.metadata()?.len(),
+                    Err(error) if is_missing(&error) => 0,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        charged = charged
+            .saturating_add(PREPARATION_METADATA)
+            .saturating_add(charge);
+        if name.starts_with(".partial-") {
+            pending = pending.saturating_add(charge);
+        }
+    }
+    if charged > limits.charged_bytes {
+        return Err(failure(
+            FailureKind::Capacity,
+            "Custody preparation byte limit reached",
+        ));
+    }
+    let space = fs::fstatvfs(parent)?;
+    if space.f_bavail.saturating_mul(space.f_frsize)
+        < pending.saturating_add(limits.minimum_free_bytes)
+    {
+        return Err(failure(
+            FailureKind::Capacity,
+            "Custody filesystem lacks preparation headroom",
+        ));
+    }
+    Ok(())
 }
 
 fn is_missing(error: &Error) -> bool {

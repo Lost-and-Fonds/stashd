@@ -1,18 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use laravel::{Error, Result, task};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::discovery::{deficiencies, metadata};
 use super::http::{self, Http};
 use super::rpc::{canonical_u64, record};
-use crate::records_and_archives::custody::StagingAllocation;
+use crate::records_and_archives::custody::{Client, Grant, ScopeId, StagingAllocation};
 
 const AREA: &str = "stashd:plugin/io-host.staging-area";
 const WRITER: &str = "stashd:plugin/io-host.staged-writer";
@@ -25,9 +25,22 @@ const MAX_RESOURCES: usize = 64;
 pub(crate) struct Staging {
     resources: HashMap<String, Resource>,
     finished: HashMap<String, Artifact>,
-    written: u64,
-    reserved: u64,
+    written: Arc<Mutex<u64>>,
     allocation: Option<Arc<StagingAllocation>>,
+    disk: Option<Disk>,
+}
+
+#[derive(Clone)]
+pub(super) struct Disk {
+    pub client: Arc<Client>,
+    pub scope: ScopeId,
+    pub grant: Grant,
+}
+
+impl Disk {
+    pub(super) fn allocate(&self, bytes: u64) -> Result<StagingAllocation> {
+        self.client.staging(self.scope, self.grant, bytes)
+    }
 }
 
 enum Resource {
@@ -37,24 +50,28 @@ enum Resource {
     HttpClient,
 }
 
-struct Writer {
-    file: tokio::fs::File,
+pub(super) struct Writer {
+    file: Arc<File>,
+    allocation: Option<Arc<StagingAllocation>>,
     media: Value,
     metadata: Value,
     size: u64,
     binding: Option<WriterBinding>,
+    temporary_bytes: Arc<Mutex<u64>>,
 }
 
 pub(super) struct WriterBinding {
     pub(super) id: String,
-    pub(super) remaining: Weak<AtomicU64>,
+    pub(super) remaining: Weak<Mutex<Option<u64>>>,
     pub(super) exact: Option<u64>,
+    pub(super) allocation: Arc<StagingAllocation>,
 }
 
-struct Stream {
+pub(super) struct Stream {
     file: Arc<File>,
     position: u64,
     remaining: u64,
+    _allocation: Option<Arc<StagingAllocation>>,
 }
 
 struct Artifact {
@@ -62,6 +79,7 @@ struct Artifact {
     receipt: Value,
     size: u64,
     reservation: Option<String>,
+    allocation: Option<Arc<StagingAllocation>>,
 }
 
 pub(crate) struct Adopted {
@@ -75,18 +93,12 @@ pub(super) enum Response {
 }
 
 impl Staging {
-    pub(super) fn progressive(allocation: StagingAllocation) -> Self {
+    pub(super) fn progressive(allocation: StagingAllocation, disk: Disk) -> Self {
         Self {
             allocation: Some(Arc::new(allocation)),
+            disk: Some(disk),
             ..Self::default()
         }
-    }
-
-    pub(super) fn reserve_bytes(&mut self, reserved: u64) -> u64 {
-        self.reserved = reserved;
-        MAX_BYTES
-            .saturating_sub(self.written)
-            .saturating_sub(reserved)
     }
 
     pub(super) async fn create_writer(
@@ -102,8 +114,12 @@ impl Staging {
         if self.resources.len() >= MAX_RESOURCES || self.finished.len() >= MAX_RESOURCES {
             return Ok(None);
         }
-        let allocation = self.allocation.clone();
-        let file = task::spawn_blocking(move || match allocation {
+        let allocation = binding
+            .as_ref()
+            .map(|binding| binding.allocation.clone())
+            .or_else(|| self.allocation.clone());
+        let storage = allocation.clone();
+        let file = task::spawn_blocking(move || match storage {
             Some(allocation) => allocation.tempfile(),
             None => tempfile::tempfile(),
         })
@@ -111,16 +127,45 @@ impl Staging {
         Ok(Some(self.allocate(
             WRITER,
             Resource::Writer(Some(Box::new(Writer {
-                file: tokio::fs::File::from_std(file),
+                file: Arc::new(file),
+                allocation,
                 media: media.clone(),
                 metadata: facets.clone(),
                 size: 0,
                 binding,
+                temporary_bytes: self.written.clone(),
             }))),
         )))
     }
 
-    pub(super) fn checkpoint_file(&self, descriptor: &Value, reservation: &str) -> Result<File> {
+    pub(super) fn take_writer(&mut self, value: &Value) -> Result<Option<Box<Writer>>> {
+        self.resource(value, WRITER)?;
+        let (_, id) = handle(value)?;
+        let Some(Resource::Writer(writer)) = self.resources.remove(id) else {
+            unreachable!()
+        };
+        Ok(writer)
+    }
+
+    pub(super) fn return_writer(&mut self, writer: Box<Writer>) -> Value {
+        // At most one owned writer returns per bounded helper resource.
+        self.allocate(WRITER, Resource::Writer(Some(writer)))
+    }
+
+    pub(super) fn take_stream(&mut self, value: &Value) -> Result<Stream> {
+        self.resource(value, STREAM)?;
+        let (_, id) = handle(value)?;
+        let Some(Resource::Stream(stream)) = self.resources.remove(id) else {
+            unreachable!()
+        };
+        Ok(stream)
+    }
+
+    pub(super) fn checkpoint_file(
+        &self,
+        descriptor: &Value,
+        reservation: &str,
+    ) -> Result<(File, Arc<StagingAllocation>)> {
         let reference = validate_receipt(descriptor)?;
         let artifact = self
             .finished
@@ -132,7 +177,10 @@ impl Staging {
             .ok_or_else(|| {
                 Error::msg("Checkpoint requires this reservation's exact staged descriptor")
             })?;
-        Ok(artifact.file.try_clone()?)
+        Ok((
+            artifact.file.try_clone()?,
+            artifact.allocation.clone().expect("reservation allocation"),
+        ))
     }
 
     fn allocate(&mut self, kind: &str, resource: Resource) -> Value {
@@ -207,54 +255,20 @@ impl Staging {
                     .map(|byte| byte.as_u64().and_then(|number| u8::try_from(number).ok()))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| Error::msg("Invalid WIT byte value"))?;
-                if self.allocation.is_some() {
-                    use crate::operations::telemetry::{self, AcquisitionProgress};
-                    telemetry::acquisition_progress(
-                        AcquisitionProgress::BytesReceived,
-                        bytes.len() as u64,
-                    );
-                }
-                let remaining = MAX_BYTES - self.written;
-                let regular = remaining.saturating_sub(self.reserved);
+                let progressive = self.allocation.is_some();
                 let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
                     unreachable!()
                 };
                 let Some(mut opened) = writer.take() else {
                     return Ok(Response::Json(failed("Writer is closed")));
                 };
-                let size = bytes.len() as u64;
-                let held = opened
-                    .binding
-                    .as_ref()
-                    .and_then(|binding| binding.remaining.upgrade());
-                let allowed = match &opened.binding {
-                    Some(binding) => held.as_ref().is_some_and(|held| {
-                        size <= held.load(Ordering::Relaxed)
-                            && size <= remaining
-                            && binding
-                                .exact
-                                .is_none_or(|exact| opened.size + size <= exact)
-                    }),
-                    None => size <= regular,
-                };
-                if !allowed {
-                    json!({"error":"denied"})
-                } else if opened.file.write_all(&bytes).await.is_err()
-                    || opened.file.flush().await.is_err()
-                {
-                    failed("Staging write failed")
-                } else {
-                    opened.size += size;
-                    *writer = Some(opened);
-                    self.written += size;
-                    if let Some(held) = held {
-                        held.fetch_sub(size, Ordering::Relaxed);
+                match opened.append(&bytes, progressive).await {
+                    Ok(()) => {
+                        *writer = Some(opened);
+                        json!({"ok":null})
                     }
-                    crate::operations::telemetry::acquisition_bytes(
-                        crate::operations::telemetry::AcquisitionPhase::ExternalStaging,
-                        size,
-                    );
-                    json!({"ok":null})
+                    Err(AppendError::Denied) => json!({"error":"denied"}),
+                    Err(AppendError::Io) => failed("Staging write failed"),
                 }
             }
             "stashd:plugin/io-host.staged-writer.finish" if acquisition => {
@@ -263,18 +277,11 @@ impl Staging {
                 let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
                     unreachable!()
                 };
-                let Some(mut opened) = writer.take() else {
+                let Some(opened) = writer.take() else {
                     return Ok(Response::Json(failed("Writer is closed")));
                 };
-                if !can_finish
-                    || opened
-                        .binding
-                        .as_ref()
-                        .is_some_and(|binding| binding.remaining.strong_count() == 0)
-                {
+                if !can_finish || !opened.is_live().await {
                     json!({"error":"denied"})
-                } else if opened.file.flush().await.is_err() {
-                    failed("Staging finish failed")
                 } else {
                     let reference = Uuid::new_v4().simple().to_string();
                     let receipt = json!({"reference":reference,"media-type":opened.media,
@@ -282,10 +289,11 @@ impl Staging {
                     self.finished.insert(
                         reference,
                         Artifact {
-                            file: Arc::new(opened.file.into_std().await),
+                            file: opened.file,
                             receipt: receipt.clone(),
                             size: opened.size,
-                            reservation: opened.binding.map(|binding| binding.id),
+                            reservation: opened.binding.as_ref().map(|binding| binding.id.clone()),
+                            allocation: opened.allocation,
                         },
                     );
                     if self.allocation.is_some() {
@@ -343,6 +351,12 @@ impl Staging {
         }
         let body = match body {
             Some(stream) => {
+                if stream.remaining > MAX_BYTES {
+                    return Ok(http::failure(
+                        "body-failed",
+                        "HTTP upload exceeds the buffered upload allowance",
+                    ));
+                }
                 if !http.charge(stream.remaining) {
                     return Ok(http::failure(
                         "body-failed",
@@ -362,7 +376,7 @@ impl Staging {
             }
             None => None,
         };
-        let received = match http.request(outgoing, body).await {
+        let received = match http.request(outgoing, body, self.disk.clone()).await {
             Ok(received) => received,
             Err(error) => return Ok(error),
         };
@@ -372,6 +386,7 @@ impl Staging {
                 file: Arc::new(received.file),
                 position: 0,
                 remaining: received.size,
+                _allocation: received.allocation,
             }),
         );
         Ok(json!({"ok":{"status":received.status,"headers":received.headers,"body":body}}))
@@ -399,6 +414,7 @@ impl Staging {
             file: Arc::clone(&artifact.file),
             position: offset,
             remaining: remaining.min(length.unwrap_or(remaining)),
+            _allocation: artifact.allocation.clone(),
         };
         Ok(json!({"ok": self.allocate(STREAM, Resource::Stream(stream))}))
     }
@@ -461,7 +477,100 @@ impl Resource {
     }
 }
 
+pub(super) enum AppendError {
+    Denied,
+    Io,
+}
+
+enum Quota {
+    Reserved(OwnedMutexGuard<Option<u64>>),
+    Temporary(OwnedMutexGuard<u64>),
+}
+
+impl Writer {
+    pub(super) async fn is_live(&self) -> bool {
+        if let Some(binding) = &self.binding {
+            return match binding.remaining.upgrade() {
+                Some(budget) => budget.lock().await.is_some(),
+                None => false,
+            };
+        }
+        true
+    }
+
+    pub(super) async fn append(
+        &mut self,
+        bytes: &[u8],
+        progressive: bool,
+    ) -> std::result::Result<(), AppendError> {
+        use crate::operations::telemetry::{self, AcquisitionPhase, AcquisitionProgress};
+        let size = bytes.len() as u64;
+        if progressive {
+            telemetry::acquisition_progress(AcquisitionProgress::BytesReceived, size);
+        }
+        let quota = if let Some(binding) = &self.binding {
+            let budget = binding.remaining.upgrade().ok_or(AppendError::Denied)?;
+            let budget = budget.lock_owned().await;
+            if budget.is_none_or(|available| size > available)
+                || binding.exact.is_some_and(|exact| self.size + size > exact)
+            {
+                return Err(AppendError::Denied);
+            }
+            Quota::Reserved(budget)
+        } else {
+            let written = self.temporary_bytes.clone().lock_owned().await;
+            if size > MAX_BYTES - *written {
+                return Err(AppendError::Denied);
+            }
+            Quota::Temporary(written)
+        };
+        let file = self.file.clone();
+        let charged = self.allocation.clone();
+        let offset = self.size;
+        let bytes = bytes.to_vec();
+        // A cancelled RPC wait cannot release a charge while a file write is still running.
+        task::spawn_blocking(move || {
+            let _charged = charged;
+            file.write_all_at(&bytes, offset)
+                .map_err(|_| AppendError::Io)?;
+            match quota {
+                Quota::Reserved(mut available) => {
+                    *available.as_mut().expect("live locked quota") -= size
+                }
+                Quota::Temporary(mut written) => *written += size,
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| AppendError::Io)??;
+        self.size += size;
+        telemetry::acquisition_bytes(AcquisitionPhase::ExternalStaging, size);
+        Ok(())
+    }
+}
+
 impl Stream {
+    pub(super) async fn pipe(
+        mut self,
+        mut output: tokio::process::ChildStdin,
+    ) -> std::io::Result<()> {
+        while self.remaining != 0 {
+            let count = self.remaining.min(65536) as usize;
+            let file = self.file.clone();
+            let position = self.position;
+            let bytes = task::spawn_blocking(move || {
+                let mut bytes = vec![0; count];
+                file.read_exact_at(&mut bytes, position)?;
+                Ok::<_, std::io::Error>(bytes)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            output.write_all(&bytes).await?;
+            self.position += count as u64;
+            self.remaining -= count as u64;
+        }
+        output.shutdown().await
+    }
     async fn read(&mut self, limit: usize) -> Result<Response> {
         if self.remaining == 0 {
             return Ok(Response::Json(json!({"ok":null})));

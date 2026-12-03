@@ -34,6 +34,7 @@ def setup(workspace, url, binary, deployment):
     vault.env.update(STASHD_PLUGIN_ROOT=str(store),
                      STASHD_OPERATIONS_LOCK=str(workspace / "worker.lock"),
                      STASHD_PLUGIN_CGROUP=str(deployment),
+                     STASHD_PLUGIN_HELPERS="head,timeout,cat,printf",
                      STASHD_CUSTODY_MAX_SCOPES="8192", STASHD_CUSTODY_MAX_ENTRIES="8192")
     (workspace / "worker.lock").write_text(f"{deployment}\n")
     cli(vault.env, "migrate", "--force")
@@ -54,7 +55,7 @@ def independently_verify(vault, result, reference):
     pin = result["item"]
     item_id = pin["object_id"]
     document = json.loads((object_path(vault.root, item_id) / pin["version"] / "content/item.json").read_bytes())
-    physical(vault.root, item_id, pin["version"])
+    physical(vault.root, item_id, json.loads((object_path(vault.root, item_id) / "inventory.json").read_bytes())["head"])
     marker = document["metadata"]["stashd.custody.capture"]
     assert marker["terminal"]["outcome"] == "complete"
     if reference:
@@ -62,7 +63,8 @@ def independently_verify(vault, result, reference):
     pins = {asset["object_id"]: asset for asset in document["pins"]}
     files = {}
     for asset_id, asset in pins.items():
-        inventory = physical(vault.root, asset_id, asset["version"])
+        head = json.loads((object_path(vault.root, asset_id) / "inventory.json").read_bytes())["head"]
+        inventory = physical(vault.root, asset_id, head)
         files[asset_id] = {
             name: object_path(vault.root, asset_id) / inventory["manifest"][digest][0]
             for digest, names in inventory["versions"][asset["version"]]["state"].items()
@@ -248,6 +250,199 @@ def lost_worker(vault, sql, revision, postgres):
     print("Lost checkpoint notification, PostgreSQL pause, worker death, archive and projection recovery: passed")
 
 
+def schedule(vault, revision, source):
+    id = reply(vault.env, "input:create-external", "notebook-input", revision, "input",
+               f"fixture:v020:{source}", "--producer-namespace", "notebook-demo-editions")["id"]
+    return reply(vault.env, "input:discover", id)["run_id"]
+
+
+def scope_for(sql, assignment):
+    return sql(f"SELECT transaction_id FROM acquisitions WHERE assignment_id='{assignment}'")
+
+
+def overlap(vault, revision, sql):
+    env = vault.env
+    run = schedule(vault, revision, "overlap/batch/1")
+    with vault.process("operations:work", pause="external-discovery-before-batch-ack") as worker:
+        stopped(worker)
+        assert sql(f"SELECT batches FROM discovery_runs WHERE id='{run}'") == "1"
+        reap(worker, signal.SIGKILL)
+    sql(f"UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second' "
+        f"WHERE demand_id IN (SELECT demands.id FROM demands JOIN discovery_runs ON discovery_runs.assignment_id=demands.assignment_id WHERE discovery_runs.id='{run}')")
+    with vault.authority(), child(env, "operations:work", "--watch", "--concurrency", "3", stdout=subprocess.DEVNULL) as worker:
+        await_state(lambda: sql(f"SELECT batches FROM discovery_runs WHERE id='{run}'") == "1")
+        assert sql(f"SELECT coverage IS NULL FROM discovery_runs WHERE id='{run}'") == "t"
+        assignment = reply(env, "input:acquire", run)["assignment_id"]
+        scope = scope_for(sql, assignment)
+        await_state(lambda: (vault.journal / "scopes" / f"{scope}.head.json").exists())
+        await_state(lambda: vault.submit("inspect", scope=scope)["accepted"] == 1)
+        assert sql(f"SELECT coverage IS NULL FROM discovery_runs WHERE id='{run}'") == "t"
+        await_state(lambda: reply(env, "operations:status", assignment)["state"] == "completed")
+        assert sql(f"SELECT coverage IS NULL FROM discovery_runs WHERE id='{run}'") == "t"
+        seen = decisions(vault, scope)
+        assert [entry["observation"]["basis"] for entry in seen if entry["kind"] == "import-discovery" and entry["observation"]] == [
+            "overlapping-edition", "overlapping-edition", "overlapping-edition",
+        ]
+        row, = pages(env, "input:acquisitions", run)
+        assert independently_verify(vault, row["result"], None) == 2
+        await_state(lambda: sql(f"SELECT batches FROM discovery_runs WHERE id='{run}'") == "4")
+        worker.send_signal(signal.SIGTERM)
+        worker.communicate(timeout=15)
+        assert worker.returncode == 0
+    print("Discovery and acquisition overlapped; late expectations imported; invalid batch rolled back and Item sealed before terminal Discovery")
+
+
+def follow_up(vault, revision, sql):
+    env = vault.env
+    with vault.authority():
+        run = schedule(vault, revision, "retry/batch/1")
+        reply(env, "operations:work")
+        prior = reply(env, "input:acquire", run)["assignment_id"]
+        original_scope = scope_for(sql, prior)
+        reply(env, "operations:work")
+        original, = pages(env, "input:acquisitions", run)
+        assert original["status"] == "partial", original
+        successor = reply(env, "input:retry-missing", prior)["assignment_id"]
+        assert successor != prior and reply(env, "input:retry-missing", prior)["assignment_id"] == successor
+        scope = scope_for(sql, successor)
+        assert scope != original_scope
+        with vault.process("operations:work", pause="acquisition-before-checkpoint-reply") as worker:
+            stopped(worker)
+            facts = vault.submit("inspect", scope=scope)
+            assert facts["accepted"] == 1
+            reap(worker, signal.SIGKILL)
+        group = Path(env["STASHD_PLUGIN_CGROUP"]) / hashlib.sha256(b"notebook-input").hexdigest()
+        await_state(lambda: not (group / "cgroup.procs").read_text().strip())
+        vault.submit("revoke", scope=scope, grant=facts["live_grant"])
+        sql(f"UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second' "
+            f"WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{successor}')")
+        reply(env, "operations:work")
+        current, = pages(env, "input:acquisitions", run)
+        assert current["status"] == "preserved", (current, reply(env, "operations:status", successor))
+        assert current["result"]["item"]["version"] == "v2"
+        assert independently_verify(vault, current["result"], None) == 2
+        final_accepts = [entry["accepted"]["receipt"]["key"]["component"] for entry in decisions(vault, scope)
+                         if entry["kind"] == "accept"]
+        assert final_accepts == ["metadata"]
+        assert reply(env, "operations:status", prior)["demands"][0]["result"] == original["result"]
+        run = schedule(vault, revision, "retry/incompatible/1")
+        reply(env, "operations:work")
+        prior = reply(env, "input:acquire", run)["assignment_id"]
+        reply(env, "operations:work")
+        successor = reply(env, "input:retry-missing", prior)["assignment_id"]
+        reply(env, "operations:work")
+        assert reply(env, "operations:status", successor)["state"] == "failed"
+        assert vault.submit("inspect", scope=scope_for(sql, successor))["accepted"] == 0
+        prior_item = reply(env, "operations:status", prior)["demands"][0]["result"]["item"]
+        assert json.loads((object_path(vault.root, prior_item["object_id"]) / "inventory.json").read_bytes())["head"] == "v1"
+        run = schedule(vault, revision, "plain/stopped/1")
+        reply(env, "operations:work")
+        prior = reply(env, "input:acquire", run)["assignment_id"]
+        scope = scope_for(sql, prior)
+        with vault.process("operations:work", pause="acquisition-before-checkpoint-reply") as worker:
+            stopped(worker)
+            cli(env, "operations:cancel", prior)
+            assert vault.submit("inspect", scope=scope)["stopped"]
+            reap(worker, signal.SIGKILL)
+        group = Path(env["STASHD_PLUGIN_CGROUP"]) / hashlib.sha256(b"notebook-input").hexdigest()
+        await_state(lambda: not (group / "cgroup.procs").read_text().strip())
+        cli(env, "input:reconcile-acquisition", prior)
+        successor = reply(env, "input:resume-acquisition", prior)["assignment_id"]
+        assert successor != prior and scope_for(sql, successor) == scope
+        assert reply(env, "input:resume-acquisition", prior)["assignment_id"] == successor
+        reply(env, "operations:work")
+        current, = pages(env, "input:acquisitions", run)
+        assert current["status"] == "preserved", current
+        assert independently_verify(vault, current["result"], None) == 3
+        assert [e["kind"] for e in decisions(vault, scope)].count("confirm-resume") == 1
+        assert sql(f"SELECT count(*) FROM attempts JOIN demands ON demand_id=demands.id "
+                   f"WHERE assignment_id='{prior}' AND outcome='cancelled'") == "1"
+    print("Retry Missing used an independent gap-only scope; explicit Resume crossed the permanent stop with original receipts and Attempt history")
+
+
+def stream_trial(vault, revision, sql, mode, size):
+    env = {**vault.env, "LOG_LEVEL": "debug", "LOG_CHANNEL": "stderr"}
+    with vault.authority() as authority:
+        start = time.monotonic()
+        run = schedule(vault, revision, f"{mode}/{size}/1")
+        reply(env, "operations:work")
+        assignment = reply(env, "input:acquire", run)["assignment_id"]
+        scope = scope_for(sql, assignment)
+        log = vault.root.parent / "stream-worker.log"
+        pause = {**env, "STASHD_PUBLICATION_PAUSE": "acquisition-writer-finished"}
+        with log.open("w") as errors, child(pause, "operations:work", stderr=errors) as worker:
+            await_state(lambda: worker.poll() is not None
+                        or "\nState:\tT" in Path(f"/proc/{worker.pid}/status").read_text(), 150)
+            assert worker.poll() is None, log.read_text()[-6000:]
+            charges = sorted(json.loads(path.read_bytes()) for path in
+                             (vault.journal / "prepared").glob(".partial-*/allocation.json"))
+            assert max(size, 65536) in charges, charges
+            staged_at = time.monotonic()
+            worker.send_signal(signal.SIGCONT)
+            peak_worker = profile(worker.pid)
+            worker.communicate(timeout=180)
+            assert worker.returncode == 0, log.read_text()[-6000:]
+        if mode == "helper-resume":
+            sql(f"UPDATE demands SET available_at=clock_timestamp() WHERE assignment_id='{assignment}'")
+            with log.open("a") as errors, child(env, "operations:work", stderr=errors) as worker:
+                worker.communicate(timeout=180)
+                assert worker.returncode == 0, log.read_text()[-6000:]
+        row, = pages(env, "input:acquisitions", run)
+        assert row["status"] == "preserved", row
+        elapsed = time.monotonic() - start
+        item = row["result"]["item"]
+        record = json.loads((object_path(vault.root, item["object_id"]) / item["version"] / "content/item.json").read_bytes())
+        component, = record["metadata"]["stashd.custody.capture"]["components"]
+        pin, = record["pins"]
+        directory = object_path(vault.root, pin["object_id"])
+        inventory = json.loads((directory / "inventory.json").read_bytes())
+        digest = next(digest for digest, names in inventory["versions"][pin["version"]]["state"].items()
+                      if component["file"] in names)
+        path = directory / inventory["manifest"][digest][0]
+        assert path.stat().st_size == size
+        with path.open("rb") as file:
+            assert hashlib.file_digest(file, "sha512").hexdigest() == digest == component["sha512"]
+        assert vault.submit("inspect", scope=scope)["accepted"] == 1
+        assert not list((vault.journal / "prepared").iterdir())
+        received = sum(map(int, re.findall(r"Progressive acquisition progress progress=BytesReceived increase=(\d+)", log.read_text())))
+        assert received == size, (received, size)
+        print(json.dumps({
+            "mode": mode, "bytes": size, "clearance_seconds": round(elapsed, 3),
+            "seconds_to_finished_writer": round(staged_at - start, 3), "disk_charges_at_finish": charges,
+            "worker_peak_rss_at_finish_kib": peak_worker, "custody_peak_rss_kib": profile(authority.pid),
+            "reacquired_bytes": received - size,
+        }), flush=True)
+
+
+def lost_helper(vault, revision, sql):
+    env = vault.env
+    with vault.authority():
+        run = schedule(vault, revision, "helper/33554432/1")
+        reply(env, "operations:work")
+        prior = reply(env, "input:acquire", run)["assignment_id"]
+        scope = scope_for(sql, prior)
+        group = Path(env["STASHD_PLUGIN_CGROUP"]) / hashlib.sha256(b"notebook-input").hexdigest()
+        with vault.process("operations:work", pause="acquisition-helper-started") as worker:
+            stopped(worker)
+            await_state(lambda: len((group / "cgroup.procs").read_text().splitlines()) >= 5)
+            cli(env, "operations:cancel", prior)
+            assert vault.submit("inspect", scope=scope)["accepted"] == 0
+            reap(worker, signal.SIGKILL)
+        await_state(lambda: not (group / "cgroup.procs").read_text().strip())
+        assert vault.submit("collect")["removed"] >= 2
+        cli(env, "input:reconcile-acquisition", prior)
+        successor = reply(env, "input:resume-acquisition", prior)["assignment_id"]
+        assert successor != prior and scope_for(sql, successor) == scope
+        with child(env, "operations:work") as worker:
+            _, errors = worker.communicate(timeout=150)
+            assert worker.returncode == 0, errors
+        status = reply(env, "operations:status", successor)
+        assert status["state"] == "completed", (status, errors, decisions(vault, scope))
+        assert vault.submit("inspect", scope=scope)["accepted"] == 1
+        assert not list((vault.journal / "prepared").iterdir())
+    print("Worker death with a helper holding a transferred writer drained the cgroup, retained no false custody and permitted explicit Resume")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -257,14 +452,20 @@ def main():
     parser.add_argument("--modes", nargs="+", choices=("plain", "interrupt", "incompatible"),
                         default=["plain", "interrupt", "incompatible"])
     parser.add_argument("--faults", action="store_true")
+    parser.add_argument("--extended", action="store_true", help="Run Discovery overlap and follow-up scenarios")
+    parser.add_argument("--sweep", nargs="+", metavar="MODE:BYTES")
+    parser.add_argument("--extended-only", action="store_true")
     args = parser.parse_args()
     acceptance.BIN = args.binary.resolve(strict=True)
     deployment = configure_cgroup()
-    group_limits(deployment, 16, 384 * 1024**2, 200000)
+    group_limits(deployment, 24, 384 * 1024**2, 200000)
     group = deployment / hashlib.sha256(b"notebook-input").hexdigest()
     group.mkdir()
     group_limits(group, 12, 192 * 1024**2, 100000)
-    for mode in args.modes:
+    discovery = group.with_name(group.name + ".discovery")
+    discovery.mkdir()
+    group_limits(discovery, 12, 192 * 1024**2, 100000)
+    for mode in ([] if args.extended_only else args.modes):
         count = 1 if mode == "incompatible" else args.items
         with tempfile.TemporaryDirectory(prefix=f"progressive-{mode}-", dir=args.vault_parent) as folder:
             with database() as (url, sql):
@@ -276,6 +477,18 @@ def main():
             with database(lifecycle=lifecycle) as (url, sql):
                 vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)
                 lost_worker(vault, sql, revision, lifecycle["container"])
+    if args.extended:
+        for witness in (overlap, follow_up, lost_helper):
+            with tempfile.TemporaryDirectory(prefix=f"progressive-{witness.__name__}-", dir=args.vault_parent) as folder:
+                with database() as (url, sql):
+                    vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)
+                    witness(vault, revision, sql)
+    for case in args.sweep or []:
+        mode, size = case.split(":")
+        with tempfile.TemporaryDirectory(prefix="progressive-stream-", dir=args.vault_parent) as folder:
+            with database() as (url, sql):
+                vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)
+                stream_trial(vault, revision, sql, mode, int(size))
 
 
 if __name__ == "__main__":

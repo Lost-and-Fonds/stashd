@@ -370,6 +370,10 @@ pub(crate) enum Request {
         grant: Grant,
         mutation: bool,
     },
+    Stage {
+        scope: ScopeId,
+        grant: Grant,
+    },
     ConfirmResume {
         scope: ScopeId,
         grant: Grant,
@@ -751,6 +755,12 @@ impl Service {
                     current.require_progressive_mutation()?;
                 }
                 Value::Null
+            }
+            Request::Stage { scope, grant } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                current.progressive()?;
+                json!(self.storage.limits)
             }
             Request::ConfirmResume {
                 scope,
@@ -1389,8 +1399,17 @@ impl Client {
         )
     }
 
-    pub(crate) fn staging(&self, bytes: u64) -> Result<StagingAllocation> {
-        self.storage.staging(bytes)
+    pub(crate) fn staging(
+        &self,
+        scope: ScopeId,
+        grant: Grant,
+        bytes: u64,
+    ) -> Result<StagingAllocation> {
+        if bytes > grant.maximum_bytes {
+            return Err(failure(FailureKind::Capacity, "Staging exceeds grant"));
+        }
+        let limits = self.call(Request::Stage { scope, grant })?;
+        self.storage.staging(bytes, limits)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Mutex;
 
 use laravel::{Error, Result, task};
 use serde::Serialize;
@@ -9,14 +9,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::rpc::record;
-use super::staging::{self, Staging, WriterBinding};
+use super::staging::{self, Disk, Staging, WriterBinding};
 use crate::records_and_archives::custody::progressive::{
     Change, Compatibility, Coverage, Descriptor, Entry, Intent, MAX_CHANGES, Page, Position, Stamp,
     Terminal, Update,
 };
 use crate::records_and_archives::custody::{
     Binding, Client, Component, Continuation, Failure, FailureKind, Grant, Preparation,
-    PreparationId, Receipt, Request, ScopeId, progressive_asset_id,
+    PreparationId, Receipt, Request, ScopeId, StagingAllocation, progressive_asset_id,
 };
 
 const INPUT: &str = "stashd:plugin/input-host.";
@@ -41,7 +41,8 @@ pub(crate) struct Session {
 struct Reservation {
     key: Component,
     exact: Option<u64>,
-    remaining: Arc<AtomicU64>,
+    remaining: Arc<Mutex<Option<u64>>>,
+    allocation: Arc<StagingAllocation>,
     authorised: u64,
     opened: bool,
     prepared: Option<PreparationId>,
@@ -57,15 +58,23 @@ impl Session {
     ) -> Result<Self> {
         let storage = client.clone();
         let allocation = task::spawn_blocking(move || {
-            storage.staging(staging::MAX_BYTES.min(grant.maximum_bytes))
+            storage.staging(scope, grant, staging::MAX_BYTES.min(grant.maximum_bytes))
         })
         .await??;
+        let staging = Staging::progressive(
+            allocation,
+            Disk {
+                client: client.clone(),
+                scope,
+                grant,
+            },
+        );
         Ok(Self {
             client,
             scope,
             grant,
             binding,
-            staging: Staging::progressive(allocation),
+            staging,
             reservations: HashMap::new(),
             cursor: None,
             discovery,
@@ -99,6 +108,26 @@ impl Session {
             mutation: false,
         })
         .await
+    }
+
+    pub(super) async fn cancel_requested(&self) -> Result<bool> {
+        match self.require_live().await {
+            Ok(()) => Ok(false),
+            Err(error)
+                if error
+                    .downcast_ref::<Failure>()
+                    .is_some_and(|failure| failure.kind == FailureKind::Cancelled) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn helper_storage(&self, bytes: u64) -> Result<StagingAllocation> {
+        let client = self.client.clone();
+        let (scope, grant) = (self.scope, self.grant);
+        task::spawn_blocking(move || client.staging(scope, grant, bytes)).await?
     }
 
     pub(super) fn handles(method: &str, params: &Value) -> bool {
@@ -148,10 +177,18 @@ impl Session {
         if method == "stashd:plugin/rpc.resource-drop" {
             let fields = record(&params, &["resource"])?;
             let id = reservation_handle(&fields["resource"])?;
-            self.reservations
+            let reservation = self
+                .reservations
                 .remove(id)
                 .ok_or_else(invalid_reservation)?;
-            self.free();
+            let remaining = reservation
+                .remaining
+                .lock()
+                .await
+                .take()
+                .expect("live reservation");
+            let used = reservation.authorised - remaining;
+            task::spawn_blocking(move || reservation.allocation.resize(used)).await??;
             return Ok(Value::Null);
         }
         let mut method = method
@@ -317,23 +354,27 @@ impl Session {
             return Ok(refused("limit-exceeded"));
         }
         let desired = expectation.exact_bytes.unwrap_or(INITIAL_BYTES);
-        let authorised = self.free().min(desired).min(self.grant.maximum_bytes);
-        if authorised == 0 && desired != 0 {
+        if desired > self.grant.maximum_bytes {
             return Ok(refused("capacity"));
         }
+        let authorised = desired;
+        let client = self.client.clone();
+        let (scope, grant) = (self.scope, self.grant);
+        let allocation =
+            task::spawn_blocking(move || client.staging(scope, grant, authorised)).await??;
         let id = Uuid::new_v4().simple().to_string();
         self.reservations.insert(
             id.clone(),
             Reservation {
                 key,
                 exact: expectation.exact_bytes,
-                remaining: Arc::new(AtomicU64::new(authorised)),
+                remaining: Arc::new(Mutex::new(Some(authorised))),
+                allocation: Arc::new(allocation),
                 authorised,
                 opened: false,
                 prepared: None,
             },
         );
-        self.free();
         Ok(json!({"ok":{"tag":"reserved","value":{
             "reservation":{"$resource":{"type":RESERVATION,"id":id}},
             "authorised-bytes":authorised.to_string(),
@@ -351,7 +392,6 @@ impl Session {
             },
         )?;
         let id = reservation_handle(&fields["self"])?;
-        let free = self.free();
         let reservation = self
             .reservations
             .get_mut(id)
@@ -368,15 +408,15 @@ impl Session {
                 let Some(total) = reservation
                     .authorised
                     .checked_add(additional)
-                    .filter(|total| *total <= self.grant.maximum_bytes && additional <= free)
+                    .filter(|total| *total <= self.grant.maximum_bytes)
                 else {
                     return Ok(refused("capacity"));
                 };
+                let allocation = reservation.allocation.clone();
+                task::spawn_blocking(move || allocation.resize(total)).await??;
                 reservation.authorised = total;
-                reservation
-                    .remaining
-                    .fetch_add(additional, Ordering::Relaxed);
-                self.free();
+                let mut remaining = reservation.remaining.lock().await;
+                *remaining.as_mut().expect("live reservation") += additional;
                 Ok(json!({"ok":total.to_string()}))
             }
             "open-writer" => {
@@ -387,6 +427,7 @@ impl Session {
                     id: id.to_owned(),
                     exact: reservation.exact,
                     remaining: Arc::downgrade(&reservation.remaining),
+                    allocation: reservation.allocation.clone(),
                 };
                 let Some(writer) = self
                     .staging
@@ -399,7 +440,7 @@ impl Session {
                 Ok(json!({"ok":writer}))
             }
             "checkpoint" => {
-                let file = self.staging.checkpoint_file(&fields["artifact"], id)?;
+                let (file, charged) = self.staging.checkpoint_file(&fields["artifact"], id)?;
                 let descriptor = staged_descriptor(&fields["artifact"])?;
                 let continuation: Continuation = variant(&fields["continuation"])?;
                 if reservation
@@ -417,9 +458,12 @@ impl Session {
                             key: reservation.key.clone(),
                         };
                         let client = self.client.clone();
-                        let prepared =
-                            task::spawn_blocking(move || client.prepare_bundle(binding, file))
-                                .await??;
+                        let prepared = task::spawn_blocking(move || {
+                            let result = client.prepare_bundle(binding, file);
+                            drop(charged);
+                            result
+                        })
+                        .await??;
                         use crate::operations::telemetry::{self, AcquisitionPhase};
                         telemetry::acquisition_bytes(
                             AcquisitionPhase::ExternalPreparation,
@@ -445,15 +489,6 @@ impl Session {
             }
             _ => unreachable!(),
         }
-    }
-
-    fn free(&mut self) -> u64 {
-        let reserved = self
-            .reservations
-            .values()
-            .map(|reservation| reservation.remaining.load(Ordering::Relaxed))
-            .sum();
-        self.staging.reserve_bytes(reserved)
     }
 }
 
