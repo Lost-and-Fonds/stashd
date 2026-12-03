@@ -59,7 +59,12 @@ impl Policy {
         self.maximum
     }
 
-    pub(super) fn budget(&self, resources: &Resources, database: u32) -> Bundle {
+    pub(super) fn budget(
+        &self,
+        resources: &Resources,
+        database: u32,
+        reserved_memory: u64,
+    ) -> Bundle {
         let group = resources.cgroup.as_ref();
         let cpu = resources
             .affinity_millicores
@@ -76,9 +81,14 @@ impl Policy {
                 .and_then(|group| group.visible_memory_limit_bytes.minimum)
                 .unwrap_or(memory),
         );
+        let headroom = self.memory_headroom * MIB;
+        let observed = memory_available(resources)
+            .map(|available| reserved_memory.saturating_add(available.saturating_sub(headroom)));
         Bundle {
             cpu_millicores: (cpu * (100 - self.cpu_headroom) / 100).max(u64::from(cpu > 0)),
-            memory_bytes: memory.saturating_sub(self.memory_headroom * MIB),
+            memory_bytes: memory
+                .saturating_sub(headroom)
+                .min(observed.unwrap_or(memory)),
             io: self.maximum,
             network: self.maximum,
             database: database - 2,
@@ -94,17 +104,7 @@ impl Policy {
             return Some(CapacityReason::Storage);
         }
         let headroom = self.memory_headroom * MIB;
-        if resources
-            .host_available_memory_bytes
-            .is_some_and(|bytes| bytes < headroom)
-            || resources.cgroup.as_ref().is_some_and(|group| {
-                group
-                    .visible_memory_headroom_after_inactive_file_bytes
-                    .minimum
-                    .or(group.visible_memory_headroom_bytes.minimum)
-                    .is_some_and(|bytes| bytes < headroom)
-            })
-        {
+        if memory_available(resources).is_some_and(|bytes| bytes < headroom) {
             return Some(CapacityReason::Memory);
         }
         None
@@ -150,12 +150,26 @@ impl Policy {
             && resources.cgroup.as_ref().is_some_and(|group| {
                 group.visible_cpu_limit_millicores.reaches_hierarchy_root
                     && group.visible_memory_limit_bytes.reaches_hierarchy_root
+                    && group.visible_memory_headroom_bytes.reaches_hierarchy_root
                     && group.pressure.cpu_some_avg10_percent.is_some()
                     && group.pressure.memory_full_avg10_percent.is_some()
                     && group.pressure.io_full_avg10_percent.is_some()
             })
             && (self.network_target.is_none() || resources.network_namespace_rate.is_some())
     }
+}
+
+fn memory_available(resources: &Resources) -> Option<u64> {
+    let group = resources.cgroup.as_ref().and_then(|group| {
+        group
+            .visible_memory_headroom_after_inactive_file_bytes
+            .minimum
+            .or(group.visible_memory_headroom_bytes.minimum)
+    });
+    group
+        .into_iter()
+        .chain(resources.host_available_memory_bytes)
+        .min()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -292,6 +306,14 @@ impl Pool {
             .lock()
             .expect("capacity reservation mutex poisoned")
             .quarantined
+    }
+
+    pub(super) fn reserved_memory(&self) -> u64 {
+        self.0
+            .lock()
+            .expect("capacity reservation mutex poisoned")
+            .used
+            .memory_bytes
     }
 
     pub(super) fn reserve(

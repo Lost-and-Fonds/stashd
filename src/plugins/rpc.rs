@@ -227,8 +227,8 @@ async fn invoke(
         // The Operations worker drains its claimed Attempt at shutdown.
         None
     };
-    crate::operations::capacity::external_started();
     let (mut child, info, ready) = sandbox(input, admission.as_ref())?;
+    crate::operations::capacity::external_started();
     // The launcher is already a member of the reserved group by the time
     // spawn returns. Other processes can now count its physical reservation.
     let plugin_lock = admission

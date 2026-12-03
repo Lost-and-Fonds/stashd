@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 
 use super::capacity::{Bundle, CapacityReason as Reason, Policy, Pool};
 use super::execution::{Claim, ClaimLane, claim_reserved, next_workload};
-use super::telemetry::{self, Activity, ResourceSampler, Resources, Workload};
+use super::telemetry::{self, Activity, Disposition, ResourceSampler, Resources, Workload};
 use super::{ATTEMPT_LEASE, AssignmentId, Attempt, WorkerId};
 use crate::plugins::{CapacityBusy, CapacityConfig};
 
@@ -136,22 +136,33 @@ where
                     continue;
                 }
             }
-            budget = policy.budget(&resources, database);
+            budget = policy.budget(&resources, database, pool.reserved_memory());
             inhibit = policy.stop(&resources);
             let rate = progress.window();
             if settings.fixed.is_none() {
                 let limit = Duration::from_millis(policy.responsiveness_ms);
                 let probe = if reached_target || governor.target > 1 {
-                    Some(tokio::time::timeout(limit, next_workload(lane)).await)
+                    Some(
+                        telemetry::measure(
+                            Activity::SchedulingProbe,
+                            async { tokio::time::timeout(limit, next_workload(lane)).await? },
+                            |result| match result {
+                                Ok(Some(_)) => Disposition::Accepted,
+                                Ok(None) => Disposition::NoWork,
+                                Err(_) => Disposition::Unconfirmed,
+                            },
+                        )
+                        .await,
+                    )
                 } else {
                     None
                 };
                 let waiting = match &probe {
-                    Some(Ok(Ok(workload))) => *workload,
+                    Some(Ok(workload)) => *workload,
                     _ => None,
                 };
                 let ready = waiting.is_some();
-                let idle = matches!(probe, Some(Ok(Ok(None)))) && tasks.is_empty();
+                let idle = matches!(probe, Some(Ok(None))) && tasks.is_empty();
                 let pair_constraint = if governor.target == 1 {
                     rate.zip(waiting).and_then(|(current, waiting)| {
                         budget.pair_constraint(current.workload, waiting)
@@ -159,7 +170,7 @@ where
                 } else {
                     None
                 };
-                let slow = probe.is_some_and(|result| !matches!(result, Ok(Ok(_))))
+                let slow = probe.is_some_and(|result| result.is_err())
                     || [Activity::Claim, Activity::Renew, Activity::CustodyRenew]
                         .into_iter()
                         .any(|activity| telemetry::recent_slow(activity, WINDOW * 2, limit));

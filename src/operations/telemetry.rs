@@ -50,6 +50,7 @@ impl Workload {
 #[serde(rename_all = "snake_case")]
 pub enum Activity {
     Claim,
+    SchedulingProbe,
     Renew,
     Cancel,
     DatabaseCheckout,

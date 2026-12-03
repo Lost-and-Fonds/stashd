@@ -204,6 +204,13 @@ pub async fn discover_external(
         operations::wait_for_revocation(attempt),
     )
     .await;
+    if result.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<crate::plugins::TeardownFailed>()
+            .is_some()
+    }) {
+        return result.map(Outcome::Succeeded);
+    }
     // A terminal commit is authoritative even if the peer or its acknowledgement
     // failed. Re-read PostgreSQL because cancellation can land at COMMIT.
     let terminal = DiscoveryRun::query()
