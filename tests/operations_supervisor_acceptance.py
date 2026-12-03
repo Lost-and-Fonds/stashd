@@ -67,6 +67,9 @@ def mixed(workspace, url, sql):
             assert reply(env, "operations:status", discovery)["state"] == "running"
             denied = cli(env, "operations:work", check=False)
             assert denied.returncode and "already owned" in denied.stderr + denied.stdout
+            denied = cli(env, "custody:prepare", "{}", str(source / "file"), check=False)
+            assert denied.returncode and "already owned" in denied.stderr + denied.stdout
+            assert reply(env, "custody:request", '{"op":"status"}')["ok"]["backend_probe"] == "passed"
             worker.send_signal(signal.SIGTERM)
             output_lines, error = worker.communicate(timeout=12)
             assert worker.returncode == 0, error
@@ -236,6 +239,8 @@ if __name__ == "__main__":
     parser.add_argument("--scheduler-only", action="store_true",
                         help="run PostgreSQL scheduling checks without requiring qualified custody storage")
     args = parser.parse_args()
+    if args.pressure and args.scheduler_only:
+        parser.error("choose --pressure or --scheduler-only")
     acceptance.BIN = args.binary.resolve(strict=True)
     local = acceptance.PROJECT / ".local"
     local.mkdir(exist_ok=True)

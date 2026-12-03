@@ -45,13 +45,20 @@ owns physical preservation outcomes. Reading or retaining telemetry grants no
 authority. No historical metrics are stored in the database.
 
 The CLI resource report takes its own short sample and reads the durable
-ledger. It cannot read another process's in-memory counters or history. A
-future authenticated dashboard can call the reader when co-located with the
-supervisor, or use the same snapshot model over a local read boundary when
-served by another process. Laravel Rust 0.1.4 has native
-`laravel::http::sse::EventStream` and stream helpers for snapshot delivery
-without additional servers. A replaceable latest-value notification and a
-fresh snapshot on reconnect are sufficient. Native broadcast channels also
+ledger. It cannot read another process's in-memory counters or history.
+For an authenticated dashboard in a separate process, the supervisor should
+publish a versioned, bounded snapshot over a host-local Unix socket in its
+runtime directory. The endpoint should take no filters or commands and expose
+only the same allowlisted observations and recent samples as the typed API.
+Use directory permissions and peer credentials to restrict the reader. Include
+the worker incarnation and a monotonically increasing snapshot sequence; on
+restart, socket loss, or timeout, mark the view unavailable or stale instead
+of showing zero capacity. The web process should authenticate and authorize
+each SSE subscription, share one background reader per host, and coalesce
+latest values for slow clients. A reconnect gets a fresh snapshot and bounded
+history; delivery gaps need no durable replay. The snapshot path must run
+outside claim, custody, and the governor loop. Laravel Rust 0.1.4 has native
+`laravel::http::sse::EventStream` for that final delivery hop. Native broadcast channels also
 support private subscription authorization and Echo/Inertia clients, but
 delivery requires Reverb. The framework's bundled `reverb:start` is a separate
 process; normal broadcasts enqueue/retry jobs, and `send_now`/`immediately`
@@ -98,10 +105,20 @@ ordinary claim giving routine first refusal, and `SKIP LOCKED`. The code
 retains the [Operation Zero](https://github.com/Lost-and-Fonds/stashd-core-rust/pull/10)
 model-first boundary and PostgreSQL 19 baseline. One producer selects the
 preferred row, reserves its whole bundle under one mutex, then inserts the
-Attempt in the same existing claim transaction. A reservation failure creates
-no Attempt and holds the routine preference for the next claim. The supervisor
-waits for that preferred work to fit rather than letting younger work bypass
-it. A preferred job that can never fit needs operator attention.
+Attempt in the same existing claim transaction. If the bundle cannot fit
+alongside current reservations, a second ordered query may select the oldest
+eligible job among the finitely many fitting workload profiles. On a routine
+turn it may backfill only routine work. Each successful bypass retains the
+original turn; after three bypasses the supervisor drains enough active work
+to admit the preferred work. It never skips an older Demand within an
+Assignment or bypasses a predecessor. At most two Assignment rows are locked
+in a claim. This bounds bypasses, not the number of rows PostgreSQL may scan.
+
+A profile that cannot fit the static envelope even when alone is excluded
+until the next measurement/configuration change. It stays queued, with no
+Attempt or retry debit. `excluded_workloads` exposes the reason, including
+missing plugin containment. A temporary free-memory shortfall retains the
+preferred turn; it is not classified as a permanently impossible profile.
 
 The older PHP checkpoint (`cf5f552`) used a fixed Tempest child pool with
 readiness, owner-only supervision, signal-all-before-reaping and unexpected exit
@@ -114,15 +131,20 @@ propagates application and trace context. Started blocking work cannot be
 aborted, so a supervisor must await it rather than using task cancellation as
 proof of cleanup.
 
-Provision one regular lock file on a local filesystem, in an operator-owned
-directory. Set `STASHD_OPERATIONS_LOCK` to its absolute path for every worker on
-the host and bind-mount the same inode into each worker container. Leave it
+Provision `/run/lock/stashd-operations` as a stable regular file on the host,
+or set `STASHD_OPERATIONS_LOCK` to an absolute path in an operator-owned local
+directory for every participating process. Bind-mount the same inode into any
+worker containers. Leave it
 empty for local-only work, or write the absolute path from
 `STASHD_PLUGIN_CGROUP` followed by a newline. Keep the inode and deployment
 cgroup stable; do not change either while a worker or old plugin may still be
 running. An exclusive `flock` excludes other supervisors, even for another
-database or Vault. Serial worker entry points use a shared lock when configured.
-An unconfigured legacy worker cannot participate in this host-wide contract.
+database or Vault. Serial workers, the custody proof worker, external Input
+probes/resolves (including Input setup), and direct `custody:prepare` use a
+shared lock when the file is present. The default path lets a command with
+no environment override participate automatically. With a custom path, old
+binaries, a hidden mount, or no provisioned default, compatibility entry
+points can run outside the contract. Kernel locks are inode-scoped.
 
 On startup the supervisor waits for the **deployment cgroup** to report
 `populated 0` while holding the existing plugin deployment admission lock.
@@ -133,8 +155,9 @@ deployment budget. The external/network reservation is held from claim until
 PID namespace teardown and cgroup emptiness are confirmed. If teardown
 cannot be proved, the supervisor stops admitting, drains its other Attempts,
 and exits with the uncertain Attempt still recoverable. It does not kill
-unidentified survivors on restart. Direct plugin commands have their existing
-cgroup limits; outside admission remains possible after startup.
+unidentified survivors on restart. Direct plugin commands using the same
+inode are excluded while the supervisor owns it; other launchers remain
+subject to the existing cgroup ledger if configured for the same deployment.
 
 The resource permit moves with the Tokio task. A decrease changes new
 admission; the `JoinSet` is drained on signals or execution errors. Blocking
@@ -143,7 +166,11 @@ and authority checks remain in the executors. The database bundle leaves two
 writer connections outside bulk budgeting; the headroom is a local scheduling
 reserve, not a PostgreSQL service-wide guarantee. Custody keeps separate
 control/data listeners, preparation and verification quotas, and exclusive
-Vault publication authority. Per-origin provider cooldowns and staging
+Vault publication authority. The authority itself does not take the host
+lock; doing so would prevent the supervisor from using custody. Direct
+control, reconciliation and settlement remain available; their hard limits
+are custody's own, and their resource footprint is observed as competing work
+when it shares the measured cgroup. Per-origin provider cooldowns and staging
 limits remain in those components.
 
 ## Operator policy and feedback
@@ -172,8 +199,14 @@ that floor. Memory PSI separately detects real stalls.
 Adaptive starts at one. Every two seconds it looks for eligible backlog,
 resource pressure, slow control calls, and successful completions. After two
 healthy busy windows it tries one more slot if the observed workload mix
-can fit. It keeps an increase only if two comparable saturated windows show
-at least a 5% gain for the dominant workload. A failed trial backs off and
+can fit. For a long acquisition, successful, flushed staging bytes and
+verified preparation bytes can establish progress without waiting for final
+publication. A trial compares the same phase in bytes/s, or the same workload
+in successful Attempts/s. Bytes in one phase are not added to another phase's
+bytes or counted as preserved objects; dropped staging, a failed invocation,
+or a failed publication can still consume real staging capacity. An idle or
+unobserved phase does not justify growth. The controller keeps an increase
+only if two comparable saturated windows show at least a 5% gain. A failed trial backs off and
 waits before retrying. Two constrained windows halve the target, rounded up;
 keep at least one unless a storage or memory floor stops new admission.
 Missing critical readings prevent growth. Two idle samples return it to one.
@@ -223,6 +256,36 @@ compare a fixed target under the same local checks; it can execute fewer than
   resource report and adjustment logs are collected with OTLP export off.
 
 ### PostgreSQL 19 comparison
+
+The original short-queue comparison below measures total throughput including
+ramp-up. To distinguish it from runtime architecture effects, use
+`--compare-tokio` for fixed targets in one Tokio process and `--copies`,
+`--warmup`, and `--steady` for two fixed elapsed windows with backlog still
+present. Reproducible runs use `--jobs 48 --mib 24 --copies 120 --warmup 32
+--steady 12 --max-attempts 4 --compare-tokio --compare-adaptive`. These are
+repeated independent inspections of the bounded fixture, not uncached
+storage benchmarks.
+
+Long acquisition comparison uses `tests/plugin_capacity_acceptance.py
+--binary target/debug/stashd-core --paced MODE` in the delegated service
+described in [storage requirements](storage.md), one service per mode
+(`process`, `tokio`, `adaptive`). Eight separately contained plugins emit
+small real staged writes at fixed intervals for about eleven seconds,
+then finish through the normal custody and Vault path. The test counts
+both durable acquisitions and how many successful Attempts started before
+the first completion. This isolates intake cadence from a provider's live
+network and demonstrates why completions alone are too late to inform ramp-up.
+
+| Eight paced acquisitions | Started before first completion | First claim to last success |
+| --- | ---: | ---: |
+| Two independent fixed processes | 2 | 51.7 s |
+| One fixed Tokio supervisor, target 2 | 2 | 52.5 s |
+| One adaptive Tokio supervisor | 2 | 46.6 s |
+
+One debug-build run per mode against PostgreSQL 19.0, with identical plugin
+cgroup ceilings. Adaptive tried two and then three from `AcquisitionProgressTrial`
+signals. These small samples compare ramp-up and drain, not steady-state
+acquisition throughput.
 
 Two runs per row, rotated order, 320 distinct 32 MiB fixity inspections,
 including one interactive arrival with all 319 routine inspections still
