@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::capture::{LINK, Status};
-use super::progressive::{Coverage, Terminal};
+use super::progressive::{Coverage, Position, Terminal};
 use super::storage::Storage;
 use super::{Accepted, Binding, Component, FailureKind, Published, ScopeId, failure};
 use crate::records_and_archives::ocfl::{Payload, Publication};
@@ -13,10 +13,20 @@ use crate::records_and_archives::{Evidence, Vault, asset_id, item_id, transactio
 
 pub(super) struct ProgressiveCapture {
     pub binding: Binding,
-    pub basis: Option<String>,
-    pub terminal: Terminal,
+    pub position: Position,
+    pub terminal: Option<Terminal>,
     pub watermark: u64,
     pub accepted: BTreeMap<Component, Accepted>,
+}
+
+pub(super) struct Snapshot {
+    pub position: Position,
+    pub watermark: u64,
+    pub published: Option<Published>,
+}
+
+pub(super) fn snapshot_id(scope: ScopeId, sequence: u64) -> ScopeId {
+    ScopeId(uuid::Uuid::new_v5(&scope.0, &sequence.to_be_bytes()))
 }
 
 fn asset_key(namespace: &str, key: &str) -> Result<String> {
@@ -54,7 +64,9 @@ impl ProgressiveCapture {
             "contract": "stashd:plugin@0.20.0",
             "scope": scope,
             "binding": self.binding,
-            "capture_basis": self.basis,
+            "capture_basis": self.position.capture_basis,
+            "scope_revision": self.position.revision,
+            "enumeration": self.position.coverage,
             "watermark": self.watermark,
             "terminal": self.terminal,
             "components": components,
@@ -62,9 +74,14 @@ impl ProgressiveCapture {
     }
 
     fn status(&self) -> Status {
-        match self.terminal.outcome {
-            Coverage::Complete => Status::Preserved,
-            Coverage::Partial(_) | Coverage::Indeterminate(_) => Status::Partial,
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|result| matches!(result.outcome, Coverage::Complete))
+        {
+            Status::Preserved
+        } else {
+            Status::Partial
         }
     }
 
@@ -73,6 +90,7 @@ impl ProgressiveCapture {
         publication: &Publication<'_>,
         storage: &Storage,
         scope: ScopeId,
+        transaction: ScopeId,
     ) -> Result<Published> {
         let mut data = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (key, entry) in &self.accepted {
@@ -94,14 +112,14 @@ impl ProgressiveCapture {
         }
         let completion = publication.vault.publish_components(
             publication,
-            &scope.to_string(),
+            &transaction.to_string(),
             &self.binding.item,
             data,
             self.metadata(scope)?,
         )?;
         Ok(Published {
             status: self.status(),
-            transaction_id: scope,
+            transaction_id: transaction,
             item: completion.item,
             pin: None,
         })
@@ -111,9 +129,10 @@ impl ProgressiveCapture {
         &self,
         vault: &Vault,
         scope: ScopeId,
+        transaction: ScopeId,
         published: &Published,
     ) -> Result<()> {
-        if published.transaction_id != scope
+        if published.transaction_id != transaction
             || published.item.object_id != item_id(&self.binding.item)?
             || published.status != self.status()
             || published.pin.is_some()
@@ -127,7 +146,7 @@ impl ProgressiveCapture {
             || item
                 .transaction
                 .as_ref()
-                .is_none_or(|record| record.id != scope.to_string())
+                .is_none_or(|record| record.id != transaction.to_string())
         {
             return Err(invalid());
         }

@@ -428,6 +428,9 @@ impl Session {
                         descriptor,
                     })
                     .await?;
+                crate::records_and_archives::publication_boundary(
+                    "acquisition-before-checkpoint-reply",
+                );
                 Ok(json!({"ok":self.wire_receipt(&receipt)?}))
             }
             _ => unreachable!(),
@@ -598,4 +601,36 @@ fn string(value: &Value) -> Result<&str> {
     value
         .as_str()
         .ok_or_else(|| Error::msg("Expected WIT string"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_wire_integer_and_terminal_shapes() -> Result<()> {
+        // The ratified update/terminal vector encodes u64 fields as strings.
+        let mut wire = json!({
+            "base-revision":"2", "capture-basis":null,
+            "changes":[
+                {"tag":"revise-size","value":{"asset-key":"book","size":{"tag":"exact","value":"3"}}},
+                {"tag":"seal-asset","value":{"asset-key":"book","coverage":"complete"}},
+                {"tag":"seal-scope","value":"complete"},
+            ],
+            "continuation":"clear"
+        });
+        let decoded = expectation_update(&wire)?;
+        assert_eq!(decoded.base_revision, 2);
+        assert_eq!(decoded.changes.len(), 3);
+        assert_eq!(decoded.continuation, Continuation::Clear);
+        wire["changes"][0]["value"]["size"]["value"] = json!(3);
+        assert!(expectation_update(&wire).is_err());
+
+        let mut wire = json!({"scope-revision":"3", "outcome":"complete"});
+        assert_eq!(Session::terminal(&wire)?.outcome, Coverage::Complete);
+        wire["artifacts"] = json!([]);
+        assert!(Session::terminal(&wire).is_err());
+        assert!(Session::terminal(&json!({"scope-revision":"3","outcome":"interrupted"})).is_err());
+        Ok(())
+    }
 }

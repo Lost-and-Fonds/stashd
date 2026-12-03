@@ -989,14 +989,16 @@ fn create_plan(
     }
     let mut assets = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for file in custody_files(&candidate.delta) {
-        if !seen.insert(&file.file) {
-            return Err(Error::msg("Custody file names must be unique"));
+    for (key, change) in candidate.delta.changes.iter() {
+        for (_, file) in change.files() {
+            if !seen.insert(&file.file) {
+                return Err(Error::msg("Custody file names must be unique"));
+            }
         }
-        verify_custody(directory, file)?;
-    }
-    for (key, _) in candidate.delta.changes.iter() {
         assets.insert(key.clone(), Step::plan(vault, asset_id(uri, key)?, id)?);
+        for (_, file) in change.files() {
+            verify_custody(directory, file)?;
+        }
     }
     let assets = Named::new(assets);
     let (metadata, pins) = outcome(vault, candidate, &item.object_id, &assets)?;

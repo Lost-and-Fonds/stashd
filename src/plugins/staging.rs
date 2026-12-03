@@ -288,6 +288,11 @@ impl Staging {
                             reservation: opened.binding.map(|binding| binding.id),
                         },
                     );
+                    if self.allocation.is_some() {
+                        crate::records_and_archives::publication_boundary(
+                            "acquisition-writer-finished",
+                        );
+                    }
                     json!({"ok":receipt})
                 }
             }

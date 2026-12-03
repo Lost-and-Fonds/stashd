@@ -985,21 +985,31 @@ impl Service {
         publication: &super::ocfl::Publication<'_>,
         scope: ScopeId,
     ) -> Result<Published> {
-        let (snapshot, released) = {
+        let interrupted = self.publish_interrupted(publication, scope)?;
+        let (snapshot, released, prior_watermark) = {
             let journal = self.journal()?;
             journal.require_healthy()?;
             let current = journal.scope(scope)?;
+            if current.progressive()?.terminal.is_none() {
+                return interrupted.ok_or_else(|| {
+                    failure(FailureKind::Conflict, "No interrupted capture to publish")
+                });
+            }
             (
-                current.progressive_capture()?,
+                current.progressive_capture(None)?,
                 current.progressive_release.clone(),
+                current
+                    .snapshots
+                    .last_key_value()
+                    .map_or(0, |(_, snapshot)| snapshot.watermark),
             )
         };
         let released = if let Some(released) = released {
-            snapshot.verify(&self.vault, scope, &released)?;
+            snapshot.verify(&self.vault, scope, scope, &released)?;
             released
         } else {
-            let published = snapshot.publish(publication, &self.storage, scope)?;
-            snapshot.verify(&self.vault, scope, &published)?;
+            let published = snapshot.publish(publication, &self.storage, scope, scope)?;
+            snapshot.verify(&self.vault, scope, scope, &published)?;
             #[cfg(feature = "custody-fault-injection")]
             if std::env::var("STASHD_CUSTODY_FAIL").as_deref() == Ok("archive-sync-before-release")
             {
@@ -1010,18 +1020,25 @@ impl Service {
             }
             publication.sync()?;
             publication_boundary("custody-before-release-authorization");
-            self.journal()?.commit(
+            let mut journal = self.journal()?;
+            journal.require_healthy()?;
+            journal.commit(
                 &self.storage,
                 scope,
                 Event::ReleaseProgressive {
                     published: Box::new(published.clone()),
                 },
             )?;
+            drop(journal);
             telemetry::acquisition_progress(
                 AcquisitionProgress::ComponentsPublished,
-                snapshot.accepted.len() as u64,
+                snapshot
+                    .accepted
+                    .values()
+                    .filter(|entry| entry.receipt.sequence > prior_watermark)
+                    .count() as u64,
             );
-            if matches!(snapshot.terminal.outcome, progressive::Coverage::Complete) {
+            if published.status == capture::Status::Preserved {
                 telemetry::acquisition_progress(AcquisitionProgress::ItemsPreserved, 1);
             }
             publication_boundary("custody-release-authorized");
@@ -1034,6 +1051,82 @@ impl Service {
         }
         publication_boundary("custody-after-release");
         Ok(released)
+    }
+
+    fn publish_interrupted(
+        &self,
+        publication: &super::ocfl::Publication<'_>,
+        scope: ScopeId,
+    ) -> Result<Option<Published>> {
+        let (sequence, capture, saved, prior_watermark) = {
+            let mut journal = self.journal()?;
+            journal.require_healthy()?;
+            let current = journal.scope(scope)?;
+            let latest = current.snapshots.last_key_value();
+            let pending = latest.is_some_and(|(_, snapshot)| snapshot.published.is_none());
+            let settled = current.progressive()?.terminal.is_some();
+            if !pending
+                && !settled
+                && latest.is_none_or(|(_, snapshot)| snapshot.watermark < current.watermark)
+            {
+                if current.live(journal.incarnation).is_some() {
+                    return Err(failure(
+                        FailureKind::Busy,
+                        "Acquisition still has a live grant",
+                    ));
+                }
+                let watermark = current.watermark;
+                journal.commit(
+                    &self.storage,
+                    scope,
+                    Event::SnapshotProgressive { watermark },
+                )?;
+            }
+            let current = journal.scope(scope)?;
+            let mut snapshots = current.snapshots.iter().rev();
+            let Some((&sequence, snapshot)) = snapshots.next() else {
+                return Ok(None);
+            };
+            let prior_watermark = snapshots.next().map_or(0, |(_, prior)| prior.watermark);
+            (
+                sequence,
+                current.progressive_capture(Some(snapshot))?,
+                snapshot.published.clone(),
+                prior_watermark,
+            )
+        };
+        let transaction = progressive_publication::snapshot_id(scope, sequence);
+        let published = if let Some(saved) = saved {
+            capture.verify(&self.vault, scope, transaction, &saved)?;
+            saved
+        } else {
+            let result = capture.publish(publication, &self.storage, scope, transaction)?;
+            capture.verify(&self.vault, scope, transaction, &result)?;
+            publication.sync()?;
+            let mut journal = self.journal()?;
+            journal.require_healthy()?;
+            journal.commit(
+                &self.storage,
+                scope,
+                Event::PublishProgressiveSnapshot {
+                    snapshot: sequence,
+                    published: Box::new(result.clone()),
+                },
+            )?;
+            drop(journal);
+            telemetry::acquisition_progress(
+                AcquisitionProgress::ComponentsPublished,
+                capture
+                    .accepted
+                    .values()
+                    .filter(|entry| entry.receipt.sequence > prior_watermark)
+                    .count() as u64,
+            );
+            result
+        };
+        self.vault
+            .release_captured(publication, &transaction.to_string())?;
+        Ok(Some(published))
     }
 }
 

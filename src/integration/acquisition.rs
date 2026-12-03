@@ -353,6 +353,7 @@ async fn acquire_progressive(
     let grant = authority
         .start(attempt, binding.clone(), epoch, Some(intent))
         .await?;
+    publication_boundary("acquisition-progressive-grant-active");
     let result = async {
         let launch: Page = authority
             .request(Request::AcquisitionState {

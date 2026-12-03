@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::progressive::{Compatibility, Coverage, Intent, Progressive, Terminal, Update};
-use super::progressive_publication::ProgressiveCapture;
+use super::progressive_publication::{ProgressiveCapture, Snapshot, snapshot_id};
 use super::storage::{Install, Storage, boottime, directory, entries, install, names, read_record};
 use super::{
     Accepted, AttemptKey, Binding, Capture, Component, Failure, FailureKind, Grant, IncarnationId,
@@ -72,6 +72,13 @@ pub(super) enum Event {
     ReleaseProgressive {
         published: Box<Published>,
     },
+    SnapshotProgressive {
+        watermark: u64,
+    },
+    PublishProgressiveSnapshot {
+        snapshot: u64,
+        published: Box<Published>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,6 +107,8 @@ impl Event {
             Self::Cancel { .. }
             | Self::Stop { .. }
             | Self::Release { .. }
+            | Self::SnapshotProgressive { .. }
+            | Self::PublishProgressiveSnapshot { .. }
             | Self::ReleaseProgressive { .. } => None,
         }
     }
@@ -145,6 +154,7 @@ pub(super) struct Scope {
     capture: Option<Capture>,
     released: Option<Published>,
     pub(super) progressive_release: Option<Published>,
+    pub(super) snapshots: BTreeMap<u64, Snapshot>,
 }
 
 impl Scope {
@@ -172,6 +182,7 @@ impl Scope {
             capture: None,
             released: None,
             progressive_release: None,
+            snapshots: BTreeMap::new(),
         }
     }
 
@@ -303,20 +314,33 @@ impl Scope {
         }
     }
 
-    pub(super) fn progressive_capture(&self) -> Result<ProgressiveCapture> {
+    pub(super) fn progressive_capture(
+        &self,
+        snapshot: Option<&Snapshot>,
+    ) -> Result<ProgressiveCapture> {
         let state = self.progressive()?;
-        let terminal = state.terminal.as_ref().ok_or_else(|| {
-            failure(
-                FailureKind::Conflict,
-                "Progressive acquisition has not settled",
-            )
-        })?;
+        let (position, watermark, terminal) = if let Some(snapshot) = snapshot {
+            (&snapshot.position, snapshot.watermark, None)
+        } else {
+            let terminal = state.terminal.as_ref().ok_or_else(|| {
+                failure(
+                    FailureKind::Conflict,
+                    "Progressive acquisition has not settled",
+                )
+            })?;
+            (&state.position, self.watermark, Some(terminal.clone()))
+        };
         Ok(ProgressiveCapture {
             binding: self.binding.clone().expect("active scope has a binding"),
-            basis: state.position.capture_basis.clone(),
-            terminal: terminal.clone(),
-            watermark: self.watermark,
-            accepted: self.accepted.clone(),
+            position: position.clone(),
+            terminal,
+            watermark,
+            accepted: self
+                .accepted
+                .iter()
+                .filter(|(_, entry)| entry.receipt.sequence <= watermark)
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect(),
         })
     }
 
@@ -339,13 +363,65 @@ impl Scope {
             return Ok(());
         }
         if let Event::ReleaseProgressive { published } = event {
-            if self.progressive()?.terminal.is_none() || self.progressive_release.is_some() {
+            if self.progressive()?.terminal.is_none()
+                || self.progressive_release.is_some()
+                || self
+                    .snapshots
+                    .values()
+                    .any(|snapshot| snapshot.published.is_none())
+            {
                 return Err(failure(
                     FailureKind::Integrity,
                     "Unexpected progressive custody release",
                 ));
             }
             self.progressive_release = Some((**published).clone());
+            return Ok(());
+        }
+        if let Event::SnapshotProgressive { watermark } = event {
+            let state = self.progressive()?;
+            if state.terminal.is_some()
+                || *watermark == 0
+                || *watermark != self.watermark
+                || self.snapshots.last_key_value().is_some_and(|(_, latest)| {
+                    latest.watermark >= *watermark || latest.published.is_none()
+                })
+            {
+                return Err(failure(
+                    FailureKind::Conflict,
+                    "Invalid progressive publication snapshot",
+                ));
+            }
+            self.snapshots.insert(
+                sequence,
+                Snapshot {
+                    position: state.position.clone(),
+                    watermark: *watermark,
+                    published: None,
+                },
+            );
+            return Ok(());
+        }
+        if let Event::PublishProgressiveSnapshot {
+            snapshot,
+            published,
+        } = event
+        {
+            let saved = self.snapshots.get_mut(snapshot).ok_or_else(|| {
+                failure(
+                    FailureKind::Integrity,
+                    "Missing progressive publication snapshot",
+                )
+            })?;
+            if saved.published.is_some()
+                || published.transaction_id != snapshot_id(self.id, *snapshot)
+            {
+                return Err(failure(
+                    FailureKind::Integrity,
+                    "Conflicting progressive publication snapshot",
+                ));
+            }
+            saved.published = Some((**published).clone());
             return Ok(());
         }
         self.require_open()?;
@@ -571,7 +647,10 @@ impl Scope {
                 ));
                 self.active = None;
             }
-            Event::Release { .. } | Event::ReleaseProgressive { .. } => unreachable!(),
+            Event::Release { .. }
+            | Event::ReleaseProgressive { .. }
+            | Event::SnapshotProgressive { .. }
+            | Event::PublishProgressiveSnapshot { .. } => unreachable!(),
         }
         Ok(())
     }
@@ -635,11 +714,23 @@ impl Scope {
                 "Custody acknowledgement head is missing or contradictory",
             ));
         }
+        for (sequence, snapshot) in &scope.snapshots {
+            if let Some(published) = &snapshot.published {
+                scope.progressive_capture(Some(snapshot))?.verify(
+                    vault,
+                    id,
+                    snapshot_id(id, *sequence),
+                    published,
+                )?;
+            }
+        }
         if let Some(released) = &scope.released {
             let (binding, capture, accepted, _) = scope.captured()?;
             released.verify(vault, id, &binding, &capture, &accepted)?;
         } else if let Some(released) = &scope.progressive_release {
-            scope.progressive_capture()?.verify(vault, id, released)?;
+            scope
+                .progressive_capture(None)?
+                .verify(vault, id, id, released)?;
         } else {
             for accepted in scope.accepted.values() {
                 if storage.verify_prepared(accepted.prepared.id)? != accepted.prepared {
