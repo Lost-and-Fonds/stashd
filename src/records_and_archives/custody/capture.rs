@@ -202,7 +202,7 @@ fn link(accepted: &Accepted) -> Value {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Status {
+pub(super) enum Status {
     Preserved,
     Partial,
     Unchanged,
@@ -211,11 +211,11 @@ enum Status {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Published {
-    status: Status,
-    transaction_id: ScopeId,
-    item: Pin,
+    pub(super) status: Status,
+    pub(super) transaction_id: ScopeId,
+    pub(super) item: Pin,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pin: Option<Pin>,
+    pub(super) pin: Option<Pin>,
 }
 
 impl Published {

@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use laravel::{Error, Result, task};
 use serde_json::{Value, json};
@@ -11,12 +12,13 @@ use uuid::Uuid;
 use super::discovery::{deficiencies, metadata};
 use super::http::{self, Http};
 use super::rpc::{canonical_u64, record};
+use crate::records_and_archives::custody::StagingAllocation;
 
 const AREA: &str = "stashd:plugin/io-host.staging-area";
 const WRITER: &str = "stashd:plugin/io-host.staged-writer";
 const STREAM: &str = "stashd:plugin/io-host.byte-stream";
 const HTTP_CLIENT: &str = "stashd:plugin/http-host.http-client";
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESOURCES: usize = 64;
 
 #[derive(Default)]
@@ -24,6 +26,8 @@ pub(crate) struct Staging {
     resources: HashMap<String, Resource>,
     finished: HashMap<String, Artifact>,
     written: u64,
+    reserved: u64,
+    allocation: Option<Arc<StagingAllocation>>,
 }
 
 enum Resource {
@@ -38,6 +42,13 @@ struct Writer {
     media: Value,
     metadata: Value,
     size: u64,
+    binding: Option<WriterBinding>,
+}
+
+pub(super) struct WriterBinding {
+    pub(super) id: String,
+    pub(super) remaining: Weak<AtomicU64>,
+    pub(super) exact: Option<u64>,
 }
 
 struct Stream {
@@ -50,6 +61,7 @@ struct Artifact {
     file: Arc<File>,
     receipt: Value,
     size: u64,
+    reservation: Option<String>,
 }
 
 pub(crate) struct Adopted {
@@ -63,6 +75,66 @@ pub(super) enum Response {
 }
 
 impl Staging {
+    pub(super) fn progressive(allocation: StagingAllocation) -> Self {
+        Self {
+            allocation: Some(Arc::new(allocation)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reserve_bytes(&mut self, reserved: u64) -> u64 {
+        self.reserved = reserved;
+        MAX_BYTES
+            .saturating_sub(self.written)
+            .saturating_sub(reserved)
+    }
+
+    pub(super) async fn create_writer(
+        &mut self,
+        media: &Value,
+        facets: &Value,
+        binding: Option<WriterBinding>,
+    ) -> Result<Option<Value>> {
+        if !media.is_null() && !media.is_string() {
+            return Err(Error::msg("Invalid staged media type"));
+        }
+        metadata(facets)?;
+        if self.resources.len() >= MAX_RESOURCES || self.finished.len() >= MAX_RESOURCES {
+            return Ok(None);
+        }
+        let allocation = self.allocation.clone();
+        let file = task::spawn_blocking(move || match allocation {
+            Some(allocation) => allocation.tempfile(),
+            None => tempfile::tempfile(),
+        })
+        .await??;
+        Ok(Some(self.allocate(
+            WRITER,
+            Resource::Writer(Some(Box::new(Writer {
+                file: tokio::fs::File::from_std(file),
+                media: media.clone(),
+                metadata: facets.clone(),
+                size: 0,
+                binding,
+            }))),
+        )))
+    }
+
+    pub(super) fn checkpoint_file(&self, descriptor: &Value, reservation: &str) -> Result<File> {
+        let reference = validate_receipt(descriptor)?;
+        let artifact = self
+            .finished
+            .get(reference)
+            .filter(|artifact| {
+                &artifact.receipt == descriptor
+                    && artifact.reservation.as_deref() == Some(reservation)
+            })
+            .ok_or_else(|| {
+                Error::msg("Checkpoint requires this reservation's exact staged descriptor")
+            })?;
+        Ok(artifact.file.try_clone()?)
+    }
+
     fn allocate(&mut self, kind: &str, resource: Resource) -> Value {
         let id = Uuid::new_v4().simple().to_string();
         self.resources.insert(id.clone(), resource);
@@ -114,23 +186,16 @@ impl Staging {
             "stashd:plugin/io-host.staging-area.create" if acquisition => {
                 let fields = record(&params, &["self", "media-type", "metadata"])?;
                 self.resource(&fields["self"], AREA)?;
-                if !fields["media-type"].is_null() && !fields["media-type"].is_string() {
-                    return Err(Error::msg("Invalid staged media type"));
-                }
-                metadata(&fields["metadata"])?;
-                if self.resources.len() >= MAX_RESOURCES || self.finished.len() >= MAX_RESOURCES {
-                    return Ok(Response::Json(json!({"error":"denied"})));
-                }
-                match task::spawn_blocking(tempfile::tempfile).await? {
-                    Ok(file) => {
-                        json!({"ok":self.allocate(WRITER, Resource::Writer(Some(Box::new(Writer {
-                        file: tokio::fs::File::from_std(file),
-                        media: fields["media-type"].clone(),
-                        metadata: fields["metadata"].clone(),
-                        size: 0,
-                        }))))})
+                match self
+                    .create_writer(&fields["media-type"], &fields["metadata"], None)
+                    .await
+                {
+                    Ok(Some(writer)) => json!({"ok":writer}),
+                    Ok(None) => json!({"error":"denied"}),
+                    Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                        failed("Staging storage unavailable")
                     }
-                    Err(_) => failed("Staging storage unavailable"),
+                    Err(error) => return Err(error),
                 }
             }
             "stashd:plugin/io-host.staged-writer.write" if acquisition => {
@@ -142,7 +207,15 @@ impl Staging {
                     .map(|byte| byte.as_u64().and_then(|number| u8::try_from(number).ok()))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| Error::msg("Invalid WIT byte value"))?;
+                if self.allocation.is_some() {
+                    use crate::operations::telemetry::{self, AcquisitionProgress};
+                    telemetry::acquisition_progress(
+                        AcquisitionProgress::BytesReceived,
+                        bytes.len() as u64,
+                    );
+                }
                 let remaining = MAX_BYTES - self.written;
+                let regular = remaining.saturating_sub(self.reserved);
                 let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
                     unreachable!()
                 };
@@ -150,7 +223,21 @@ impl Staging {
                     return Ok(Response::Json(failed("Writer is closed")));
                 };
                 let size = bytes.len() as u64;
-                if size > remaining {
+                let held = opened
+                    .binding
+                    .as_ref()
+                    .and_then(|binding| binding.remaining.upgrade());
+                let allowed = match &opened.binding {
+                    Some(binding) => held.as_ref().is_some_and(|held| {
+                        size <= held.load(Ordering::Relaxed)
+                            && size <= remaining
+                            && binding
+                                .exact
+                                .is_none_or(|exact| opened.size + size <= exact)
+                    }),
+                    None => size <= regular,
+                };
+                if !allowed {
                     json!({"error":"denied"})
                 } else if opened.file.write_all(&bytes).await.is_err()
                     || opened.file.flush().await.is_err()
@@ -160,6 +247,9 @@ impl Staging {
                     opened.size += size;
                     *writer = Some(opened);
                     self.written += size;
+                    if let Some(held) = held {
+                        held.fetch_sub(size, Ordering::Relaxed);
+                    }
                     crate::operations::telemetry::acquisition_bytes(
                         crate::operations::telemetry::AcquisitionPhase::ExternalStaging,
                         size,
@@ -176,7 +266,12 @@ impl Staging {
                 let Some(mut opened) = writer.take() else {
                     return Ok(Response::Json(failed("Writer is closed")));
                 };
-                if !can_finish {
+                if !can_finish
+                    || opened
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.remaining.strong_count() == 0)
+                {
                     json!({"error":"denied"})
                 } else if opened.file.flush().await.is_err() {
                     failed("Staging finish failed")
@@ -190,6 +285,7 @@ impl Staging {
                             file: Arc::new(opened.file.into_std().await),
                             receipt: receipt.clone(),
                             size: opened.size,
+                            reservation: opened.binding.map(|binding| binding.id),
                         },
                     );
                     json!({"ok":receipt})
@@ -401,7 +497,7 @@ fn validate_receipt(value: &Value) -> Result<&str> {
     text(&fields["reference"])
 }
 
-fn handle(value: &Value) -> Result<(&str, &str)> {
+pub(super) fn handle(value: &Value) -> Result<(&str, &str)> {
     let handle = record(
         &record(value, &["$resource"])?["$resource"],
         &["type", "id"],
@@ -409,7 +505,7 @@ fn handle(value: &Value) -> Result<(&str, &str)> {
     Ok((text(&handle["type"])?, text(&handle["id"])?))
 }
 
-fn size(value: &Value) -> Result<u64> {
+pub(super) fn size(value: &Value) -> Result<u64> {
     let value = text(value)?;
     if !canonical_u64(value) {
         return Err(Error::msg("Invalid staged byte size or range"));

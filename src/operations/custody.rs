@@ -173,6 +173,7 @@ async fn run_authorized(
             expected_epoch: epoch,
             lease_ms,
             maximum_bytes: PROOF_BYTES,
+            progressive: None,
         })?;
         Ok::<_, Error>((Arc::new(client), grant))
     })

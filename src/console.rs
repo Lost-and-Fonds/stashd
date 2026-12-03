@@ -983,6 +983,7 @@ async fn create_external_input(
     revision: String,
     component: String,
     reference: String,
+    #[arg(long)] producer_namespace: Option<String>,
     config: Section<PluginConfig>,
     console: &mut Console,
 ) -> Result<()> {
@@ -992,6 +993,7 @@ async fn create_external_input(
         revision,
         component,
         reference,
+        producer_namespace,
     )
     .await?;
     console.line(input.to_string());

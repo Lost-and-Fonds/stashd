@@ -115,6 +115,34 @@ pub(super) struct Storage {
     pub(super) limits: PreparationLimits,
 }
 
+pub(crate) struct StagingAllocation {
+    directory: File,
+    parent: File,
+    root: File,
+    name: String,
+    _preparations: File,
+}
+
+impl StagingAllocation {
+    pub(crate) fn tempfile(&self) -> std::io::Result<File> {
+        tempfile::tempfile_in(descriptor_path(&self.directory))
+    }
+}
+
+impl Drop for StagingAllocation {
+    fn drop(&mut self) {
+        // An interrupted cleanup remains unaccepted .partial evidence.
+        if let Ok(_budget) = lock(
+            &self.root,
+            "preparation-budget.lock",
+            FlockOperation::LockExclusive,
+        ) {
+            let _ = fs::unlinkat(&self.directory, "allocation.json", AtFlags::empty());
+            let _ = fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR);
+        }
+    }
+}
+
 impl Storage {
     pub(super) fn probe(&self) -> Result<()> {
         let duplicate = lock(
@@ -295,6 +323,21 @@ impl Storage {
         write_record(&directory, "allocation.json", &bytes)?;
         self.prepared.sync_all()?;
         Ok(directory)
+    }
+
+    pub(super) fn staging(&self, bytes: u64) -> Result<StagingAllocation> {
+        let preparations = self.preparation_lock(false)?;
+        let parent = self.prepared.try_clone()?;
+        let root = self.root.try_clone()?;
+        let name = format!(".partial-{}", Uuid::new_v4());
+        let directory = self.reserve_preparation(&name, bytes, self.limits)?;
+        Ok(StagingAllocation {
+            directory,
+            parent,
+            root,
+            name,
+            _preparations: preparations,
+        })
     }
 
     pub(super) fn prepare(

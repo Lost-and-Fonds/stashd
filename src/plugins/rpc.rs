@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::capacity::{Admission, CapacityConfig};
 use super::http::{Http, HttpConfig};
 use super::packages::{Input, Packages};
+use super::progressive::Session as Progressive;
 use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
 use crate::operations::telemetry::{self, Activity, Disposition};
@@ -66,6 +67,7 @@ enum Services<'a, C> {
     None,
     Discovery(C),
     Staging(&'a mut Staging),
+    Progressive(Box<Progressive>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,27 @@ pub(crate) async fn invoke_discovery(
     .await
 }
 
+pub(crate) async fn invoke_progressive(
+    packages: Packages,
+    pin: (String, String, String),
+    item: Value,
+    request: Value,
+    session: Progressive,
+    deadline: Duration,
+    stop: impl Future<Output = Result<()>> + Send,
+) -> Result<Value> {
+    invoke(
+        packages,
+        pin,
+        InputMethod::Acquire,
+        json!({"item":item,"options":{"options":[],"credentials":[]},"request":request}),
+        deadline,
+        Services::<()>::Progressive(Box::new(session)),
+        stop,
+    )
+    .await
+}
+
 async fn invoke(
     packages: Packages,
     (plugin, revision, component): (String, String, String),
@@ -192,6 +215,18 @@ async fn invoke(
         Ok::<_, Error>((input, http))
     })
     .await??;
+    let progressive = input.progressive;
+    if method == InputMethod::Acquire
+        && progressive != matches!(&services, Services::Progressive(_))
+    {
+        return Err(Error::msg(
+            "Acquisition adapter does not match the pinned plugin contract",
+        ));
+    }
+    if method == InputMethod::Discover && progressive {
+        params["request"]["maximum-expectation-changes-per-batch"] =
+            json!(crate::records_and_archives::custody::progressive::MAX_CHANGES);
+    }
     if let Some(http) = &mut http {
         http.managed = matches!(method, InputMethod::Discover | InputMethod::Acquire);
         if http.managed
@@ -252,7 +287,7 @@ async fn invoke(
     drop(ready);
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut())) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut(), progressive)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = async {
@@ -516,6 +551,7 @@ async fn exchange(
     invocation: &str,
     mut services: Services<'_, impl CommitDiscovery + Send>,
     mut http: Option<&mut Http>,
+    progressive: bool,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -630,9 +666,28 @@ async fn exchange(
                         let Services::Discovery(commit) = &mut services else {
                             return Err(Error::msg("Discovery requires an active Run"));
                         };
-                        commit
-                            .commit(record(&params, &["batch"])?["batch"].clone())
-                            .await?
+                        let mut batch = record(&params, &["batch"])?["batch"].clone();
+                        if progressive {
+                            let fields = record(&batch, &["items", "expectations", "progress"])?;
+                            let observations = fields["expectations"]
+                                .as_array()
+                                .ok_or_else(|| Error::msg("Expected discovery expectations"))?;
+                            if !observations.is_empty() {
+                                // shortcut: reject atomically until Discovery can order contributions with Vault scopes.
+                                write_frame(
+                                    &mut send,
+                                    limit,
+                                    callback(&id, invocation, json!({"error":"rejected"})),
+                                )
+                                .await?;
+                                continue;
+                            }
+                            batch
+                                .as_object_mut()
+                                .expect("validated discovery batch")
+                                .remove("expectations");
+                        }
+                        commit.commit(batch).await?
                     }
                     (
                         InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,
@@ -644,6 +699,35 @@ async fn exchange(
                         let bytes_limit = (limit as usize).saturating_sub(boundary) / 4;
                         let staging = match &mut services {
                             Services::Staging(staging) => staging,
+                            Services::Progressive(session) => {
+                                if Progressive::handles(capability, &params) {
+                                    let overhead = serde_json::to_vec(&callback(
+                                        &id,
+                                        invocation,
+                                        Value::Null,
+                                    ))?
+                                    .len()
+                                        - 4;
+                                    let value = session
+                                        .call(
+                                            capability,
+                                            params,
+                                            (limit as usize).saturating_sub(overhead),
+                                        )
+                                        .await?;
+                                    write_frame(&mut send, limit, callback(&id, invocation, value))
+                                        .await?;
+                                    continue;
+                                }
+                                if matches!(
+                                    capability,
+                                    "stashd:plugin/io-host.staged-writer.write"
+                                        | "stashd:plugin/io-host.staged-writer.finish"
+                                ) {
+                                    session.require_live().await?;
+                                }
+                                &mut session.staging
+                            }
                             _ => &mut io,
                         };
                         let result = staging

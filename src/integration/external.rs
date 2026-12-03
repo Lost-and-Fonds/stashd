@@ -46,9 +46,14 @@ struct ExternalInputPin {
     resolved: EncodedToken,
     resolved_key: Vec<u8>,
     refresh_state: Option<EncodedToken>,
+    producer_namespace: Option<ProducerNamespace>,
     #[belongs_to]
     input: BelongsTo<Input>,
 }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, laravel::Newtype)]
+#[serde(transparent)]
+pub(super) struct ProducerNamespace(pub(super) String);
 
 pub async fn configure_external(
     store: PathBuf,
@@ -56,8 +61,32 @@ pub async fn configure_external(
     revision: String,
     component: String,
     reference: String,
+    producer_namespace: Option<String>,
 ) -> Result<Value> {
     let packages = Packages::open(&store)?;
+    let progressive = packages.progressive_input(&plugin, &revision, &component)?;
+    let producer_namespace = match (progressive, producer_namespace) {
+        (true, Some(domain))
+            if !domain.is_empty()
+                && domain.len() <= 255
+                && !domain
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control()) =>
+        {
+            Some(ProducerNamespace(domain))
+        }
+        (true, _) => {
+            return Err(Error::msg(
+                "v0.20 Input requires an explicit producer namespace",
+            ));
+        }
+        (false, None) => None,
+        (false, Some(_)) => {
+            return Err(Error::msg(
+                "A producer namespace applies only to a v0.20 Input",
+            ));
+        }
+    };
     let probe = run_input(
         packages,
         plugin.clone(),
@@ -92,10 +121,11 @@ pub async fn configure_external(
             ExternalInputPin::plugin.eq(&plugin) & ExternalInputPin::revision.eq(&revision)
                 & ExternalInputPin::component.eq(&component) & ExternalInputPin::resolved_key.eq(&key)
                 & ExternalInputPin::resolved.eq(&identity),
-        ).select_column(ExternalInputPin::input_id);
-        let saved = pg::compile(&saved)?.on(tx)?.scalar::<InputId>().await?;
+        );
+        let saved = pg::compile(&saved)?.on(tx)?.select_one_as::<ExternalInputPin>().await?;
         let input = match saved {
-            Some(input) => input,
+            Some(saved) if saved.producer_namespace == producer_namespace => saved.input_id,
+            Some(_) => return Err(Error::msg("Pinned Input already belongs to a different producer namespace")),
             None => {
                 let input = Insert::new().value(Input::component, Component::External)
                     .returning([Input::id])?.on(tx)?.scalar::<InputId>().await?
@@ -103,11 +133,12 @@ pub async fn configure_external(
                 Insert::new().value(ExternalInputPin::input_id, input)
                     .value(ExternalInputPin::plugin, &plugin).value(ExternalInputPin::revision, &revision)
                     .value(ExternalInputPin::component, &component).value(ExternalInputPin::resolved, &identity)
+                    .value(ExternalInputPin::producer_namespace, &producer_namespace)
                     .value(ExternalInputPin::resolved_key, &key).statement()?.on(tx)?.insert().await?;
                 input
             }
         };
-        Ok(json!({"id":input,"kind":"input","component":"external","plugin":plugin,"revision":revision,"entrypoint":component,"resolved":id}))
+        Ok(json!({"id":input,"kind":"input","component":"external","plugin":plugin,"revision":revision,"entrypoint":component,"resolved":id,"producer_namespace":producer_namespace}))
     }).await
 }
 
@@ -118,9 +149,11 @@ pub(super) struct Job {
     pub(super) plugin: String,
     pub(super) revision: String,
     pub(super) component: String,
-    resolved: String,
+    pub(super) resolved: String,
     intent: Intent,
     refresh: Option<String>,
+    #[serde(default)]
+    pub(super) producer_namespace: Option<ProducerNamespace>,
 }
 
 pub(super) async fn job(
@@ -143,6 +176,7 @@ pub(super) async fn job(
         component: pin.component,
         intent,
         resolved: pin.resolved.decode()?,
+        producer_namespace: pin.producer_namespace,
         refresh: if intent == Intent::Refresh {
             pin.refresh_state
                 .as_ref()
