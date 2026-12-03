@@ -14,6 +14,7 @@ name = "app"
 [features]
 publication-fault-injection = []
 custody-fault-injection = ["publication-fault-injection"]
+opentelemetry = ["laravel-rust/opentelemetry"]
 
 [dependencies]
 httpdate = "1"
@@ -23,9 +24,10 @@ laravel-postgres = { path = "crates/laravel-postgres" }
 jiff = { version = "0.2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false }
 libc = "0.2"
+procfs = { version = "0.18", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-rustix = { version = "1", features = ["fs", "process", "time"] }
-serde = { version = "1", features = ["derive"] }
+rustix = { version = "1", features = ["fs", "process", "thread", "time"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"

@@ -11,10 +11,12 @@ pub(crate) mod custody;
 mod execution;
 pub(crate) mod models;
 mod status;
+pub mod telemetry;
 mod workers;
 
 pub use admission::admit;
 pub(crate) use admission::{admit_ordered, admit_saved, promote_assignment};
+pub(crate) use execution::finish_recorded;
 pub use execution::{Attempt, Outcome, finish, renew};
 pub(crate) use execution::{blocking, checkpoint, claim, wait_for_revocation};
 pub(crate) use execution::{custody_offer, finish_published};
@@ -288,7 +290,9 @@ pub(crate) async fn reconcile_publication(
     let result = serde_json::to_string(result)?;
     db::transaction(async |tx| {
         lock_assignment(tx, assignment).await?;
-        execution::save_publication(assignment, &result).await
+        execution::save_publication(assignment, &result)
+            .await
+            .map(|_| ())
     })
     .await?;
     custody::observe_teardown(assignment, false).await

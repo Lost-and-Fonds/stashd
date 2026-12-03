@@ -22,6 +22,7 @@ use super::http::{Http, HttpConfig};
 use super::packages::{Input, Packages};
 use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
+use crate::operations::telemetry::{self, Activity, Disposition};
 
 const HELLO_LIMIT: u32 = 4096;
 const RECEIVE_LIMIT: u32 = 1_048_576;
@@ -200,7 +201,23 @@ async fn invoke(
             _ => params["credentials"] = bindings,
         }
     }
-    let mut admission = task::spawn_blocking(move || capacity.reserve(&plugin)).await??;
+    let mut admission = telemetry::measure(
+        Activity::PluginAdmission,
+        async { task::spawn_blocking(move || capacity.reserve(&plugin)).await? },
+        |result| match result {
+            Ok(Some(_)) => Disposition::Accepted,
+            Ok(None) => Disposition::NotConfigured,
+            Err(error)
+                if error
+                    .downcast_ref::<super::capacity::CapacityBusy>()
+                    .is_some() =>
+            {
+                Disposition::Busy
+            }
+            Err(_) => Disposition::Failed,
+        },
+    )
+    .await?;
     let mut console_signals = if matches!(method, InputMethod::CanResolve | InputMethod::Resolve) {
         Some((
             signal(SignalKind::terminate())?,
@@ -242,7 +259,18 @@ async fn invoke(
         } => Err(Error::msg("Plugin invocation cancelled")),
         stopped = stop => stopped.and(Err(Error::msg("Plugin invocation authority revoked"))),
     };
-    stop_namespace(&namespace, &mut child).await?;
+    telemetry::measure(
+        Activity::PluginTeardown,
+        stop_namespace(&namespace, &mut child),
+        |result| {
+            if result.is_ok() {
+                Disposition::Accepted
+            } else {
+                Disposition::Unconfirmed
+            }
+        },
+    )
+    .await?;
     let result = result?;
     if result["error"]["tag"] == "rate-limited"
         && result["error"]["value"]["retryable"] == true

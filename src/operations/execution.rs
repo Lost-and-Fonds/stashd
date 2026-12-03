@@ -10,6 +10,7 @@ use super::models::{
     Assignment, AssignmentId, AttemptId, AttemptOutcome, AttemptRecord, Demand, DemandId, Document,
     FailureKind, JobType, Pause, Priority, WorkerId,
 };
+use super::telemetry::{self, Activity, Disposition};
 use super::{ATTEMPT_LEASE, TransitionError, lock_assignment, retry_limit, settle_cancellation};
 
 #[derive(Debug)]
@@ -44,24 +45,24 @@ pub(crate) async fn custody_offer(
     ))
 }
 
-pub(crate) async fn finish_published<T: Serialize>(attempt: &Attempt, result: &T) -> Result<()> {
+pub(crate) async fn finish_published<T: Serialize>(attempt: &Attempt, result: &T) -> Result<bool> {
     let result = serde_json::to_string(result)?;
     db::transaction(async |tx| {
         lock_assignment(tx, attempt.assignment).await?;
         // A published receipt is independently authoritative. The Attempt's
         // conditional history update is not a second preservation fence.
-        save_publication(attempt.assignment, &result).await?;
+        let projected = save_publication(attempt.assignment, &result).await?;
         AttemptRecord::query()
             .filter(AttemptRecord::id.eq(attempt.id))
             .filter(AttemptRecord::ended_at.is_null())
             .update_values(values! { ended_at: pg::clock(), outcome: AttemptOutcome::Succeeded })
             .await?;
-        Ok(())
+        Ok(projected)
     })
     .await
 }
 
-pub(super) async fn save_publication(assignment: AssignmentId, result: &str) -> Result<()> {
+pub(super) async fn save_publication(assignment: AssignmentId, result: &str) -> Result<bool> {
     let changed = Demand::query().filter(Demand::assignment_id.eq(assignment))
         .filter(Demand::result.is_null()).filter(Demand::cancelled_at.is_null())
         .update_values(values! { finished_at: pg::clock(), result: pg::json_text(Some(result)), error: pg::null() }).await?;
@@ -74,7 +75,7 @@ pub(super) async fn save_publication(assignment: AssignmentId, result: &str) -> 
             })
             .await?;
     }
-    Ok(())
+    Ok(changed > 0)
 }
 
 impl Attempt {
@@ -113,7 +114,7 @@ pub(super) async fn claim_lane(
     lane: ClaimLane<'_>,
 ) -> Result<Option<Attempt>> {
     let millis = lease_millis(lease)?;
-    db::transaction(async |tx| {
+    let claim = db::transaction(async |tx| {
         let reserve_routine = match lane {
             ClaimLane::Ordinary => {
                 pg::select([(pg::next_value("operation_claim_turn") % pg::integer(8))
@@ -186,6 +187,11 @@ pub(super) async fn claim_lane(
             job_type: selected.job_type,
             input: selected.input,
         }))
+    });
+    telemetry::measure(Activity::Claim, claim, |result| match result {
+        Ok(Some(_)) => Disposition::Accepted,
+        Ok(None) => Disposition::NoWork,
+        Err(_) => Disposition::Failed,
     })
     .await
 }
@@ -307,7 +313,7 @@ async fn check_authority(tx: &mut AnyTransaction<'_>, attempt: &Attempt) -> Resu
 
 pub async fn renew(attempt: &Attempt, lease: Duration) -> Result<()> {
     let millis = lease_millis(lease)?;
-    db::transaction(async |tx| {
+    let renewal = db::transaction(async |tx| {
         lock_authority(tx, attempt).await?;
         let changed = AttemptRecord::query()
             .filter(AttemptRecord::id.eq(attempt.id))
@@ -318,8 +324,8 @@ pub async fn renew(attempt: &Attempt, lease: Duration) -> Result<()> {
             return Err(TransitionError::LeaseExpired.into());
         }
         Ok(())
-    })
-    .await
+    });
+    telemetry::measure(Activity::Renew, renewal, telemetry::classify).await
 }
 
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -398,6 +404,13 @@ impl Effect {
 
 /// Publish the result and the closing fence together.
 pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> Result<()> {
+    finish_recorded(attempt, outcome).await.map(|_| ())
+}
+
+pub(crate) async fn finish_recorded(
+    attempt: &Attempt,
+    outcome: Outcome<impl Serialize>,
+) -> Result<AttemptOutcome> {
     let effect = Effect::from_outcome(outcome)?;
     db::transaction(async |tx| {
         let assignment = attempt.assignment;
@@ -431,7 +444,7 @@ pub async fn finish(attempt: &Attempt, outcome: Outcome<impl Serialize>) -> Resu
         if changed != 1 {
             return Err(TransitionError::CloseFenceLost.into());
         }
-        Ok(())
+        Ok(completion.state)
     })
     .await
 }
