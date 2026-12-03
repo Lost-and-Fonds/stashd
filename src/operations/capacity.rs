@@ -221,12 +221,25 @@ impl Bundle {
     pub(super) fn single_constraint(self, workload: Workload) -> Option<CapacityReason> {
         Self::for_work(workload, self).exceeds(self)
     }
-    pub(super) fn pair_constraint(
+    pub(super) fn next_slot_constraint(
         self,
         current: Workload,
+        copies: u32,
         waiting: Workload,
     ) -> Option<CapacityReason> {
-        Self::for_work(current, self)
+        (0..copies)
+            .fold(Self::for_work(waiting, self), |used, _| {
+                used.combine(Self::for_work(current, self), true)
+            })
+            .exceeds(self)
+    }
+
+    pub(super) fn constraint_with(
+        self,
+        reserved: Self,
+        waiting: Workload,
+    ) -> Option<CapacityReason> {
+        reserved
             .combine(Self::for_work(waiting, self), true)
             .exceeds(self)
     }
@@ -347,6 +360,10 @@ struct Reservations {
 pub(super) struct Pool(Arc<Mutex<Reservations>>);
 
 impl Pool {
+    pub(super) fn reserved_at_target(&self, target: u32) -> Option<Bundle> {
+        let state = self.0.lock().expect("capacity reservation mutex poisoned");
+        (state.active == target).then_some(state.used)
+    }
     pub(super) fn exclude(&self, excluded: std::collections::BTreeMap<Workload, CapacityReason>) {
         let mut state = self.0.lock().expect("capacity reservation mutex poisoned");
         if state.excluded != excluded {
@@ -537,6 +554,33 @@ mod tests {
             pool.status(3, budget(), true, CapacityReason::Target)
                 .reserved,
             Bundle::default()
+        );
+    }
+
+    #[test]
+    fn full_io_profile_can_rule_out_an_impossible_trial() {
+        let budget = Bundle {
+            cpu_millicores: 5100,
+            memory_bytes: 4096 * MIB,
+            io: 8,
+            database: 8,
+            ..budget()
+        };
+        assert_eq!(
+            budget.next_slot_constraint(
+                Workload::FilesystemAcquisition,
+                4,
+                Workload::FilesystemAcquisition
+            ),
+            Some(CapacityReason::Io)
+        );
+        assert_eq!(
+            budget.next_slot_constraint(
+                Workload::FilesystemAcquisition,
+                3,
+                Workload::FilesystemDiscovery
+            ),
+            None
         );
     }
 

@@ -249,6 +249,18 @@ where
             } else if settings.fixed.is_none() {
                 let limit = Duration::from_millis(policy.responsiveness_ms);
                 let full = reached_target || tasks.len() >= governor.target as usize;
+                let reserved = pool.reserved_at_target(governor.target);
+                let growth_constraint = |waiting| {
+                    if governor.trial.is_some() {
+                        return None;
+                    }
+                    if let Some(used) = reserved {
+                        return budget.constraint_with(used, waiting);
+                    }
+                    rate.and_then(|current| {
+                        budget.next_slot_constraint(current.workload, governor.target, waiting)
+                    })
+                };
                 let probe = if full || governor.target > 1 {
                     Some(
                         telemetry::measure(
@@ -256,19 +268,10 @@ where
                             async {
                                 tokio::time::timeout(limit, async {
                                     let waiting = next_workload(lane, None).await?;
-                                    if let Some((current, preferred)) = rate.zip(waiting)
-                                        && governor.target == 1
-                                        && budget
-                                            .pair_constraint(current.workload, preferred)
-                                            .is_some()
-                                    {
+                                    if waiting.and_then(growth_constraint).is_some() {
                                         let fitting = Workload::ORDINARY
                                             .into_iter()
-                                            .filter(|(work, _)| {
-                                                budget
-                                                    .pair_constraint(current.workload, *work)
-                                                    .is_none()
-                                            })
+                                            .filter(|(work, _)| growth_constraint(*work).is_none())
                                             .map(|(_, job)| JobType(job.into()))
                                             .collect::<Vec<_>>();
                                         if !fitting.is_empty()
@@ -299,13 +302,7 @@ where
                 };
                 let ready = waiting.is_some();
                 let no_backlog = matches!(probe, Some(Ok(None))) && tasks.is_empty();
-                let pair_constraint = if governor.target == 1 {
-                    rate.zip(waiting).and_then(|(current, waiting)| {
-                        budget.pair_constraint(current.workload, waiting)
-                    })
-                } else {
-                    None
-                };
+                let slot_constraint = waiting.and_then(growth_constraint);
                 let slow = probe.is_some_and(|result| result.is_err())
                     || [Activity::Claim, Activity::Renew, Activity::CustodyRenew]
                         .into_iter()
@@ -317,12 +314,12 @@ where
                 reason = governor.observe(
                     ready,
                     no_backlog,
-                    full && pair_constraint.is_none(),
+                    full && slot_constraint.is_none(),
                     pressure,
                     policy.can_grow(&resources),
                     rate,
                 );
-                if let Some(constraint) = pair_constraint
+                if let Some(constraint) = slot_constraint
                     && reason == Reason::Target
                 {
                     reason = constraint;
@@ -617,7 +614,7 @@ impl Governor {
                 self.target = self.target.div_ceil(2);
                 self.trial = None;
                 self.unhealthy = 0;
-                self.cooldown = 2;
+                self.cooldown = if self.dedicated { 4 } else { 2 };
                 self.hint_changed |= !self.retained.is_empty();
                 self.retained.clear();
             }
@@ -638,7 +635,7 @@ impl Governor {
                     self.trial = None;
                     if (first + after.per_second) / 2.0 < required {
                         self.target -= 1;
-                        self.cooldown = 3;
+                        self.cooldown = if self.dedicated { 6 } else { 3 };
                         self.retain(after.workload);
                         return Reason::ThroughputRegressed;
                     }
@@ -649,7 +646,7 @@ impl Governor {
             } else if (!full && ready) || trial.windows >= 4 {
                 self.trial = None;
                 self.target -= 1;
-                self.cooldown = 2;
+                self.cooldown = if self.dedicated { 4 } else { 2 };
                 return Reason::Target;
             }
             return Reason::ThroughputTrial;
