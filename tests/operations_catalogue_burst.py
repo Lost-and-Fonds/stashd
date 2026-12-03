@@ -126,6 +126,14 @@ def burst(workspace, source, count, mode, args, url, sql):
         FROM samples CROSS JOIN source
     """).split("|")
     decisions = re.findall(r"Operations capacity adjusted target_concurrency=(\d+).*?reason=(\w+)", log.read_text())
+    interactive_ms = sql("""
+        SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY latency), max(latency)
+        FROM (
+            SELECT 1000 * extract(epoch FROM d.finished_at-a.admitted_at) AS latency
+            FROM demands d JOIN assignments a ON a.id=d.assignment_id
+            WHERE a.job_type='records.verify-object.v1'
+        ) AS inspections
+    """).split("|")
     lookups = sql("SELECT count(*) FROM attempts WHERE outcome='failed'")
     assert lookups == "0", lookups
     restart_target = None
@@ -152,6 +160,8 @@ def burst(workspace, source, count, mode, args, url, sql):
         "acquisitions_complete_seconds": acquired,
         "first_four_live_seconds": float(overlap[1]) if overlap[1] else None,
         "peak_live_attempts": int(overlap[0]), "observed_return_to_idle_seconds": return_to_idle,
+        "interactive_fixity_median_ms": float(interactive_ms[0]),
+        "interactive_fixity_max_ms": float(interactive_ms[1]),
         "idle_supervisor_cpu_percent_of_one_core": 100 * (after[0][0] - before[0][0]) / idle_elapsed,
         "idle_custody_cpu_percent_of_one_core": 100 * (after[1][0] - before[1][0]) / idle_elapsed,
         "idle_supervisor_rss_mib": after[0][1] / 1024, "idle_custody_rss_mib": after[1][1] / 1024,

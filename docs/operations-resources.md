@@ -215,6 +215,12 @@ one-second window. Each trial must still prove useful throughput in two
 comparable windows. The seed is a target: every claim and complementary
 admission still reserves its own profile. Six cores therefore give
 different cold targets for fixity and for I/O- or database-heavy work.
+Before a growth trial the supervisor checks whether the next bundle could
+fit alongside the live reservations, or the dominant work profile when
+that instant is between completions. It can look for an eligible complementary
+profile. A target that physically cannot accommodate another Attempt is
+not probed. Rejected-trial cooldowns retain their wall-clock length even
+with the faster dedicated observation window.
 For a long acquisition, successful, flushed staging bytes and
 verified preparation bytes can establish progress without waiting for final
 publication. A trial compares the same phase in bytes/s, or the same workload
@@ -313,11 +319,42 @@ slots in all modes. The retained-scope limit is raised for the fixture;
 its normal default is 512. Benchmark throughput therefore says nothing about
 an external provider, large media streaming, or cold-storage scaling.
 
+| Cold start under 6 CPU / 4 GiB | Total backlog clearance | First four overlapping Attempts | Acquisition stage complete | Peak overlap | Idle supervisor CPU (% of one core over 15 s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opportunistic adaptive | 160.2 s | 22.4 s | 150.4 s | 4 | 0.07% |
+| Dedicated adaptive | 177.3 s | 6.3 s | 167.4 s | 4 | 0 measured ticks |
+| Fixed Tokio target 6 | 152.4 s | 1.0 s | 144.0 s | 4 | 0.40% |
+| Dedicated adaptive, fit-checked follow-up | 147.1 s | 6.4 s | 137.8 s | 4 | 0.07% |
+
+One sweep in that order, followed by one separate dedicated run after the
+fit check and cooldown change. Total clearance is the primary result. Dedicated
+reached the observed overlap 16 seconds sooner but cleared 17 seconds later
+than opportunistic mode. Four overlaps are a scheduling proxy, not CPU or
+storage saturation. An acquisition reserves two of eight I/O weights; the
+fixed target of six could not admit six simultaneous acquisitions either.
+Both adaptive workers were back at target zero by the final status poll
+(200 ms interval plus CLI time). Idle supervisor RSS was about 32 MiB,
+and the custody authority about 29 MiB with no measured CPU ticks in any
+idle observation. This is evidence of low idle cost, not of a dedicated
+clearance win by itself. The initial sweep tried slots the active bundles
+could not fill. The follow-up reached four at about the same time, tried
+no fifth slot, and completed 30 seconds sooner. It is a single follow-up
+on a shared host; the comparison does not separate controller changes
+from cache and background I/O variation or establish a ranking.
+
+The authority still serializes durable Vault publication, and preparation's
+locked budget check walks the retained preparations. Those paths and the
+broadcast tail can dominate when adding admission slots no longer raises
+completed work. This experiment does not isolate their individual costs.
+
 A separate 120-Item run with `--modes dedicated --restart-hint` completed and
 confirmed that the next Core process logged `RetainedOperatingPoint`, started
 with the saved acquisition target of two, and durably published its new Item.
 That proves clean restart reuse; in this case the saved and cold acquisition
-targets were both two, so it does not demonstrate a restart speedup.
+targets were both two. The 1,608-Item follow-up then reused a saved target
+of **four** instead of the cold acquisition target of two and durably
+published the next Item. That measures the initial operating point, not a
+second full warm-catalogue time.
 
 ### PostgreSQL 19 comparison
 
