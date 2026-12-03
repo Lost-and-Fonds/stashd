@@ -35,8 +35,9 @@ worker cgroup; an administrative shell in a different cgroup measures its own.
 readers. The former exposes current active Attempts, process-lifetime
 completion counts, the latest typed admission/control timings, and the
 supervisor's target, active count, reservation totals, budget, constraint and
-latest target adjustment. A supervised worker samples every two seconds (a
-legacy watching worker every five) and retains up to 60 process-local samples,
+latest target adjustment. An active supervisor samples every two seconds
+(one second in a confirmed dedicated envelope; a legacy watcher every five)
+and retains up to 60 process-local samples,
 including successful Attempts per workload per elapsed second.
 Unconfirmed completion and already-projected receipts do not increment
 throughput. The lifetime of this history is the process. PostgreSQL still owns
@@ -177,10 +178,12 @@ limits remain in those components.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
+| `STASHD_OPERATIONS_DEDICATED` | false | Opt into burst admission with visible, finite cgroup CPU and memory limits and complete required observations |
+| `STASHD_OPERATIONS_HINT_DIRECTORY` | unset | Optional absolute, private supervisor-local directory for a short-lived operating-point hint; dedicated operation only |
 | `STASHD_OPERATIONS_MAX_ATTEMPTS` | 8 | Admission ceiling, 1–32 |
 | `STASHD_OPERATIONS_CPU_MILLICORES` | detected | Optional maximum for estimated CPU reservations, bounded by affinity and visible quota |
 | `STASHD_OPERATIONS_CPU_HEADROOM_PERCENT` | 15 | Percentage of that allowance excluded from bulk reservations; a sub-core budget allows one throttled CPU-heavy job |
-| `STASHD_OPERATIONS_MEMORY_MIB` | 2048 | Estimated reservation budget, capped by visible `memory.max` |
+| `STASHD_OPERATIONS_MEMORY_MIB` | 2048 shared, detected dedicated | Estimated reservation budget, capped by visible `memory.max` |
 | `STASHD_OPERATIONS_MEMORY_HEADROOM_MIB` | 64 | Excluded from reservations, and a measured free-memory admission floor |
 | `STASHD_OPERATIONS_MIN_FREE_MIB` | 64 | Admission floor on Vault free bytes; zero available inodes also blocks |
 | `STASHD_OPERATIONS_NETWORK_TARGET_MIB_PER_SECOND` | unset | Optional combined receive/send pressure target, with no traffic shaping |
@@ -196,10 +199,23 @@ as a reclaimability estimate and falls back to raw headroom if the estimate
 is missing. New reservations also have to fit measured free memory beyond
 that floor. Memory PSI separately detects real stalls.
 
-Adaptive starts at one. Every two seconds it looks for eligible backlog,
-resource pressure, slow control calls, and successful completions. After two
-healthy busy windows it tries one more slot if the observed workload mix
-can fit. For a long acquisition, successful, flushed staging bytes and
+Opportunistic adaptive starts at one. Every two seconds it looks for eligible
+backlog, resource pressure, slow control calls, and successful completions.
+After two healthy busy windows it tries one more slot if the observed
+workload mix can fit. Dedicated adaptive is an explicit operator choice,
+verified against visible kernel quotas; an operator allowance by itself
+is not isolation. A CPU quota is an upper bound, not reserved CPU time;
+dedicated mode ignores host-wide CPU busy percentage and still responds
+to stalls inside its cgroup. Storage, network and PostgreSQL can remain
+shared. Where pressure or visibility are degraded, the first
+admission remains conservative. A healthy cold burst starts at half the
+number of complete bundles that fit for the first eligible workload,
+rounded up and capped at four. It can try another slot after one healthy
+one-second window. Each trial must still prove useful throughput in two
+comparable windows. The seed is a target: every claim and complementary
+admission still reserves its own profile. Six cores therefore give
+different cold targets for fixity and for I/O- or database-heavy work.
+For a long acquisition, successful, flushed staging bytes and
 verified preparation bytes can establish progress without waiting for final
 publication. A trial compares the same phase in bytes/s, or the same workload
 in successful Attempts/s. Bytes in one phase are not added to another phase's
@@ -209,10 +225,24 @@ unobserved phase does not justify growth. The controller keeps an increase
 only if two comparable saturated windows show at least a 5% gain. A failed trial backs off and
 waits before retrying. Two constrained windows halve the target, rounded up;
 keep at least one unless a storage or memory floor stops new admission.
-Missing critical readings prevent growth. Two idle samples return it to one.
-No pressure decision cancels an active Attempt. This coarse controller can
-be slow to ramp on short bursts, and different workloads within one
-department may make successive rate windows incomparable.
+Missing critical readings prevent growth. When drained, adaptive drops to
+zero active slots, performs one read-only readiness poll per second and one
+resource sample every ten seconds. A wake refreshes the resource readings.
+No pressure decision cancels an active Attempt. Different workloads within
+one department may still make successive rate windows incomparable.
+
+A proven dedicated target is retained per workload within the same
+resource budget across idle periods. Reuse requires current healthy
+observations and clamps the hint to the newly available bundles.
+For clean restarts, a provisioned hint directory enables one atomic,
+versioned JSON snapshot on graceful shutdown when a point changed. It is
+bounded to 4 KiB on read, expires after 30 minutes, and is ignored when the
+static budget differs. Sustained pressure clears saved targets in memory.
+The file is neither a reservation nor authority and is not fsynced: crashes
+or power loss can lose fresh learning, and a previously saved point can
+still be present until expiry after a crash. Startup always checks current
+resource conditions and plugin teardown before admitting anything. No
+telemetry samples or persistence models are added for this hint.
 
 Recommended for an operator with an exclusive host lock and delegated plugin
 budget: opt into `--watch --adaptive` with the defaults, without trace export
@@ -254,6 +284,40 @@ compare a fixed target under the same local checks; it can execute fewer than
   --compare-adaptive --jobs 320 --mib 32 --repeat 2` compares the existing
   fixed-process baseline against a single adaptive supervisor. The typed
   resource report and adjustment logs are collected with OTLP export off.
+
+### Whole-catalogue clearance
+
+`tests/operations_catalogue_burst.py` starts a watching Core worker and a
+real custody authority on supported local storage, measures the idle period,
+then submits a Filesystem Input. The clock stops only when all acquisitions
+have published through custody, their overlapping interactive fixity jobs
+have finished, and a final Broadcast has completed. It verifies the number
+of Broadcast files and samples their exact bytes. The harness replenishes
+the existing 100-outstanding acquisition window through `input:acquire`;
+there is no automatic admission feeder in the supervisor. Timed setup includes
+Input creation and discovery; generated source files, Vault initialization,
+database migrations, initial Stash and Broadcast configuration, and the
+pre-burst idle observation are outside the clock.
+
+```sh
+cargo build --locked --release --features custody-fault-injection
+systemd-run --user --scope --quiet -p CPUQuota=600% -p MemoryMax=4G \
+  python3 -B tests/operations_catalogue_burst.py target/release/stashd-core
+```
+
+The fixture is a local Library of 1,608 generated Items (4–256 KiB each),
+one Discovery, 1,608 custody-backed acquisitions, 32 overlapping interactive
+fixity inspections, and one final filesystem Broadcast. It uses disposable
+PostgreSQL 19.0 outside the worker scope and the same two custody verification
+slots in all modes. The retained-scope limit is raised for the fixture;
+its normal default is 512. Benchmark throughput therefore says nothing about
+an external provider, large media streaming, or cold-storage scaling.
+
+A separate 120-Item run with `--modes dedicated --restart-hint` completed and
+confirmed that the next Core process logged `RetainedOperatingPoint`, started
+with the saved acquisition target of two, and durably published its new Item.
+That proves clean restart reuse; in this case the saved and cold acquisition
+targets were both two, so it does not demonstrate a restart speedup.
 
 ### PostgreSQL 19 comparison
 
