@@ -132,6 +132,15 @@ injects syscall failures, expires and revokes grants, and verifies quarantine
 of contradictory evidence. Hosted CI runs the Rust and PostgreSQL checks;
 the custody and cgroup proof requires the named local storage and privileges.
 
+Local regressions passed for the independent v0.19 SDK package and staged
+artifact peer, PHP-authored v1 publication and transaction recovery, native
+OTLP failure, provider cooldown and credential rotation, and Operations
+fairness and graceful drain. `tests/persistence_architecture.py` reports zero
+raw-SQL or import violations and 21 modeled tables. Plugin API's
+`bin/verify-contract` passed its 21 acquisition wire examples and 15 decision
+traces; the coverage above identifies the cases exercised against
+Rust and the remaining contract work.
+
 ### Clearance measurements
 
 The release-binary runs used local Btrfs, PostgreSQL 19.0, the actual RPC
@@ -158,6 +167,16 @@ the cgroup's population observation after confirming namespace exit. Two
 no late cgroup observations, so those runs do not prove the cause of the earlier
 exits. The separate descendant regression confirmed that a replacement still
 cannot admit work while a plugin group remains populated.
+
+| 96 Items / 240 components | Clearance | Received / reacquired bytes | Max control probe | Interactive upper bound | Clearance to idle | Worker / authority peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Uninterrupted | 18.23 s | 6,864 / 0 | 28 ms | 159 ms | 113 ms | 39,660 / 33,236 KiB |
+| Plugin exit after first receipt per Item | 30.68 s | 6,864 / 0 | 33 ms | 343 ms | 131 ms | 39,472 / 33,284 KiB |
+
+All 96 interrupted Items confirmed Resume. An initial 96-Item trial stalled
+when the benchmark stopped draining the supervisor's Assignment reporting
+pipe. The timed rerun redirects that stream as the catalogue-burst harness
+does; it uses the same Core binary.
 
 Use the public fixture harness with
 `--items 24 --modes plain interrupt`, a release proof binary, and

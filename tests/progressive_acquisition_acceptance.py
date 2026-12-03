@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import subprocess
 import tempfile
 import time
 
@@ -91,7 +92,8 @@ def trial(vault, sql, revision, mode, count, reference):
     worker_log = vault.root.parent / "worker.log"
     with (vault.authority() as authority, worker_log.open("w") as errors,
           child({**env, "LOG_LEVEL": "debug", "LOG_CHANNEL": "stderr"},
-                "operations:work", "--watch", "--adaptive", stderr=errors) as supervisor):
+                "operations:work", "--watch", "--adaptive",
+                stdout=subprocess.DEVNULL, stderr=errors) as supervisor):
         await_state(lambda: sql("SELECT pid FROM workers WHERE stopped_at IS NULL") == str(supervisor.pid))
         await_state(lambda: len(pages(env, "input:discoveries", run)) == count)
         await_state(lambda: reply(env, "input:admission", run)["status"] != "discovering")
