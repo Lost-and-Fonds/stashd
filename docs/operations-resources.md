@@ -255,6 +255,12 @@ high-water RSS was roughly 33 MiB. The small mixed-work test and provider and
 custody acceptance suites establish behavior under contention; they are not
 storage- or network-throughput benchmarks.
 
+A separate sweep after adding the measured-memory reservation check confirmed
+peak overlap of three and one. Shared-host adaptive throughput was 26.4/s
+versus 34.3/s best fixed (77%); constrained adaptive throughput was 14.1/s
+versus 16.1/s best fixed (88%). Interactive completion was 117 ms and 113 ms
+respectively. These single runs illustrate run-to-run variation.
+
 ### Previous fixed-worker baseline
 
 Release build, PostgreSQL 18.7, 48 distinct 24 MiB OCFL Assets, three runs per

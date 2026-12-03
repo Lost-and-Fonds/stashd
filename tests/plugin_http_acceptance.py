@@ -239,8 +239,12 @@ def proof(workspace, authority, sql):
              AND clock_timestamp()+interval '61 seconds' FROM provider_cooldowns
         """) == "t"
         with ThreadPoolExecutor(max_workers=5) as pool:
-            workers = set(pool.map(lambda _: reply(env, "operations:work")["assignment_id"], range(5)))
-        assert workers == {jobs[run_id] for run_id in [*nearby, independent]}
+            outputs = list(pool.map(lambda _: cli(env, "operations:work").stdout, range(5)))
+        # Under SKIP LOCKED a one-shot claimant can see no eligible unlocked row.
+        # Drain after those transactions settle, then check every durable outcome.
+        outputs.extend(cli(env, "operations:work", "--once").stdout.splitlines())
+        workers = [json.loads(line)["assignment_id"] for line in outputs if line.strip()]
+        assert len(workers) == 5 and set(workers) == {jobs[run_id] for run_id in [*nearby, independent]}
         assert len(network) == preceding + 3 and not trap
         assert all(row[2]["Host"] == f"{AUTHORITY}:{unaffected_port}" for row in network[-2:])
         assert pages(env, "input:acquisitions", independent)[0]["status"] == "preserved"
