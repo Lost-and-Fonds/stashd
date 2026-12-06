@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +17,7 @@ use uuid::Uuid;
 use super::progressive::Session;
 use super::rpc::{TeardownFailed, namespace_pidfd, record, sandbox, stop_launcher, stop_namespace};
 use super::staging::{Staging, Stream, Writer, handle};
+use crate::helper_supervisor::{EXITED, FAILED, STARTED};
 use crate::records_and_archives::custody::StagingAllocation;
 
 const RESOURCE: &str = "stashd:plugin/io-host.helper-process";
@@ -222,16 +225,20 @@ impl Helpers {
             );
         }
         crate::records_and_archives::publication_boundary("acquisition-before-helper-launch");
+        let (status, report) = UnixStream::pair()?;
+        status.set_nonblocking(true)?;
+        let mut status = tokio::net::UnixStream::from_std(status)?;
         let (mut child, info, ready) = match sandbox(
             &self.root,
             &executable,
             &args,
             self.placement.as_ref(),
-            true,
+            Some(report.as_fd()),
         ) {
             Ok(launched) => launched,
             Err(_) => return Ok(json!({"error":variant("failed", json!("Helper launch failed"))})),
         };
+        drop(report);
         let launcher = child.id().ok_or(TeardownFailed)?;
         let namespace = match tokio::time::timeout(DRAIN_TIMEOUT, namespace_pidfd(info, launcher))
             .await
@@ -244,10 +251,20 @@ impl Helpers {
                 );
             }
         };
+        drop(ready);
+        if !matches!(
+            tokio::time::timeout(DRAIN_TIMEOUT, status.read_u8()).await,
+            Ok(Ok(STARTED))
+        ) {
+            stop_namespace(&namespace, &mut child).await?;
+            return Ok(json!({"error":variant("failed", json!("Helper launch failed"))}));
+        }
         let (cancel, signal) = watch::channel(false);
         let digest = Uuid::new_v4().simple().to_string();
         let capture = output.clone();
-        let process = task::spawn(run(child, namespace, capture, signal, input, writer));
+        let process = task::spawn(run(
+            child, namespace, status, capture, signal, input, writer,
+        ));
         self.live.insert(
             digest.clone(),
             Helper {
@@ -259,7 +276,6 @@ impl Helpers {
                 ended: false,
             },
         );
-        drop(ready);
         crate::records_and_archives::publication_boundary("acquisition-helper-started");
         Ok(json!({"ok":{"$resource":{"type":RESOURCE,"id":digest}}}))
     }
@@ -358,6 +374,7 @@ impl Helper {
 async fn run(
     mut child: Child,
     namespace: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    mut status: tokio::net::UnixStream,
     output: Arc<Output>,
     mut cancel: watch::Receiver<bool>,
     input: Option<Stream>,
@@ -400,11 +417,13 @@ async fn run(
         }
     });
     let mut failure_signal = failure_signal;
+    let mut exit_status = [0; 2];
     let mut terminal = tokio::select! {
         biased;
-        exit = child.wait() => match exit.ok().and_then(|exit| exit.code()) {
-            Some(code) => Terminal::Exited(code, None),
-            None => Terminal::Failed("Helper did not exit normally"),
+        exit = status.read_exact(&mut exit_status) => match (exit, exit_status) {
+            (Ok(_), [EXITED, code]) => Terminal::Exited(i32::from(code), None),
+            (Ok(_), [FAILED, 0]) => Terminal::Failed("Helper did not exit normally"),
+            _ => Terminal::Failed("Helper supervisor did not report its exit"),
         },
         _ = cancel.wait_for(|cancelled| *cancelled) => Terminal::Cancelled,
         _ = failure_signal.wait_for(|failed| *failed) => Terminal::Failed("Helper stream failed"),

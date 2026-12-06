@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Stdio;
@@ -176,7 +176,6 @@ pub(crate) async fn invoke_progressive(
     item: Value,
     request: Value,
     session: Progressive,
-    deadline: Duration,
     stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<Value> {
     invoke(
@@ -184,11 +183,23 @@ pub(crate) async fn invoke_progressive(
         pin,
         InputMethod::Acquire,
         json!({"item":item,"options":{"options":[],"credentials":[]},"request":request}),
-        deadline,
+        progressive_invocation_limit(),
         Services::<()>::Progressive(Box::new(session)),
         stop,
     )
     .await
+}
+
+fn progressive_invocation_limit() -> Duration {
+    #[cfg(feature = "custody-fault-injection")]
+    if let Some(seconds) = std::env::var("STASHD_TEST_PROGRESSIVE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (1..=4500).contains(seconds))
+    {
+        return Duration::from_secs(seconds);
+    }
+    Duration::from_secs(1800)
 }
 
 async fn invoke(
@@ -201,7 +212,7 @@ async fn invoke(
     stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<Value> {
     let maximum = match &services {
-        Services::Progressive(_) => Duration::from_secs(1800),
+        Services::Progressive(_) => progressive_invocation_limit(),
         _ => Duration::from_secs(60),
     };
     if deadline.is_zero() || deadline > maximum {
@@ -293,7 +304,7 @@ async fn invoke(
         &exe,
         &[],
         admission.as_ref().map(|a| &a.placement),
-        false,
+        None,
     )?;
     crate::operations::capacity::external_started();
     // The launcher is already a member of the reserved group by the time
@@ -477,7 +488,7 @@ pub(super) fn sandbox(
     executable: &Path,
     arguments: &[String],
     placement: Option<&File>,
-    helper: bool,
+    helper_status: Option<BorrowedFd<'_>>,
 ) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
     let (reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
@@ -487,6 +498,11 @@ pub(super) fn sandbox(
     let gate_fd = gated.as_raw_fd();
     let parent = std::process::id() as i32;
     let placement = placement.map(AsRawFd::as_raw_fd);
+    let supervisor = helper_status
+        .map(|_| File::open("/proc/self/exe"))
+        .transpose()?;
+    let supervisor_fd = supervisor.as_ref().map(AsRawFd::as_raw_fd);
+    let helper_fd = helper_status.map(|fd| fd.as_raw_fd());
     let mut command = Command::new("/usr/bin/prlimit");
     command
         .args([
@@ -513,7 +529,7 @@ pub(super) fn sandbox(
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(if helper {
+        .stderr(if helper_status.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -548,12 +564,20 @@ pub(super) fn sandbox(
             "--setenv",
             "PHP_INI_SCAN_DIR",
             "",
-            "--",
-        ])
-        .arg(executable)
-        .args(arguments);
+        ]);
+    if let (Some(supervisor_fd), Some(helper_fd)) = (supervisor_fd, helper_fd) {
+        use crate::helper_supervisor::{ENTRY, PATH};
+        command
+            .arg("--ro-bind-fd")
+            .arg(supervisor_fd.to_string())
+            .args([PATH, "--", PATH, ENTRY])
+            .arg(helper_fd.to_string());
+    } else {
+        command.arg("--");
+    }
+    command.arg(executable).args(arguments);
     // SAFETY: only Linux syscalls and errno handling run after fork. Keep
-    // the stdlib error pipe until exec and pass only the two launcher FDs.
+    // the stdlib error pipe until exec; explicitly pass only sandbox FDs.
     unsafe {
         command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
@@ -576,9 +600,12 @@ pub(super) fn sandbox(
             {
                 return Err(io::Error::last_os_error());
             }
-            // Only the trusted launcher receives these channels and closes
-            // them before running the component.
-            for fd in [info_fd, gate_fd] {
+            // Bubblewrap consumes the launch FDs and passes the status FD to the
+            // trusted helper supervisor; it is closed before the tool execs.
+            for fd in [Some(info_fd), Some(gate_fd), supervisor_fd, helper_fd]
+                .into_iter()
+                .flatten()
+            {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }

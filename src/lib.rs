@@ -2,6 +2,8 @@ mod app;
 mod catalogue;
 mod console;
 mod event_management;
+#[doc(hidden)]
+pub mod helper_supervisor;
 mod identifiers;
 mod integration;
 mod json;

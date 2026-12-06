@@ -421,7 +421,6 @@ async fn acquire_progressive(
             source.item,
             request,
             session,
-            std::time::Duration::from_secs(1800),
             authority.maintain_grant(grant),
         );
         let reply = telemetry::measure(
