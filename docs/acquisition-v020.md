@@ -283,9 +283,12 @@ payload; the debug binary exceeded the witness's 180-second worker deadline.
 
 The runner reports each selected supported or unsupported case and fails on
 unmatched selectors, a failing assertion, or a selection with no executable
-cases. On PostgreSQL 19.0/Btrfs, **all 20 acquisition traces passed**. The
-namespace trace pauses Core after a durable checkpoint and uses a real grant
-for the same Item and source under a different producer namespace. Vault
+cases. On PostgreSQL 19.0/Btrfs, **59 groups passed with zero failures or
+unsupported cases** across the short suite and the separate one-hour run:
+20 acquisition traces, 12 wire groups covering 21 examples, four legacy
+cases, and 23 helper executions. The namespace trace pauses Core after a
+durable checkpoint and uses a real grant for the same Item and source under
+a different producer namespace. Vault
 refuses state and component access to the original scope under that grant.
 The original receipt is unchanged, and reading the foreign scope returns no
 entry. RPC binds the scope at launch and exposes no foreign lookup parameter.
@@ -309,17 +312,17 @@ by a refused start. A cgroup process limit forced a real sandbox launch
 failure. The probes rejected the consumed handles, drained their cgroups,
 and left no custody or published Object.
 
-All **22 helper executions other than the one-hour vector** passed in the
-release proof. In the 1 GiB staged stdout case, the peer waits one second
-before polling, observes cumulative activity, receives the same writer
-back, and checkpoints it. The driver independently reads and hashes
-the exact pinned OCFL bytes. The `helper:slow_consumer` selection uses the
-canonical 1 GiB and **3,600 seconds** before the first poll. Its first poll
-must report the full staged byte count, then stderr and the terminal must
-arrive before sticky EOF. The runner extends only the proof build's
-acquisition deadline by setting `STASHD_TEST_PROGRESSIVE_TIMEOUT_SECS`
-for this case. Normal Core has fixed 30-minute progressive invocation and
-15-minute helper limits; the helper finishes before the consumer polls.
+The 1 GiB staged stdout case passed with a one-second delay before polling.
+The separate `helper:slow_consumer` case passed with the canonical 1 GiB
+and **3,600 seconds** before the first poll. The first poll reported the
+full staged byte count; stderr and normal exit followed before sticky EOF.
+The peer received the same writer back and checkpointed it. The driver
+independently hashed the OCFL bytes and verified their exact pins. The
+delegated service ran for 1 h 1 min 5.478 s. The runner extends only the
+proof build's acquisition deadline by setting
+`STASHD_TEST_PROGRESSIVE_TIMEOUT_SECS` for this case. Normal Core keeps its
+30-minute progressive invocation and 15-minute helper limits; the helper
+finishes before the consumer polls.
 Plugin API component execution leaves wall deadlines to host policy.
 
 **Helper exit status:** At `8bf1c89` the real `child-crash-retains-output`
