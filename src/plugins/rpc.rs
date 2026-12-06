@@ -825,13 +825,7 @@ async fn exchange(
                             _ => &mut io,
                         };
                         let result = staging
-                            .call(
-                                capability,
-                                params,
-                                bytes_limit,
-                                http.as_deref_mut(),
-                                method == InputMethod::Acquire,
-                            )
+                            .call(capability, params, bytes_limit, http.as_deref_mut())
                             .await?;
                         match result {
                             Response::Json(value) => {

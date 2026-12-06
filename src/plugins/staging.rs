@@ -51,6 +51,7 @@ enum Resource {
 }
 
 pub(super) struct Writer {
+    id: String,
     file: Arc<File>,
     allocation: Option<Arc<StagingAllocation>>,
     media: Value,
@@ -71,6 +72,7 @@ pub(super) struct Stream {
     file: Arc<File>,
     position: u64,
     remaining: u64,
+    failed: bool,
     _allocation: Option<Arc<StagingAllocation>>,
 }
 
@@ -127,6 +129,7 @@ impl Staging {
         Ok(Some(self.allocate(
             WRITER,
             Resource::Writer(Some(Box::new(Writer {
+                id: Uuid::new_v4().simple().to_string(),
                 file: Arc::new(file),
                 allocation,
                 media: media.clone(),
@@ -184,7 +187,10 @@ impl Staging {
     }
 
     fn allocate(&mut self, kind: &str, resource: Resource) -> Value {
-        let id = Uuid::new_v4().simple().to_string();
+        let id = match &resource {
+            Resource::Writer(Some(writer)) => writer.id.clone(),
+            _ => Uuid::new_v4().simple().to_string(),
+        };
         self.resources.insert(id.clone(), resource);
         json!({"$resource":{"type":kind,"id":id}})
     }
@@ -206,7 +212,6 @@ impl Staging {
         params: Value,
         bytes_limit: usize,
         http: Option<&mut Http>,
-        acquisition: bool,
     ) -> Result<Response> {
         let result = match method {
             "stashd:plugin/http-host.open-http-client" => {
@@ -224,14 +229,14 @@ impl Staging {
                 http::text(&record(reference, &["id"])?["id"])?;
                 json!({"error":"denied"})
             }
-            "stashd:plugin/io-host.open-staging-area" if acquisition => {
+            "stashd:plugin/io-host.open-staging-area" => {
                 record(&params, &[])?;
                 if self.resources.len() >= MAX_RESOURCES {
                     return Err(Error::msg("Invocation resource limit exceeded"));
                 }
                 self.allocate(AREA, Resource::Area)
             }
-            "stashd:plugin/io-host.staging-area.create" if acquisition => {
+            "stashd:plugin/io-host.staging-area.create" => {
                 let fields = record(&params, &["self", "media-type", "metadata"])?;
                 self.resource(&fields["self"], AREA)?;
                 match self
@@ -246,7 +251,7 @@ impl Staging {
                     Err(error) => return Err(error),
                 }
             }
-            "stashd:plugin/io-host.staged-writer.write" if acquisition => {
+            "stashd:plugin/io-host.staged-writer.write" => {
                 let fields = record(&params, &["self", "bytes"])?;
                 let bytes = fields["bytes"]
                     .as_array()
@@ -271,7 +276,7 @@ impl Staging {
                     Err(AppendError::Io) => failed("Staging write failed"),
                 }
             }
-            "stashd:plugin/io-host.staged-writer.finish" if acquisition => {
+            "stashd:plugin/io-host.staged-writer.finish" => {
                 let fields = record(&params, &["self"])?;
                 let can_finish = self.finished.len() < MAX_RESOURCES;
                 let Resource::Writer(writer) = self.resource(&fields["self"], WRITER)? else {
@@ -304,7 +309,7 @@ impl Staging {
                     json!({"ok":receipt})
                 }
             }
-            "stashd:plugin/io-host.open-staged-artifact" if acquisition => self.open(params)?,
+            "stashd:plugin/io-host.open-staged-artifact" => self.open(params)?,
             "stashd:plugin/io-host.byte-stream.read" => {
                 let fields = record(&params, &["self"])?;
                 let Resource::Stream(stream) = self.resource(&fields["self"], STREAM)? else {
@@ -351,6 +356,9 @@ impl Staging {
         }
         let body = match body {
             Some(stream) => {
+                if stream.failed {
+                    return Ok(http::failure("body-failed", "Request body unavailable"));
+                }
                 if stream.remaining > MAX_BYTES {
                     return Ok(http::failure(
                         "body-failed",
@@ -386,6 +394,7 @@ impl Staging {
                 file: Arc::new(received.file),
                 position: 0,
                 remaining: received.size,
+                failed: false,
                 _allocation: received.allocation,
             }),
         );
@@ -414,6 +423,7 @@ impl Staging {
             file: Arc::clone(&artifact.file),
             position: offset,
             remaining: remaining.min(length.unwrap_or(remaining)),
+            failed: false,
             _allocation: artifact.allocation.clone(),
         };
         Ok(json!({"ok": self.allocate(STREAM, Resource::Stream(stream))}))
@@ -550,6 +560,10 @@ impl Writer {
 }
 
 impl Stream {
+    pub(super) fn has_failed(&self) -> bool {
+        self.failed
+    }
+
     pub(super) async fn pipe(
         mut self,
         mut output: tokio::process::ChildStdin,
@@ -572,6 +586,9 @@ impl Stream {
         output.shutdown().await
     }
     async fn read(&mut self, limit: usize) -> Result<Response> {
+        if self.failed {
+            return Ok(Response::Json(failed("Staging read failed")));
+        }
         if self.remaining == 0 {
             return Ok(Response::Json(json!({"ok":null})));
         }
@@ -593,7 +610,10 @@ impl Stream {
                 self.remaining -= count as u64;
                 Ok(Response::Bytes(chunk))
             }
-            Err(_) => Ok(Response::Json(failed("Staging read failed"))),
+            Err(_) => {
+                self.failed = true;
+                Ok(Response::Json(failed("Staging read failed")))
+            }
         }
     }
 }
@@ -635,4 +655,39 @@ fn text(value: &Value) -> Result<&str> {
 
 fn failed(message: &str) -> Value {
     json!({"error":{"tag":"failed","value":message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+
+    use super::{Response, Stream, failed};
+
+    #[tokio::test]
+    async fn read_failure_terminates_the_stream() {
+        laravel::Application::configure()
+            .create()
+            .scope(async || {
+                let file = Arc::new(tempfile::tempfile().unwrap());
+                let mut stream = Stream {
+                    file: file.clone(),
+                    position: 0,
+                    remaining: 1,
+                    failed: false,
+                    _allocation: None,
+                };
+                assert!(
+                    matches!(stream.read(1).await.unwrap(), Response::Json(value)
+                    if value == failed("Staging read failed"))
+                );
+                file.write_all_at(b"x", 0).unwrap();
+                assert!(stream.has_failed());
+                assert!(
+                    matches!(stream.read(1).await.unwrap(), Response::Json(value)
+                    if value == failed("Staging read failed"))
+                );
+            })
+            .await;
+    }
 }

@@ -360,6 +360,29 @@ def follow_up(vault, revision, sql):
     print("Retry Missing used an independent gap-only scope; explicit Resume crossed the permanent stop with original receipts and Attempt history")
 
 
+def indeterminate(vault, revision, sql):
+    env = vault.env
+    with vault.authority():
+        run = schedule(vault, revision, "uncertain/batch/1")
+        reply(env, "operations:work")
+        assignment = reply(env, "input:acquire", run)["assignment_id"]
+        scope = scope_for(sql, assignment)
+        reply(env, "operations:work")
+        row, = pages(env, "input:acquisitions", run)
+        assert row["status"] == "partial", row
+        events = decisions(vault, scope)
+        assert not any(event["kind"] == "accept" for event in events)
+        settled, = [event["terminal"] for event in events if event["kind"] == "settle-acquisition"]
+        assert settled["outcome"]["indeterminate"] == {
+            "message": "Notebook catalogue boundary is unknown",
+            "evidence": [{"schema": "fixture:coverage", "json": '{ "catalogue": "unbounded" }'}],
+        }
+        item = row["result"]["item"]
+        record = json.loads((object_path(vault.root, item["object_id"]) / item["version"] / "content/item.json").read_bytes())
+        assert record["metadata"]["stashd.custody.capture"]["terminal"] == settled
+    print("Resolve and Discovery used temporary staging; indeterminate settlement retained opaque evidence without custody")
+
+
 def stream_trial(vault, revision, sql, mode, size):
     env = {**vault.env, "LOG_LEVEL": "debug", "LOG_CHANNEL": "stderr"}
     with vault.authority() as authority:
@@ -480,7 +503,7 @@ def main():
                 vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)
                 lost_worker(vault, sql, revision, lifecycle["container"])
     if args.extended:
-        for witness in (overlap, follow_up, lost_helper):
+        for witness in (overlap, follow_up, indeterminate, lost_helper):
             with tempfile.TemporaryDirectory(prefix=f"progressive-{witness.__name__}-", dir=args.vault_parent) as folder:
                 with database() as (url, sql):
                     vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)

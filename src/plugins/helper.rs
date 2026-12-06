@@ -178,6 +178,11 @@ impl Helpers {
         {
             return Ok(json!({"error":"denied"}));
         }
+        if input.as_ref().is_some_and(Stream::has_failed) {
+            return Ok(
+                json!({"error": variant("input-failed", json!("Helper input unavailable"))}),
+            );
+        }
         if has_output && writer.is_none() {
             return Ok(json!({"error": variant("failed", json!("Staged writer is closed"))}));
         }

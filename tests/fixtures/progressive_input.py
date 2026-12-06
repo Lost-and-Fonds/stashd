@@ -49,6 +49,16 @@ def drop(resource):
     assert callback("rpc.resource-drop", resource=resource) is None
 
 
+def stage_temporary():
+    area = callback("io-host.open-staging-area")
+    writer = callback("io-host.staging-area.create", self=area, **{"media-type": None, "metadata": []})["ok"]
+    assert callback(WRITER + "write", self=writer, bytes=[0, 255]) == {"ok": None}
+    artifact = callback(WRITER + "finish", self=writer)["ok"]
+    drop(writer)
+    stream = callback("io-host.open-staged-artifact", artifact=artifact, offset="1", length=None)["ok"]
+    assert callback("io-host.byte-stream.read", self=stream) == {"ok": [255]}
+
+
 def key(asset, component):
     return {"asset-key": asset, "component-key": component}
 
@@ -247,8 +257,9 @@ def streaming_acquire(request, mode, length):
             if event["tag"] == "terminal":
                 terminal = event["value"]
                 assert terminal["tag"] == "exited" and terminal["value"]["code"] == 0, terminal
+                assert terminal["value"]["output"] == writer
                 writer = terminal["value"]["output"]
-                assert writer is not None and observed == length
+                assert observed == length
                 break
             assert event["tag"] == "stdout-activity", event
             count = int(event["value"])
@@ -310,6 +321,13 @@ def helper_events():
 
 def acquire(item, request):
     mode, argument, _, item_number = item["reference"].split("/")
+    if mode == "uncertain":
+        outcome = variant("indeterminate", {
+            "message": "Notebook catalogue boundary is unknown",
+            "evidence": [{"schema": "fixture:coverage", "json": '{ "catalogue": "unbounded" }'}],
+        })
+        position = update(request["position"], [variant("seal-scope", outcome)])
+        return {"ok": {"scope-revision": position["scope-revision"], "outcome": outcome}}
     if mode == "overlap":
         return overlap_acquire(request)
     if mode == "retry":
@@ -419,6 +437,8 @@ if operation == "can-resolve":
     result = params["source"]["reference"].startswith("fixture:v020:")
 elif operation == "resolve":
     source = params["source"]["reference"].split(":")[-1]
+    if source.startswith("uncertain/"):
+        stage_temporary()
     result = {"ok": {"id": source, "canonical-reference": source,
                      "estimated-item-count": int(source.split("/")[-1]),
                      "size-bytes": None, "size-estimated": False, "metadata": []}}
@@ -426,6 +446,8 @@ elif operation == "discover":
     request = params["request"]
     assert request["maximum-expectation-changes-per-batch"] > 0
     source = request["input-id"]
+    if source.startswith("uncertain/"):
+        stage_temporary()
     count = int(source.split("/")[-1])
     maximum = request["maximum-items-per-batch"]
     for start in range(0, count if not source.startswith("overlap/") else 0, maximum):

@@ -630,6 +630,10 @@ fn variant<T: DeserializeOwned>(value: &Value) -> Result<T> {
         return Ok(serde_json::from_value(value.clone())?);
     }
     let fields = record(value, &["tag", "value"])?;
+    // Acquisition variants have no nullable payloads. Serde accepts a tagged null for unit cases.
+    if fields["value"].is_null() {
+        return Err(Error::msg("Invalid null acquisition variant payload"));
+    }
     let tag = string(&fields["tag"])?;
     Ok(serde_json::from_value(json!({tag:fields["value"]}))?)
 }
@@ -670,9 +674,15 @@ mod tests {
         assert_eq!(decoded.continuation, Continuation::Clear);
         wire["changes"][0]["value"]["size"]["value"] = json!(3);
         assert!(expectation_update(&wire).is_err());
+        wire["changes"][0]["value"]["size"]["value"] = json!("3");
+        wire["continuation"] = json!({"tag":"clear","value":null});
+        assert!(expectation_update(&wire).is_err());
 
         let mut wire = json!({"scope-revision":"3", "outcome":"complete"});
         assert_eq!(Session::terminal(&wire)?.outcome, Coverage::Complete);
+        wire["outcome"] = json!({"tag":"complete","value":null});
+        assert!(Session::terminal(&wire).is_err());
+        wire["outcome"] = json!("complete");
         wire["artifacts"] = json!([]);
         assert!(Session::terminal(&wire).is_err());
         assert!(Session::terminal(&json!({"scope-revision":"3","outcome":"interrupted"})).is_err());
