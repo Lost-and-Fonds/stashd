@@ -350,14 +350,23 @@ def follow_up(vault, revision, sql):
         successor = reply(env, "input:resume-acquisition", prior)["assignment_id"]
         assert successor != prior and scope_for(sql, successor) == scope
         assert reply(env, "input:resume-acquisition", prior)["assignment_id"] == successor
-        reply(env, "operations:work")
+        with vault.process("operations:work", pause="acquisition-progressive-grant-active") as worker:
+            stopped(worker)
+            active = vault.submit("inspect", scope=scope)
+            assert active["restart_id"] and active["live_grant"] and not active["stopped"]
+            vault.submit("stop", scope=scope, binding=active["binding"],
+                         error="Stale acquisition restart or cancellation", kind="stale-authority")
+            assert vault.submit("inspect", scope=scope)["live_grant"] == active["live_grant"]
+            worker.send_signal(signal.SIGCONT)
+            stdout, stderr = worker.communicate(timeout=15)
+            assert worker.returncode == 0, (stdout, stderr)
         current, = pages(env, "input:acquisitions", run)
         assert current["status"] == "preserved", current
         assert independently_verify(vault, current["result"], None) == 3
         assert [e["kind"] for e in decisions(vault, scope)].count("confirm-resume") == 1
         assert sql(f"SELECT count(*) FROM attempts JOIN demands ON demand_id=demands.id "
                    f"WHERE assignment_id='{prior}' AND outcome='cancelled'") == "1"
-    print("Retry Missing used an independent gap-only scope; explicit Resume crossed the permanent stop with original receipts and Attempt history")
+    print("Retry Missing resumed its gap-only scope; explicit Resume crossed the permanent stop and fenced a stale Stop")
 
 
 def indeterminate(vault, revision, sql):

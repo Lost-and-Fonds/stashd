@@ -101,7 +101,10 @@ the Rust compound transaction procedure.
 ## Specification coverage
 
 Evidence below names existing witnesses; a reference vector passing in the API
-repository does not establish Rust Core behaviour.
+repository does not establish Rust Core behaviour. Core does not execute the
+canonical acquisition or helper vectors as fixtures. The acquisition decision
+traces use abstract operations such as `checkpoint-lost`; replaying them
+directly at the Vault would not verify public RPC framing or ownership.
 
 | Canonical requirement | Rust Core implementation | Existing evidence | Gap or limit |
 | --- | --- | --- | --- |
@@ -111,8 +114,8 @@ repository does not establish Rust Core behaviour.
 | Discovery expectation observations, ordered import, overlap and seal gate | `save_expectations` and `DiscoveryImport::sync` in `src/integration/external.rs`; Vault `ImportDiscovery` and `custody/progressive.rs` | `overlap` in `tests/progressive_acquisition_acceptance.py`: late component, early scope-seal refusal, invalid target, completion before Input-wide terminal coverage | Verification: concurrent incompatible claims and basis selection alternatives lack a dedicated witness. See the seal question below. |
 | Canonical Item, namespace, source selection and semantic keys | `ExternalSource::progressive_binding` in `src/integration/acquisition.rs`; Vault custody and publication | `tests/progressive_custody_acceptance.py`: wrong namespace/source and component claims refused | Limit: exact pinned registrations; no automatic remapping across incompatible package or source changes. |
 | Progressive declarations, size revisions, atomic updates, exact replay and continuation | `src/plugins/progressive.rs`, `src/records_and_archives/custody/{progressive,journal}.rs` | Direct custody fault suite and public notebook: failed update is atomic, exact replay leaves later progress intact | Verification: not every acquisition vector is driven through public RPC. |
-| Bounded state snapshots, Resume compatibility and cancellation fencing | `src/plugins/progressive.rs`; Vault grant/confirmation and restart fence; `resume_stopped` in `src/integration/acquisition.rs` | Public notebook and direct custody: same receipts after losing reply, changed/wrong basis, stopped Assignment successor | Limit: one entry per page is advertised and valid. Verification: stale Stop after successor activation and remaining refusal/cursor permutations. |
-| Independent `new` (including Re-acquire), scoped Retry Missing, no implicit custody credit | `acquire_progressive`, `retry_missing`, Vault retry plan and progressive publication | `follow_up`: only missing slots, changed-basis refusal, gap receipt survives lost reply, exact prior pins checked | Limit: known declared gaps in a published partial result; independent Discovery runs can admit fresh work, but no Item-targeted Re-acquire operation against an existing Assignment. See the Retry Missing question below. |
+| Bounded state snapshots, Resume compatibility and cancellation fencing | `src/plugins/progressive.rs`; Vault grant/confirmation and restart fence; `resume_stopped` in `src/integration/acquisition.rs` | Public notebook and direct custody: same receipts after losing reply, changed/wrong basis, stopped Assignment successor and stale Stop refused after successor activation | Limit: one entry per page is advertised and valid. Verification: remaining refusal/cursor permutations. |
+| Independent `new` (including Re-acquire), scoped Retry Missing, no implicit custody credit | `acquire_progressive`, `retry_missing`, Vault retry plan and progressive publication | `follow_up`: only missing slots, changed-basis refusal, Resume after a lost gap checkpoint reply, exact prior pins checked | Limit: known declared gaps in a published partial result; independent Discovery runs can admit fresh work, but no Item-targeted Re-acquire operation against an existing Assignment. See the Retry Missing question below. |
 | Explicit reservations and extensions, staging ownership, exact counts, ranged reads and sticky EOF | `src/plugins/{progressive,staging}.rs`; Vault staging allocations; `resolve` and `discover` can use invocation-temporary staging; a failed read terminates data delivery | Public notebook and size sweep; staged range, ownership and EOF cases in `tests/external_acquisition_acceptance.py`; read failure regression in `staging.rs` | Operational bounds: 64 live reservations, 64 staged descriptors, a 16 MiB temporary pool. |
 | Durable verified checkpoint, receipt replay, continuation and settlement ordering | Vault grant, preparation, journal and `validate_terminal`; artifact-free terminal parsing in `src/plugins/progressive.rs` | Public and direct custody suite: worker and peer death, package/SQL absence, lost checkpoint reply, cancellation, complete, partial and indeterminate coverage | Verification: alternate evidence shapes lack dedicated public peers. Abrupt host restart remains a deployment qualification obligation. |
 | Recoverable partial preservation, exact archive pins and release | `custody/progressive_publication.rs`, `transactions.rs`, `input:reconcile-acquisition` | Watermark snapshots, later exact pins, independent OCFL inventory and publication fault injection | Limit: archive recovery works without SQL; reconstructing lost Operations history still requires backup. Archive format and scheduler details are Core policy. |
@@ -129,7 +132,9 @@ repository does not establish Rust Core behaviour.
   open. It does not explicitly distinguish an Asset constituent seal from an
   Item scope seal. Core currently gates the latter. A forcing example should
   establish whether acquisition may close an Asset before Discovery finishes
-  contributing to that Item and basis.
+  contributing to that Item and basis: Discovery declares an Asset, acquisition
+  checkpoints its first component and attempts to seal the Asset, and Discovery
+  then contributes a second component under the same basis.
 - [Retry Missing compatibility](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition.md#start-reconcile-and-resume):
   `confirm-resume` is Resume-only. An initial Retry Missing invocation must
   echo the preloaded basis in `update-expectations` before Core will settle;
@@ -137,7 +142,9 @@ repository does not establish Rust Core behaviour.
   The canonical contract does not specify the initial prerequisite, when
   it should gate mutation, or how the producer reports an incompatible
   observation. This needs a canonical decision and forcing vector before an
-  SDK can expose the flow as a portable guarantee.
+  SDK can expose the flow as a portable guarantee. The vector should make the
+  compatible and changed-observation paths explicit, including whether
+  `reserve` and `checkpoint` are permitted before an affirmative decision.
 
 The independent witness uses the public manifest and RPC v1 interface and
 imports no Rust code. The Rust SDK should derive all four worlds from the
