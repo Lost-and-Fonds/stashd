@@ -55,7 +55,8 @@ def physical(vault, object_id, head):
         assert immutable["id"] == object_id and immutable["head"] == version
     for digest, paths in latest["manifest"].items():
         for path in paths:
-            assert hashlib.sha512((directory / path).read_bytes()).hexdigest() == digest
+            with (directory / path).open("rb") as file:
+                assert hashlib.file_digest(file, "sha512").hexdigest() == digest
     return latest
 
 

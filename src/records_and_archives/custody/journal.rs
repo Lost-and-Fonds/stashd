@@ -327,8 +327,15 @@ impl Scope {
     }
 
     pub(super) fn require_progressive_mutation(&self) -> Result<&Progressive> {
+        self.progressive_mutation(false)
+    }
+
+    fn progressive_mutation(&self, recovering: bool) -> Result<&Progressive> {
         let progressive = self.progressive()?;
-        progressive.check_mutation(self.intent == Some(Intent::Resume))?;
+        // Earlier Retry Missing journals could accept before the basis echo.
+        let needs_confirmation = self.intent == Some(Intent::Resume)
+            || (self.intent == Some(Intent::RetryMissing) && !recovering);
+        progressive.check_mutation(needs_confirmation)?;
         if self.intent == Some(Intent::RetryMissing) && progressive.retry.is_none() {
             return Err(failure(
                 FailureKind::Conflict,
@@ -338,12 +345,16 @@ impl Scope {
         Ok(progressive)
     }
 
-    pub(super) fn validate_resume(&self, basis: &str, compatibility: &Compatibility) -> Result<()> {
+    pub(super) fn validate_confirmation(
+        &self,
+        basis: &str,
+        compatibility: &Compatibility,
+    ) -> Result<()> {
         let state = self.progressive()?;
-        if self.intent != Some(Intent::Resume) {
+        if !matches!(self.intent, Some(Intent::Resume | Intent::RetryMissing)) {
             return Err(failure(
                 FailureKind::Invalid,
-                "Confirmation requires a Resume invocation",
+                "Confirmation requires Resume or Retry Missing",
             ));
         }
         if state.position.capture_basis.as_deref() != Some(basis)
@@ -430,7 +441,7 @@ impl Scope {
         Ok(())
     }
 
-    fn apply(&mut self, event: &Event, sequence: u64) -> Result<()> {
+    fn apply(&mut self, event: &Event, sequence: u64, recovering: bool) -> Result<()> {
         if let Event::Release { published } = event {
             if self.capture.is_none() || self.released.is_some() {
                 return Err(failure(
@@ -539,7 +550,12 @@ impl Scope {
                         self.progressive = Some(Progressive::default())
                     }
                     (_, Some(Intent::New | Intent::RetryMissing), Some(state))
-                        if state.position.revision == 0 && self.accepted.is_empty() => {}
+                        if state.position.revision == 0
+                            && self.accepted.is_empty()
+                            && (recovering || state.position.capture_basis.is_none()) =>
+                    {
+                        state.confirmation = None;
+                    }
                     (_, Some(Intent::Resume), Some(state))
                         if state.position.capture_basis.is_some() =>
                     {
@@ -622,7 +638,7 @@ impl Scope {
                 }
                 match &accepted.descriptor {
                     Some(descriptor) if capture.is_none() => {
-                        let state = self.require_progressive_mutation()?;
+                        let state = self.progressive_mutation(recovering)?;
                         descriptor.validate()?;
                         if descriptor.size_bytes != receipt.evidence.size {
                             return Err(failure(
@@ -688,7 +704,7 @@ impl Scope {
                 compatibility,
             } => {
                 self.require_recorded_grant(*grant)?;
-                self.validate_resume(capture_basis, compatibility)?;
+                self.validate_confirmation(capture_basis, compatibility)?;
                 let state = self
                     .progressive
                     .as_mut()
@@ -704,11 +720,11 @@ impl Scope {
             }
             Event::UpdateExpectations { grant, update } => {
                 self.require_recorded_grant(*grant)?;
-                self.require_progressive_mutation()?;
+                self.progressive_mutation(recovering)?;
                 self.progressive
                     .as_mut()
                     .expect("validated progressive scope")
-                    .update(update)?;
+                    .update(update, recovering)?;
             }
             Event::ImportDiscovery {
                 grant,
@@ -739,7 +755,7 @@ impl Scope {
             }
             Event::SettleAcquisition { grant, terminal } => {
                 self.require_recorded_grant(*grant)?;
-                let state = self.require_progressive_mutation()?;
+                let state = self.progressive_mutation(recovering)?;
                 state.validate_terminal(terminal, |key| {
                     self.accepted
                         .get(key)
@@ -824,7 +840,7 @@ impl Scope {
             {
                 return Err(Error::msg("Custody journal record binding differs"));
             }
-            scope.apply(&record.event, sequence)?;
+            scope.apply(&record.event, sequence, true)?;
             scope.sequence = sequence;
             if sequence == acknowledged {
                 matched_head = saved_head.as_ref().is_some_and(|head| head.sha512 == hash);
@@ -1108,7 +1124,7 @@ impl Journal {
         let directory = directory(&storage.scopes, &id.to_string(), false, true)?;
         // Apply only in memory first. If either persistence barrier fails, no
         // reader or mutator may use this in-memory state ahead of recovery.
-        scope.apply(&event, sequence)?;
+        scope.apply(&event, sequence, false)?;
         let record = Record {
             format: FORMAT,
             vault: storage.profile.vault().into(),

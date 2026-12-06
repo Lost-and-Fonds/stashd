@@ -2,7 +2,9 @@
 """Independent Plugin API v0.20 peer for a small digitised field notebook."""
 
 import json
+from copy import deepcopy
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -25,7 +27,10 @@ def variant(tag, value):
 
 def read():
     size = int.from_bytes(sys.stdin.buffer.read(4), "big")
-    return json.loads(sys.stdin.buffer.read(size))
+    assert 0 < size <= receive_limit, size
+    payload = sys.stdin.buffer.read(size)
+    assert len(payload) == size
+    return json.loads(payload)
 
 
 def send(frame):
@@ -120,6 +125,9 @@ def overlap_acquire(request):
     position = request["position"]
     assert position["capture-basis"] == "overlapping-edition", position
     capture_part(PARTS[0])
+    assert change_result(position, [seal("notebook")]) == {"error": "conflict"}
+    observed, _ = state()
+    assert observed == position, observed
     changes = [seal("notebook"), variant("seal-scope", "complete")]
     assert change_result(position, changes) == {"error": "conflict"}
     for _ in range(100):
@@ -179,17 +187,43 @@ def retry_acquire(request, mode):
         observed, entries = state()
         assert observed == position
         assert [entry["value"]["expectation"]["key"] for entry in entries if entry["tag"] == "component"] == [key("notebook", "metadata")]
-        if intent == "resume":
+        stage_temporary()
+        slot = key("notebook", "metadata")
+        assert callback(INPUT + "reserve", key=slot) == {"error": "resume-required"}
+        unissued = {"$resource": {"type": PREFIX + "input-host.acquisition-reservation", "id": "unissued"}}
+        assert callback(RESERVATION + "checkpoint", self=unissued, continuation="keep", artifact={
+            "reference": "unstaged", "media-type": None, "size-bytes": "0", "metadata": [],
+        }) == {"error": "resume-required"}
+        assert change_result(position, [], basis=basis) == {"error": "resume-required"}
+        assert change_result(position, [], continuation=variant("set", "too-soon")) == {"error": "resume-required"}
+        assert state() == (position, entries)
+        if mode == "unconfirmed":
+            return {"ok": {"scope-revision": position["scope-revision"], "outcome": "complete"}}
+        compatibility = variant({"incompatible": "changed", "unverifiable": "unverifiable"}.get(mode, "compatible"),
+                                DIAGNOSTIC)
+        if mode != "confirmation":
             assert callback(INPUT + "confirm-resume", **{
-                "capture-basis": basis, "compatibility": variant("compatible", DIAGNOSTIC),
-            }) == {"ok": None}
+                "capture-basis": "drifted-edition", "compatibility": compatibility,
+            }) == {"error": "conflict"}
+            assert callback(INPUT + "reserve", key=slot) == {"error": "resume-required"}
+        confirmation = {"capture-basis": basis, "compatibility": compatibility}
+        expected = {"ok": None} if compatibility["tag"] == "compatible" else {"error": "source-incompatible"}
+        assert callback(INPUT + "confirm-resume", **confirmation) == expected
+        assert callback(INPUT + "confirm-resume", **confirmation) == expected
+        assert callback(INPUT + "confirm-resume", **{
+            "capture-basis": basis, "compatibility": variant(compatibility["tag"], {
+                **DIAGNOSTIC, "message": "A different diagnostic",
+            }),
+        }) == {"error": "conflict"}
+        assert state() == (position, entries)
+        if compatibility["tag"] != "compatible":
+            assert callback(INPUT + "reserve", key=slot) == expected
+            assert change_result(position, [seal("notebook")]) == expected
+            return {"error": variant("invalid-data", {"message": "Retry Missing could not affirm the edition", "retryable": False})}
+        assert callback(INPUT + "reserve", key=key("notebook", "primary")) == {"error": "not-declared"}
+        if any(entry["value"]["receipt"] is not None for entry in entries if entry["tag"] == "component"):
             assert callback(INPUT + "reserve", key=key("notebook", "metadata"))["ok"]["tag"] == "already-accepted"
         else:
-            assert callback(INPUT + "reserve", key=key("notebook", "primary")) == {"error": "not-declared"}
-            assert change_result(position, [], basis="drifted-edition") == {"error": "conflict"}
-            if mode == "incompatible":
-                return {"error": variant("invalid-data", {"message": "Retry Missing observed a different edition", "retryable": False})}
-            position = update(position, [], basis=basis)
             capture_part(PARTS[1])
         outcome = "complete"
     else:
@@ -321,6 +355,53 @@ def helper_events():
 
 def acquire(item, request):
     mode, argument, _, item_number = item["reference"].split("/")
+    if mode == "vector-legacy":
+        vectors = vector_data("input-acquisition")
+        sample = {
+            "legacy-rejects-modern": "modern-success",
+            "modern-rejects-legacy": "legacy-success",
+        }.get(argument, argument)
+        result = deepcopy(vectors["legacy"][sample])
+        data = bytes(next(sample["params"]["bytes"] for sample in vectors["wire"]
+                          if sample["method"] == WRITER + "write"))
+        if sample == "legacy-success":
+            area = callback("io-host.open-staging-area")
+            writer = callback("io-host.staging-area.create", self=area, **{"media-type": None, "metadata": []})["ok"]
+            assert callback(WRITER + "write", self=writer, bytes=list(data)) == {"ok": None}
+            artifact = callback(WRITER + "finish", self=writer)["ok"]
+            expected, = result["ok"]["artifacts"]
+            expected["reference"] = artifact["reference"]
+            assert artifact == expected
+        elif argument == "modern-success":
+            assert argument == "modern-success"
+            part = ("book", "page-1", "text/plain", data)
+            position = update(request["position"], [
+                variant("declare-asset", {"asset-key": part[0], "size": variant("exact", str(len(data)))}),
+                declare_component(*part),
+            ], basis="legacy-vector")
+            capture_part(part)
+            position = update(position, [], continuation=variant("set", "staged"))
+            position = update(position, [seal(part[0]), variant("seal-scope", "complete")], continuation="clear")
+            assert result["ok"]["scope-revision"] == position["scope-revision"]
+        return result
+    if mode in ("vector-trace", "vector-wire", "vector-lifecycle", "vector-helper", "vector-ownership"):
+        peer = sys.modules[__name__]
+        family = "helper-process" if mode in ("vector-helper", "vector-ownership") else "input-acquisition"
+        vectors = vector_data(family)
+        if mode == "vector-trace":
+            from acquisition_trace_vectors import run
+            return run(vectors["traces"][int(argument)], peer, request)
+        if mode == "vector-wire":
+            from acquisition_wire_vectors import run
+            return run(argument, vectors, peer, request)
+        if mode == "vector-lifecycle":
+            from acquisition_wire_lifecycle import run
+            return run(argument, vectors, peer, request)
+        if mode == "vector-ownership":
+            from helper_ownership_vectors import run
+            return run(argument, vectors, peer)
+        from helper_vectors import run
+        return run(argument, vectors, peer, request)
     if mode == "uncertain":
         outcome = variant("indeterminate", {
             "message": "Notebook catalogue boundary is unknown",
@@ -425,9 +506,16 @@ def acquire(item, request):
     return {"ok": {"scope-revision": position["scope-revision"], "outcome": "complete"}}
 
 
+def vector_data(family):
+    return json.loads(Path(__file__).with_name(f"{family}-vectors.json").read_bytes())
+
+
+scenario_file = Path(__file__).with_name("vector-scenario.json")
+receive_limit = json.loads(scenario_file.read_bytes())["receive-limit"] if scenario_file.is_file() else 1024 * 1024
 send({"kind": "request", "id": "hello", "method": "hello",
-      "params": {"min": 1, "max": 1, "max-frame-bytes": 1024 * 1024}})
-assert read()["result"]["protocol"] == 1
+      "params": {"min": 1, "max": 1, "max-frame-bytes": receive_limit}})
+hello = read()["result"]
+assert hello["protocol"] == 1
 call = read()
 invocation = call["invocation"]
 request_id = 0
@@ -444,27 +532,36 @@ elif operation == "resolve":
                      "size-bytes": None, "size-estimated": False, "metadata": []}}
 elif operation == "discover":
     request = params["request"]
-    assert request["maximum-expectation-changes-per-batch"] > 0
     source = request["input-id"]
+    legacy = source.startswith(("vector-legacy/legacy-success/", "vector-legacy/legacy-rejects-modern/"))
+    if not legacy:
+        assert request["maximum-expectation-changes-per-batch"] > 0
     if source.startswith("uncertain/"):
         stage_temporary()
     count = int(source.split("/")[-1])
     maximum = request["maximum-items-per-batch"]
-    for start in range(0, count if not source.startswith("overlap/") else 0, maximum):
+    if source.startswith("vector-wire/"):
+        from acquisition_wire_vectors import discover
+        result = discover(source.split("/")[1], vector_data("input-acquisition"), sys.modules[__name__], request, source)
+    else:
+        result = None
+    for start in range(0, count if not source.startswith("overlap/") and result is None else 0, maximum):
         end = min(start + maximum, count)
-        assert callback(INPUT + "commit-discovery-batch", batch={
+        batch = {
             "items": [
                 {"id": str(n), "reference": f"{source}/{n}", "source": None,
                  "size-bytes": None, "size-estimated": False, "metadata": []}
                 for n in range(start, end)
             ],
-            "expectations": [],
             "progress": variant("finished", variant("exhaustive", None)) if end == count
             else variant("more", {"value": str(end)}),
-        }) == {"ok": None}
-    result = overlap_discovery(request) if source.startswith("overlap/") else {"ok": None}
+        }
+        if not legacy:
+            batch["expectations"] = []
+        assert callback(INPUT + "commit-discovery-batch", batch=batch) == {"ok": None}
+    result = overlap_discovery(request) if source.startswith("overlap/") else (result or {"ok": None})
 elif operation == "acquire":
-    result = acquire(params["item"], params["request"])
+    result = acquire(params["item"], params.get("request"))
 else:
     raise AssertionError(operation)
 send({"kind": "response", "id": call["id"], "invocation": invocation, "result": result})

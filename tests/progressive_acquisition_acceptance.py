@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from uuid import uuid4
 
 import acceptance
 from acceptance import PROJECT, await_state, child, cli, database, reply, run as command
@@ -27,14 +28,15 @@ EXPECTED = {
 }
 
 
-def setup(workspace, url, binary, deployment):
+def setup(workspace, url, binary, deployment, *, vector_files=None, adapters=(), contract="0.20.0",
+          helpers="head,timeout,cat,printf"):
     vault = Vault(workspace / "vault", binary, url)
     store = workspace / "store"
     store.mkdir(mode=0o700)
     vault.env.update(STASHD_PLUGIN_ROOT=str(store),
                      STASHD_OPERATIONS_LOCK=str(workspace / "worker.lock"),
                      STASHD_PLUGIN_CGROUP=str(deployment),
-                     STASHD_PLUGIN_HELPERS="head,timeout,cat,printf",
+                     STASHD_PLUGIN_HELPERS=helpers,
                      STASHD_CUSTODY_MAX_SCOPES="8192", STASHD_CUSTODY_MAX_ENTRIES="8192")
     (workspace / "worker.lock").write_text(f"{deployment}\n")
     cli(vault.env, "migrate", "--force")
@@ -43,8 +45,12 @@ def setup(workspace, url, binary, deployment):
     program = package / "input.py"
     shutil.copyfile(PROJECT / "tests/fixtures/progressive_input.py", program)
     program.chmod(0o700)
+    for name, data in (vector_files or {}).items():
+        (package / name).write_bytes(data)
+    for adapter in adapters:
+        shutil.copyfile(PROJECT / "tests/fixtures" / adapter, package / adapter)
     (package / "stashd-plugin.json").write_text(json.dumps({
-        "id": "notebook-input", "version": "1.0.0", "contract": "stashd:plugin@0.20.0",
+        "id": "notebook-input", "version": "1.0.0", "contract": f"stashd:plugin@{contract}",
         "components": {"input": {"world": "input-world", "artifact": "input.py"}},
     }))
     revision = reply(vault.env, "plugin:install", str(package))["revision"]
@@ -294,15 +300,28 @@ def overlap(vault, revision, sql):
 
 def follow_up(vault, revision, sql):
     env = vault.env
-    with vault.authority():
-        run = schedule(vault, revision, "retry/batch/1")
+
+    def start_retry(mode):
+        run = schedule(vault, revision, f"retry/{mode}/1")
         reply(env, "operations:work")
         prior = reply(env, "input:acquire", run)["assignment_id"]
-        original_scope = scope_for(sql, prior)
         reply(env, "operations:work")
         original, = pages(env, "input:acquisitions", run)
         assert original["status"] == "partial", original
         successor = reply(env, "input:retry-missing", prior)["assignment_id"]
+        return run, prior, successor, original
+
+    def retry_stopped_worker(assignment, scope, facts):
+        group = Path(env["STASHD_PLUGIN_CGROUP"]) / hashlib.sha256(b"notebook-input").hexdigest()
+        await_state(lambda: not (group / "cgroup.procs").read_text().strip())
+        vault.submit("revoke", scope=scope, grant=facts["live_grant"])
+        sql(f"UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second' "
+            f"WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{assignment}')")
+        reply(env, "operations:work")
+
+    with vault.authority():
+        run, prior, successor, original = start_retry("batch")
+        original_scope = scope_for(sql, prior)
         assert successor != prior and reply(env, "input:retry-missing", prior)["assignment_id"] == successor
         scope = scope_for(sql, successor)
         assert scope != original_scope
@@ -311,12 +330,7 @@ def follow_up(vault, revision, sql):
             facts = vault.submit("inspect", scope=scope)
             assert facts["accepted"] == 1
             reap(worker, signal.SIGKILL)
-        group = Path(env["STASHD_PLUGIN_CGROUP"]) / hashlib.sha256(b"notebook-input").hexdigest()
-        await_state(lambda: not (group / "cgroup.procs").read_text().strip())
-        vault.submit("revoke", scope=scope, grant=facts["live_grant"])
-        sql(f"UPDATE attempts SET lease_until=clock_timestamp() - interval '1 second' "
-            f"WHERE demand_id IN (SELECT id FROM demands WHERE assignment_id='{successor}')")
-        reply(env, "operations:work")
+        retry_stopped_worker(successor, scope, facts)
         current, = pages(env, "input:acquisitions", run)
         assert current["status"] == "preserved", (current, reply(env, "operations:status", successor))
         assert current["result"]["item"]["version"] == "v2"
@@ -325,16 +339,45 @@ def follow_up(vault, revision, sql):
                          if entry["kind"] == "accept"]
         assert final_accepts == ["metadata"]
         assert reply(env, "operations:status", prior)["demands"][0]["result"] == original["result"]
-        run = schedule(vault, revision, "retry/incompatible/1")
-        reply(env, "operations:work")
-        prior = reply(env, "input:acquire", run)["assignment_id"]
-        reply(env, "operations:work")
-        successor = reply(env, "input:retry-missing", prior)["assignment_id"]
-        reply(env, "operations:work")
-        assert reply(env, "operations:status", successor)["state"] == "failed"
-        assert vault.submit("inspect", scope=scope_for(sql, successor))["accepted"] == 0
-        prior_item = reply(env, "operations:status", prior)["demands"][0]["result"]["item"]
-        assert json.loads((object_path(vault.root, prior_item["object_id"]) / "inventory.json").read_bytes())["head"] == "v1"
+        for mode, decision in (("incompatible", "changed"), ("unverifiable", "unverifiable"), ("unconfirmed", None)):
+            _, _, successor, original = start_retry(mode)
+            scope = scope_for(sql, successor)
+            reply(env, "operations:work")
+            status = reply(env, "operations:status", successor)
+            assert status["state"] == "failed", status
+            events = decisions(vault, scope)
+            assert not any(event["kind"] in ("accept", "update-expectations", "settle-acquisition") for event in events)
+            choices = [event["compatibility"] for event in events if event["kind"] == "confirm-resume"]
+            if decision is None:
+                assert not choices and "requires source compatibility confirmation" in status["demands"][0]["error"]
+            else:
+                assert len(choices) == 1 and decision in choices[0], choices
+            item = original["result"]["item"]
+            assert json.loads((object_path(vault.root, item["object_id"]) / "inventory.json").read_bytes())["head"] == "v1"
+
+        for pause, durable in (("acquisition-before-confirmation", 0), ("acquisition-before-confirmation-reply", 1)):
+            run, _, successor, _ = start_retry("confirmation")
+            scope = scope_for(sql, successor)
+            with vault.process("operations:work", pause=pause) as worker:
+                stopped(worker)
+                facts = vault.submit("inspect", scope=scope)
+                assert facts["accepted"] == 0
+                assert [event["kind"] for event in decisions(vault, scope)].count("confirm-resume") == durable
+                if not durable:
+                    assert facts["live_grant"]
+                    vault.submit(
+                        "checkpoint", scope=scope, grant=facts["live_grant"], prepared=str(uuid4()),
+                        continuation={"set": "too-soon"},
+                        descriptor={"reference": "never-staged", "media_type": None, "size_bytes": 0, "metadata": []},
+                        error="requires source compatibility confirmation", kind="resume-required",
+                    )
+                reap(worker, signal.SIGKILL)
+            retry_stopped_worker(successor, scope, facts)
+            current, = pages(env, "input:acquisitions", run)
+            assert current["status"] == "preserved", current
+            assert independently_verify(vault, current["result"], None) == 2
+            assert [event["kind"] for event in decisions(vault, scope)].count("confirm-resume") == durable + 1
+
         run = schedule(vault, revision, "plain/stopped/1")
         reply(env, "operations:work")
         prior = reply(env, "input:acquire", run)["assignment_id"]
@@ -366,7 +409,8 @@ def follow_up(vault, revision, sql):
         assert [e["kind"] for e in decisions(vault, scope)].count("confirm-resume") == 1
         assert sql(f"SELECT count(*) FROM attempts JOIN demands ON demand_id=demands.id "
                    f"WHERE assignment_id='{prior}' AND outcome='cancelled'") == "1"
-    print("Retry Missing resumed its gap-only scope; explicit Resume crossed the permanent stop and fenced a stale Stop")
+    print("Retry Missing: gated mutations, idempotence, rejection, and renewed confirmation after lost reply or death")
+    print("Explicit Resume crossed the permanent stop and fenced a stale Stop")
 
 
 def indeterminate(vault, revision, sql):
@@ -489,6 +533,8 @@ def main():
     parser.add_argument("--extended", action="store_true", help="Run Discovery overlap and follow-up scenarios")
     parser.add_argument("--sweep", nargs="+", metavar="MODE:BYTES")
     parser.add_argument("--extended-only", action="store_true")
+    parser.add_argument("--plugin-api", type=Path, help="Run vectors from the pinned Plugin API Git tree")
+    parser.add_argument("--vector", action="append", metavar="PATTERN", help="Select vector cases (shell glob, repeatable)")
     args = parser.parse_args()
     acceptance.BIN = args.binary.resolve(strict=True)
     deployment = configure_cgroup()
@@ -499,6 +545,12 @@ def main():
     discovery = group.with_name(group.name + ".discovery")
     discovery.mkdir()
     group_limits(discovery, 12, 192 * 1024**2, 100000)
+    if args.plugin_api:
+        from progressive_vector_acceptance import run
+        run(args.plugin_api, args.vector or ["*"], acceptance.BIN, args.vault_parent, deployment)
+        return
+    if args.vector:
+        parser.error("--vector requires --plugin-api")
     for mode in ([] if args.extended_only else args.modes):
         count = 1 if mode == "incompatible" else args.items
         with tempfile.TemporaryDirectory(prefix=f"progressive-{mode}-", dir=args.vault_parent) as folder:

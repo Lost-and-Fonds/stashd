@@ -200,6 +200,9 @@ impl Session {
                 let fields = record(&params, &["capture-basis", "compatibility"])?;
                 let capture_basis = string(&fields["capture-basis"])?.to_owned();
                 let compatibility: Compatibility = variant(&fields["compatibility"])?;
+                crate::records_and_archives::publication_boundary(
+                    "acquisition-before-confirmation",
+                );
                 self.request::<()>(Request::ConfirmResume {
                     scope,
                     grant,
@@ -207,6 +210,9 @@ impl Session {
                     compatibility,
                 })
                 .await?;
+                crate::records_and_archives::publication_boundary(
+                    "acquisition-before-confirmation-reply",
+                );
                 json!({"ok":null})
             }
             "update-expectations" => {
@@ -325,6 +331,7 @@ impl Session {
     }
 
     async fn reserve(&mut self, key: Component) -> Result<Value> {
+        crate::records_and_archives::publication_boundary("acquisition-before-reserve");
         let Entry::Component {
             expectation,
             receipt,

@@ -293,6 +293,13 @@ struct Asset {
     state: AssetState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateOrigin {
+    Acquisition,
+    Journal,
+    Discovery,
+}
+
 impl Progressive {
     pub(super) fn retry_plan(
         &self,
@@ -405,8 +412,8 @@ impl Progressive {
         Ok(())
     }
 
-    pub(super) fn check_mutation(&self, resume: bool) -> Result<()> {
-        if resume {
+    pub(super) fn check_mutation(&self, needs_confirmation: bool) -> Result<()> {
+        if needs_confirmation {
             return match &self.confirmation {
                 Some(confirmation) if confirmation.compatible() => Ok(()),
                 Some(_) => Err(failure(
@@ -415,7 +422,7 @@ impl Progressive {
                 )),
                 None => Err(failure(
                     FailureKind::ResumeRequired,
-                    "Resume requires source confirmation",
+                    "Acquisition requires source compatibility confirmation",
                 )),
             };
         }
@@ -430,13 +437,20 @@ impl Progressive {
         }
     }
 
-    pub(super) fn update(&mut self, update: &Update) -> Result<()> {
-        self.apply_update(update, false)?;
-        self.retry_compatible |= self.retry.is_some() && update.capture_basis.is_some();
+    pub(super) fn update(&mut self, update: &Update, recovering: bool) -> Result<()> {
+        let origin = if recovering {
+            UpdateOrigin::Journal
+        } else {
+            UpdateOrigin::Acquisition
+        };
+        self.apply_update(update, origin)?;
+        // Preserve the publication evidence recorded by older basis-echo journals.
+        self.retry_compatible |=
+            recovering && self.retry.is_some() && update.capture_basis.is_some();
         Ok(())
     }
 
-    fn apply_update(&mut self, update: &Update, from_discovery: bool) -> Result<()> {
+    fn apply_update(&mut self, update: &Update, origin: UpdateOrigin) -> Result<()> {
         bounded(update)?;
         if self.replay(update)?.is_some() {
             return Err(conflict("Duplicate expectation decision in journal"));
@@ -466,6 +480,9 @@ impl Progressive {
             }
             position.capture_basis = Some(basis.clone());
         }
+        let discovery_open = self.discovery_bound && !self.discovery_closed;
+        // Recovery must honour Asset seals already committed by older authorities.
+        let block_asset_seal = origin == UpdateOrigin::Acquisition && discovery_open;
         let mut expectations = self.expectations.clone();
         for change in &update.changes {
             if self.retry.is_some()
@@ -481,15 +498,14 @@ impl Progressive {
             {
                 return Err(not_declared());
             }
-            if !from_discovery
-                && !self.discovery_closed
-                && self.discovery_bound
+            if origin != UpdateOrigin::Discovery
+                && discovery_open
                 && matches!(change, Change::SealScope(_))
                 && position.coverage.is_none()
             {
                 return Err(conflict("Discovery contribution is still open"));
             }
-            expectations.apply(&mut position, change)?;
+            expectations.apply(&mut position, change, block_asset_seal)?;
         }
         if expectations.assets.len() + expectations.components.len() > MAX_ENTRIES {
             return Err(failure(
@@ -502,7 +518,7 @@ impl Progressive {
             .checked_add(1)
             .ok_or_else(|| failure(FailureKind::LimitExceeded, "Expectation revision exhausted"))?;
         update.continuation.apply(&mut position.continuation);
-        if !from_discovery {
+        if origin != UpdateOrigin::Discovery {
             self.updates
                 .insert(update.base_revision, (update.clone(), position.clone()));
         }
@@ -560,7 +576,7 @@ impl Progressive {
                 changes: observation.changes.clone(),
                 continuation: Continuation::Keep,
             },
-            true,
+            UpdateOrigin::Discovery,
         )?;
         self.discovery.push(observation.clone());
         self.discovery_closed = close;
@@ -620,7 +636,7 @@ impl Progressive {
         bounded(terminal)?;
         if self.retry.is_some() && !self.retry_compatible {
             return Err(conflict(
-                "Retry Missing has not asserted the saved capture basis",
+                "Retry Missing has not affirmed the saved capture basis",
             ));
         }
         terminal.outcome.validate()?;
@@ -661,7 +677,12 @@ impl Progressive {
 }
 
 impl Expectations {
-    fn apply(&mut self, position: &mut Position, change: &Change) -> Result<()> {
+    fn apply(
+        &mut self,
+        position: &mut Position,
+        change: &Change,
+        block_asset_seal: bool,
+    ) -> Result<()> {
         match change {
             Change::DeclareAsset(expectation) => {
                 expectation.validate()?;
@@ -721,7 +742,11 @@ impl Expectations {
             Change::SealAsset(seal) => {
                 super::semantic_key(&seal.asset)?;
                 let asset = self.assets.get_mut(&seal.asset).ok_or_else(not_declared)?;
+                let was_open = asset.state.coverage.is_none();
                 record_seal(&mut asset.state.coverage, &seal.coverage)?;
+                if block_asset_seal && was_open {
+                    return Err(conflict("Discovery contribution is still open"));
+                }
             }
             Change::SealScope(coverage) => {
                 if self

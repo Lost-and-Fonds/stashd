@@ -221,6 +221,7 @@ impl Helpers {
                 json!({"error":variant("unavailable", json!("Approved helper is not installed"))}),
             );
         }
+        crate::records_and_archives::publication_boundary("acquisition-before-helper-launch");
         let (mut child, info, ready) = match sandbox(
             &self.root,
             &executable,
@@ -368,6 +369,14 @@ async fn run(
     let (failures, failure_signal) = watch::channel(false);
     let state = output.clone();
     let failure = failures.clone();
+    #[cfg(feature = "custody-fault-injection")]
+    let deadline = std::env::var("STASHD_TEST_HELPER_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(HELPER_TIMEOUT);
+    #[cfg(not(feature = "custody-fault-injection"))]
+    let deadline = HELPER_TIMEOUT;
     let mut stdout = task::spawn(async move {
         let result = drain(stdout, state, 0, writer).await;
         if result.is_err() {
@@ -399,7 +408,7 @@ async fn run(
         },
         _ = cancel.wait_for(|cancelled| *cancelled) => Terminal::Cancelled,
         _ = failure_signal.wait_for(|failed| *failed) => Terminal::Failed("Helper stream failed"),
-        _ = tokio::time::sleep(HELPER_TIMEOUT) => Terminal::TimedOut,
+        _ = tokio::time::sleep(deadline) => Terminal::TimedOut,
     };
     {
         let mut state = output.state.lock().expect("helper output state");

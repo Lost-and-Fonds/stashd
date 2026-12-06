@@ -12,18 +12,19 @@ full protocol surface a Rust SDK must implement.
 - Rust Core starts at [`a85e6d8` (merged PR #11)](https://github.com/Lost-and-Fonds/stashd-core-rust/pull/11).
 - The ratified [workspace decision](https://github.com/Lost-and-Fonds/stashd-workspace/blob/16d5c8a43c7ddd21a63160a09100ee7ef1667ee8/docs/architecture/acquisition-custody.md),
   [Rust implementation plan](acquisition-custody-plan.md) and
-  [Plugin API specification](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition.md)
-  govern the implementation. The API's
+  [original Plugin API specification](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition.md)
+  define the baseline. The API's baseline
   [wire examples and decision traces](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition-vectors.json)
-  are the conformance reference.
+  precede the reconciled pin below.
 - The baseline had an ordered Vault journal and two atomic adoption adapters.
   It had no progressive expectation decisions, confirmation gate, reservation
   host, or compound Asset publication plan. The v0.19 adapter still adopts
   only the validated, successful lifecycle result, as documented in
   [Acquisition cutover](acquisition-cutover.md).
-- The canonical v0.20 tree is `a27c12e`; there is no v0.20 distribution tag
-  at this checkpoint. Core's manifest pin and RPC v1 negotiate entirely
-  separate identities.
+- The original v0.20 tree is `a27c12e`; the reconciliation and acceptance
+  pin is Plugin API `01d44194852cbb28dea1f661a6e206644387b9c8`.
+  There is no v0.20 distribution tag at this checkpoint. Core's manifest pin
+  and RPC v1 negotiate entirely separate identities.
 
 ## Runtime and archive
 
@@ -66,9 +67,10 @@ to allow both invocations to run concurrently within the deployment envelope.
 After reconciling a permanently cancelled Assignment, use
 `input:resume-acquisition ASSIGNMENT` to create a successor on the same scope.
 `input:retry-missing ASSIGNMENT` uses a distinct scope seeded with the declared
-missing components of a published partial result. The producer must affirm
-the same basis before settlement. Publication verifies the exact prior Item
-and Asset evidence before carrying forward applicable components.
+missing components and saved basis of a published partial result. The
+producer must affirm the basis with `confirm-resume` before any acquisition
+mutation. Publication verifies the exact prior Item and Asset evidence before
+carrying forward applicable components.
 
 The Core service can set `STASHD_PLUGIN_HELPERS` to a comma-separated list of
 approved `/usr/bin` executable names. The helper runs in its own sandbox
@@ -100,22 +102,21 @@ the Rust compound transaction procedure.
 
 ## Specification coverage
 
-Evidence below names existing witnesses; a reference vector passing in the API
-repository does not establish Rust Core behaviour. Core does not execute the
-canonical acquisition or helper vectors as fixtures. The acquisition decision
-traces use abstract operations such as `checkpoint-lost`; replaying them
-directly at the Vault would not verify public RPC framing or ownership.
+Evidence below distinguishes the API reference verifier, the Core public
+vector runner and the custody-only process suite. The runner drives the
+independent peer and uses the custody boundary to inspect effects and fence
+grants after the public process is cut.
 
 | Canonical requirement | Rust Core implementation | Existing evidence | Gap or limit |
 | --- | --- | --- | --- |
 | Package loading, exact identity, and component execution; RPC v1 framing, re-entrant callbacks, exact WIT encodings and invocation-owned resources | `src/plugins/packages.rs`, `src/plugins/rpc.rs`, `src/json.rs`; `src/plugins/progressive.rs` rejects noncanonical tagged unit cases; separate v0.19 success-only adoption | `tests/plugin_acceptance.py` (published PHP SDK, malformed peer, package pins and teardown); `tests/fixtures/progressive_input.py` (independent v0.20 peer); progressive decoder regression | Verification: partial RPC vector coverage. Frames get recursive duplicate-member checks; JSON decoding has a depth bound. Streaming callback IDs are correlated in sequence without historical deduplication. |
 | Canonical Input source, credentialless `can-resolve`, one `resolve`, retained cross-Input provenance | `src/integration/external.rs`, `src/plugins/rpc.rs`, `src/plugins/discovery.rs` | Public probe and resolution fixtures; malformed callback tests | Implementation: externally configured Input is explicitly selected and supplied with a reference; no generic route from a discovered `source` to another Input with provenance. |
 | Bounded Discovery batch delivery; atomic Items, progress, terminal coverage and refresh state | `src/plugins/discovery.rs`, `src/integration.rs`, `src/integration/external.rs` | `tests/external_discovery_acceptance.py`; v0.20 overlap fixture loses a batch acknowledgement | Verification: dedicated v0.20 coverage for all terminal and invalid batch shapes is incomplete. |
-| Discovery expectation observations, ordered import, overlap and seal gate | `save_expectations` and `DiscoveryImport::sync` in `src/integration/external.rs`; Vault `ImportDiscovery` and `custody/progressive.rs` | `overlap` in `tests/progressive_acquisition_acceptance.py`: late component, early scope-seal refusal, invalid target, completion before Input-wide terminal coverage | Verification: concurrent incompatible claims and basis selection alternatives lack a dedicated witness. See the seal question below. |
+| Discovery expectation observations, ordered import, overlap and seal gate | `save_expectations` and `DiscoveryImport::sync` in `src/integration/external.rs`; Vault gates new Asset and scope seals while the contribution is open | `overlap` in `tests/progressive_acquisition_acceptance.py`: first checkpoint, standalone Asset-seal refusal, late component import and checkpoint, invalid target, and exact publication before Input-wide terminal coverage | Verification: concurrent incompatible claims and basis selection alternatives lack a dedicated witness. |
 | Canonical Item, namespace, source selection and semantic keys | `ExternalSource::progressive_binding` in `src/integration/acquisition.rs`; Vault custody and publication | `tests/progressive_custody_acceptance.py`: wrong namespace/source and component claims refused | Limit: exact pinned registrations; no automatic remapping across incompatible package or source changes. |
 | Progressive declarations, size revisions, atomic updates, exact replay and continuation | `src/plugins/progressive.rs`, `src/records_and_archives/custody/{progressive,journal}.rs` | Direct custody fault suite and public notebook: failed update is atomic, exact replay leaves later progress intact | Verification: not every acquisition vector is driven through public RPC. |
 | Bounded state snapshots, Resume compatibility and cancellation fencing | `src/plugins/progressive.rs`; Vault grant/confirmation and restart fence; `resume_stopped` in `src/integration/acquisition.rs` | Public notebook and direct custody: same receipts after losing reply, changed/wrong basis, stopped Assignment successor and stale Stop refused after successor activation | Limit: one entry per page is advertised and valid. Verification: remaining refusal/cursor permutations. |
-| Independent `new` (including Re-acquire), scoped Retry Missing, no implicit custody credit | `acquire_progressive`, `retry_missing`, Vault retry plan and progressive publication | `follow_up`: only missing slots, changed-basis refusal, Resume after a lost gap checkpoint reply, exact prior pins checked | Limit: known declared gaps in a published partial result; independent Discovery runs can admit fresh work, but no Item-targeted Re-acquire operation against an existing Assignment. See the Retry Missing question below. |
+| Independent `new` (including Re-acquire), scoped Retry Missing, no implicit custody credit | `acquire_progressive`, `retry_missing`, Vault retry plan, shared `confirm-resume` gate and progressive publication | `follow_up` and canonical Retry Missing traces: refused unconfirmed mutations, exact positive/negative replay, mismatch conflict, renewed affirmation after death or lost replies and exact prior pins on publication | Limit: known declared gaps in a published partial result; no Item-targeted Re-acquire operation against an existing Assignment. |
 | Explicit reservations and extensions, staging ownership, exact counts, ranged reads and sticky EOF | `src/plugins/{progressive,staging}.rs`; Vault staging allocations; `resolve` and `discover` can use invocation-temporary staging; a failed read terminates data delivery | Public notebook and size sweep; staged range, ownership and EOF cases in `tests/external_acquisition_acceptance.py`; read failure regression in `staging.rs` | Operational bounds: 64 live reservations, 64 staged descriptors, a 16 MiB temporary pool. |
 | Durable verified checkpoint, receipt replay, continuation and settlement ordering | Vault grant, preparation, journal and `validate_terminal`; artifact-free terminal parsing in `src/plugins/progressive.rs` | Public and direct custody suite: worker and peer death, package/SQL absence, lost checkpoint reply, cancellation, complete, partial and indeterminate coverage | Verification: alternate evidence shapes lack dedicated public peers. Abrupt host restart remains a deployment qualification obligation. |
 | Recoverable partial preservation, exact archive pins and release | `custody/progressive_publication.rs`, `transactions.rs`, `input:reconcile-acquisition` | Watermark snapshots, later exact pins, independent OCFL inventory and publication fault injection | Limit: archive recovery works without SQL; reconstructing lost Operations history still requires backup. Archive format and scheduler details are Core policy. |
@@ -125,33 +126,64 @@ directly at the Vault would not verify public RPC framing or ownership.
 | Enrichment capability discovery/configuration and execution, Asset grants and derived-output adoption | No external `enrichment-plugin` dispatcher | API vectors only | Architectural gap in external host coverage. |
 | One-shot Collection Export lifecycle, negotiated frame bounds and host-only artifact limit | No external `collection-export-plugin` dispatcher | API vectors only | Architectural gap in external host coverage. |
 
-### Questions for the canonical contract
+### Discovery Asset sealing
 
-- [Discovery and acquisition seals](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition.md#progressive-expectations):
-  the prose blocks a “premature acquisition-side seal” while a contribution is
-  open. It does not explicitly distinguish an Asset constituent seal from an
-  Item scope seal. Core currently gates the latter. A forcing example should
-  establish whether acquisition may close an Asset before Discovery finishes
-  contributing to that Item and basis: Discovery declares an Asset, acquisition
-  checkpoints its first component and attempts to seal the Asset, and Discovery
-  then contributes a second component under the same basis.
-- [Retry Missing compatibility](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition.md#start-reconcile-and-resume):
-  `confirm-resume` is Resume-only. An initial Retry Missing invocation must
-  echo the preloaded basis in `update-expectations` before Core will settle;
-  a later Resume can establish compatibility through `confirm-resume`.
-  The canonical contract does not specify the initial prerequisite, when
-  it should gate mutation, or how the producer reports an incompatible
-  observation. This needs a canonical decision and forcing vector before an
-  SDK can expose the flow as a portable guarantee. The vector should make the
-  compatible and changed-observation paths explicit, including whether
-  `reserve` and `checkpoint` are permitted before an affirmative decision.
+[Progressive expectations](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition.md#progressive-expectations)
+blocks premature acquisition-side sealing and makes a sealed constituent set
+immutable. The standalone `seal-asset` is therefore subject to the same gate:
+Discovery may still declare a second component for that Asset and basis.
+Acquisition can declare and checkpoint while Discovery is open; it cannot
+newly close an Asset or the scope. Discovery applies its own seals against
+the combined expectations. Identical observations and exact replays still
+work.
+
+The public `overlap` witness saw the first receipt but failed to complete
+on `71ef6f0` with the standalone seal assertion enabled. With the fix,
+the peer received `conflict` and read the same position, accepted the late
+component, and completed before Discovery's terminal batch. Independent
+OCFL inspection verified both component payloads and exact pins.
+
+The Vault applies the new Asset gate only to live decisions. A
+two-binary check wrote a checkpoint and an early Asset seal with `71ef6f0`,
+then restarted the corrected authority against that Vault and read the same
+receipt, revision and Asset coverage. Recovery does not reopen those sealed
+constituent sets. The accompanying Plugin API prose
+change makes these semantics explicit. Separate authority-process checks
+accepted an identical Discovery seal and exact replay while the contribution
+was open, refused a new scope seal until terminal import, and verified that
+a refused Asset seal in a mixed update does not commit a declaration,
+revision or continuation.
+
+### Retry Missing compatibility
+
+The canonical reconciliation extends `confirm-resume` to initial
+`retry-missing`, with the existing payload and result variants. The producer
+can inspect `acquisition-state` and use separately authorised temporary I/O.
+A matching basis echo is not consent. Until the producer affirms, the Vault
+refuses reserve, declarations, sealing, continuation changes, and settlement
+with `resume-required`; there is no valid reservation handle to checkpoint.
+`changed` and `unverifiable` record a diagnostic and fence mutations in that
+invocation with `source-incompatible`. A mismatched basis or conflicting
+second decision returns `conflict`; exact retries preserve the original
+decision without a second journal event.
+
+The worker was killed before confirmation, after durable affirmation but
+before its reply, and after accepting a gap checkpoint but before its reply.
+Every replacement used `resume` with the saved basis and had to affirm
+again; the last retained its original gap receipt. Changed, unverifiable and
+unconfirmed cases left the gap scope unmutated and the prior Item at `v1`.
+The test also issued a checkpoint request at the first barrier and observed
+`resume-required` before staged-data lookup. The compatible case published
+the exact verified prior and gap bytes. A two-binary upgrade test recovered
+an old pre-echo Retry Missing receipt, required fresh confirmation and
+published Item `v2`. Old journal replay recognises basis-echo records to
+preserve already committed publication evidence; a live callback cannot
+use that path.
 
 The independent witness uses the public manifest and RPC v1 interface and
 imports no Rust code. The Rust SDK should derive all four worlds from the
 canonical WIT, schema, and protocol vectors and use an independent host peer
-to exercise worlds beyond Core's Input profile. The Discovery seal and
-Retry Missing decisions need canonical wording and forcing vectors before
-stabilising those SDK flows. The PHP SDK's v0.19
+to exercise worlds beyond Core's Input profile. The PHP SDK's v0.19
 acquisition API remains in use by legacy plugins. A conforming PHP SDK update
 needs the v0.20 generated bindings, an acquisition request carrying position and
 intent, typed expectation/state/confirmation and reservation APIs, and an
@@ -176,6 +208,10 @@ systemd-run --user --unit "stashd-capacity-v020-$RANDOM" --wait --pipe --collect
   python3 -B tests/progressive_acquisition_acceptance.py "$binary" "$vault_parent" --faults --extended
 ```
 
+Pass `--previous-core /path/to/71ef6f0/stashd-core` to the custody suite to
+repeat the two-binary recovery witness. Both binaries must enable
+`custody-fault-injection`.
+
 The notebook fixture has primary text, JSON metadata and an optional CSV
 index. The real plugin process exits after accepting the primary, then a new
 invocation confirms its basis, observes the receipt and obtains just the
@@ -189,6 +225,9 @@ cgroup. The original head passed the public overlap, Retry Missing, permanent
 stop, helper and process-death scenarios. The follow-up adds a witness for
 temporary staging in Resolve and Discovery, indeterminate settlement with
 unchanged opaque evidence, and stable writer identity on helper return.
+Use `--extended-only --extended` on the same delegated command to run the
+Discovery seal and Retry Missing witnesses without the notebook clearance
+scenarios.
 
 The authority suite kills the writer before checkpoint delivery and at Asset
 publication, Item publication and release authorization. The public peer
@@ -205,17 +244,90 @@ artifact peer, PHP-authored v1 publication and transaction recovery, native
 OTLP failure, provider cooldown and credential rotation, and Operations
 fairness and graceful drain. `tests/persistence_architecture.py` reports zero
 raw-SQL or import violations and 21 modeled tables. Plugin API's
-`bin/verify-contract` passed its 21 acquisition wire examples and 15 decision
+`bin/verify-contract` passed its 21 acquisition wire examples and 20 decision
 traces, plus the helper vectors. It validates the API's reference artifacts.
 
 | Vector or decision group | Rust witness |
 | --- | --- |
-| Acquisition start, state, declarations, seal and immutable revision; exact and stale replay | Public notebook peer and `progressive_custody_acceptance.py` |
-| Grant/size refusals and staging without custody; namespace, source and component conflicts | Public peer and custody process suite; separate Vault checks cover stale grants and cancellation ordering |
-| Lost ACK, compatible/incompatible Resume, kept receipts, partial and indeterminate settlement, publication recovery | Public peer plus direct custody process suite; alternate diagnostic shapes still lack dedicated public-RPC witnesses |
-| Helper stdout/stderr, arbitrary bytes, frame splitting, zero/nonzero exit, cancel and EOF | Public helper event fixture and size sweep |
-| Helper ownership, activity, writer return, descendant and worker death | Public helper transfer and lost-start-ack fixture |
-| Helper interleaving, slow consumer, timeout, stream failure, child crash, late cancellation and credential mediation | Spooling, teardown and typed terminal paths are in Core; the full timing/error vector set and credential mediation are not covered by this proof |
+| Acquisition start, state, declarations, seal and immutable revision; exact and stale replay | Pinned `trace` vectors and public notebook peer |
+| Grant/size refusals and staging without custody; namespace, source and component conflicts | Pinned capacity and staging vectors; direct custody covers namespace/source binding because RPC does not let a peer select a foreign namespace |
+| Lost ACK, compatible/incompatible Resume, kept receipts, partial and indeterminate settlement, publication recovery | Pinned `trace` vectors through real RPC, fault pauses and Vault/OCFL audit |
+| Helper stdout/stderr, arbitrary bytes, frame splitting, zero/nonzero exit, cancel and EOF | Pinned helper event cases, including the 4 KiB frame limit |
+| Helper ownership, activity, writer return, descendant and worker death | Pinned helper ownership, start failure, lifecycle and 1 GiB writer-return cases; separate public lost-start-ACK recovery |
+| Helper interleaving, slow consumer, timeout, stream failure, child crash, late cancellation and credential mediation | Pinned helper events pass except child-crash exit classification; one-hour slow consumer is outside the host invocation limit; helper credentials are still unsupported |
+
+### Running the canonical vectors against Core
+
+Run the public acceptance harness with a checkout containing the API pin:
+
+```sh
+systemd-run --user --unit "stashd-capacity-vectors-$RANDOM" --wait --pipe --collect \
+  --property=Delegate=yes --property=DelegateSubgroup=supervisor --working-directory="$PWD" \
+  python3 -B tests/progressive_acquisition_acceptance.py "$binary" "$vault_parent" \
+    --plugin-api /path/to/plugin-api
+```
+
+`--vector 'trace:*'`, `--vector 'wire:*'`, `--vector 'helper:*'` and
+`--vector 'legacy:*'` select groups; patterns are repeatable. The driver
+reads the original JSON from the pinned Git tree and installs it with the
+peer. The package runs through normal registration, Discovery and Operations
+with a disposable PostgreSQL database, Vault and delegated cgroup.
+Use a release proof binary for the staged stdout vector's full 1 GiB
+payload; the debug binary exceeded the witness's 180-second worker deadline.
+
+| Input from Plugin API | How the harness executes and checks it |
+| --- | --- |
+| Acquisition `wire` and `legacy` | Send canonical callback `params` through the real framed RPC channel, or return the canonical lifecycle `result` to Core. Set up each case's declared preconditions through real prior calls. Bind symbolic resource IDs, descriptors, cursors and revisions to values actually issued by Core; verify their types and reuse the exact values for subsequent calls. For host-selected limits, check the advertised limit and the vector's transition (e.g. old allowance + increment), rather than requiring a sample initial allowance. Keep literal bytes and JSON types intact: the numeric `additional-bytes` case must exercise rejection of a JSON number without coercion. Run legacy and modern outcomes under separately pinned public manifests. |
+| Acquisition `traces` | Interpret each abstract operation as a short script: `declare` uses `update-expectations`, `finish` uses reservation writer RPCs, `checkpoint` transmits the actual finished descriptor, `lookup` pages `acquisition-state`, and `settle` returns the lifecycle outcome. The driver coordinates `activate`, cancellation and lost replies through the established Operations controls and fault pauses. `checkpoint-lost` cuts the process after the durable decision and before the reply, then replacement reconciles through public RPC. Check both peer outcomes and the independently inspected journal, prepared bytes and exact OCFL pins. A stale peer may lose its channel where allowed; also prove no forbidden receipt or continuation was written. |
+| Helper event, ownership and lifecycle groups | Drive real, allowlisted child processes with controlled output and barriers for ordering. Check raw event frames against the negotiated bound, then compare per-channel bytes and required observed order, allowing segmentation, coalesced cumulative activity and `pending` where the contract allows them. Test transferred handles for denial while owned by the helper, same handle on normal exit, disposal on abnormal exit or drop, sticky EOF and cgroup drain. For staged stdout, finish and checkpoint the returned writer through RPC and verify bytes and digest in Vault custody. Bound or scale stress cases only when reporting the actual workload separately from a canonical-size pass. |
+
+The runner reports each selected supported or unsupported case and fails on
+unmatched selectors, a failing assertion, or a selection with no executable
+cases. On PostgreSQL 19.0/Btrfs, **19 of 20** acquisition traces passed. The
+abstract foreign-namespace lookup is reported unsupported as a public
+vector: the transport selects a namespace at invocation and exposes no
+namespace parameter in `acquisition-state`. The authority process suite
+separately verifies that the same scope rejects foreign producer and source
+bindings.
+
+The four legacy isolation cases passed: both the v0.19 staged-artifact
+response and the v0.20 artifact-free response published verified bytes and
+exact pins under their respective manifests; each response was refused under
+the other contract with no publication.
+
+All **21 wire examples** passed in 12 executions, including the exact
+Discovery batch, symbolic writer/checkpoint round trip, rejected numeric
+`extend`, replacement receipt, and terminal-result encodings. Four helper
+ownership and launch probes used separate real channels to attempt use of
+an active helper's transferred writer and both kinds of resources consumed
+by a refused start. A cgroup process limit forced a real sandbox launch
+failure. The probes rejected the consumed handles, drained their cgroups,
+and left no custody or published Object.
+
+**20 helper executions passed** across the debug and release runs, including
+the full 1 GiB staged stdout case in the release proof. The peer delayed
+its first poll for one second, observed cumulative activity, received the
+same writer back, and checkpointed it. The driver independently read and
+hashed the exact pinned OCFL bytes. The canonical one-hour slow-consumer
+case was reported unsupported because it exceeds the host's 30-minute
+invocation ceiling; this shorter delay is not a pass for that case.
+
+**Helper exit-status gap:** Bubblewrap 0.13.1 reported exit `137` for both
+a child killed by `SIGKILL` and a child that called `exit(137)`, including
+its JSON status FD. The `child-crash-retains-output` vector reproduced this
+through public RPC: the expected stdout arrived, but the terminal was
+`exited({code: 137, output: null})` instead of `failed`. The protocol
+distinguishes these cases; classifying
+all codes above 128 as crashes would also break valid normal exits. The
+launcher must preserve the child's exit kind before Core can claim this
+part of helper conformance. A fix should demonstrate both cases with an
+attached writer: signal termination discards it, and normal `exit(137)`
+returns it.
+
+The two acquisition protocol decisions now have canonical wording and
+real-process witnesses. The helper exit defect blocks full Core host
+conformance; an independent SDK still needs independent peers for the
+worlds Core does not host.
 
 ### Clearance measurements
 
@@ -335,5 +447,8 @@ a 16,384-call budget for other calls. Intermediate snapshots retain raw
 accepted bytes until settlement and final release. They do not make an
 indefinitely interrupted scope eligible for eviction. The baseline's manual recovery boundary still
 applies if another writer has published contradictory history.
-Older Rust binaries do not understand progressive journal events. Quiesce
-writers and use a progressive-aware binary for recovery once those events exist.
+Use a reconciled binary for recovery after a Retry Missing confirmation
+has been written. Older progressive-aware binaries interpret
+`confirm-resume` as Resume-only and cannot replay a decision made for an
+initial Retry Missing invocation. Earlier binaries also cannot replay
+progressive events. The upgrade proof covers forward recovery.

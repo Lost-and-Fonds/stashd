@@ -770,7 +770,7 @@ impl Service {
             } => {
                 let current = journal.scope(scope)?;
                 current.require_live(incarnation, grant)?;
-                current.validate_resume(&capture_basis, &compatibility)?;
+                current.validate_confirmation(&capture_basis, &compatibility)?;
                 let compatible = compatibility.compatible();
                 if current.progressive()?.confirmation.is_none() {
                     journal.commit(

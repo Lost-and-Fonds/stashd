@@ -217,15 +217,77 @@ def partial(vault):
     print("A sealed partial settlement preserved only accepted components; staging did not count as coverage")
 
 
+def upgrade(folder, previous, current):
+    vault = Vault(folder, previous)
+    early, parent, retry = (str(uuid4()) for _ in range(3))
+    gap = {"asset": "book", "component": "metadata"}
+    basis = "edition-1"
+    asset = {"declare-asset": {"asset": "book", "size": {"estimated": 1024}}}
+    seal = {"seal-asset": {"asset": "book", "coverage": "complete"}}
+    close = [seal, {"seal-scope": "complete"}]
+    declarations = [asset, change(KEY, len(PAYLOAD))]
+    terminal = {"revision": 1, "outcome": {"partial": [
+        {"disposition": "retryable", "diagnostic": {"message": "Missing metadata", "evidence": []}},
+    ]}}
+    with vault.authority():
+        grant = vault.submit("activate", **vault.activation(early), progressive="new")
+        vault.submit("import-discovery", scope=early, grant=grant, index=0,
+                     observation={"basis": basis, "changes": declarations}, closed=False)
+        early_receipt = vault.submit("checkpoint", **checkpoint(vault, early, grant, KEY))
+        assert update(vault, early, grant, 1, [seal])["revision"] == 2
+
+        grant = vault.submit("activate", **vault.activation(parent), progressive="new")
+        update(vault, parent, grant, 0, [*declarations, change(gap, len(PAYLOAD)), *close], basis=basis)
+        vault.submit("checkpoint", **checkpoint(vault, parent, grant, KEY))
+        vault.submit("settle-acquisition", scope=parent, grant=grant, terminal=terminal)
+        original = vault.submit("publish", scope=parent)["item"]
+        grant = vault.submit("activate", **vault.activation(retry), progressive="retry-missing")
+        vault.submit("seed-retry", scope=retry, grant=grant, parent=parent)
+        old_receipt = vault.submit("checkpoint", **checkpoint(vault, retry, grant, gap))
+
+    vault.binary = current
+    with vault.authority():
+        assert vault.submit("receipt", scope=early, key=KEY) == early_receipt
+        grant = vault.submit("activate", **vault.activation(early, epoch=1), progressive="resume")
+        page = vault.submit("acquisition-state", scope=early, grant=grant, stamp=None, offset=0)
+        assert page["position"]["revision"] == 2 and page["entry"]["state"]["coverage"] == "complete"
+
+        assert vault.submit("receipt", scope=retry, key=gap) == old_receipt
+        grant = vault.submit("activate", **vault.activation(retry, epoch=1), progressive="resume")
+        vault.submit("check-component", scope=retry, grant=grant, key=gap,
+                     error="requires source compatibility confirmation", kind="resume-required")
+        vault.submit("confirm-resume", scope=retry, grant=grant, capture_basis=basis, compatibility=consent("compatible"))
+        assert vault.submit("check-component", scope=retry, grant=grant, key=gap)["receipt"] == old_receipt
+        position = update(vault, retry, grant, 0, close)
+        vault.submit("settle-acquisition", scope=retry, grant=grant,
+                     terminal={"revision": position["revision"], "outcome": "complete"})
+        published = vault.submit("publish", scope=retry)["item"]
+        assert published == {**original, "version": "v2"}
+        physical(vault.root, published["object_id"], "v2")
+        item = object_path(vault.root, published["object_id"]) / "v2" / "content/item.json"
+        record = json.loads(item.read_bytes())
+        components = record["metadata"]["stashd.custody.capture"]["components"]
+        assert {entry["key"]["component"] for entry in components} == {KEY["component"], gap["component"]}
+        pin, = record["pins"]
+        inventory = physical(vault.root, pin["object_id"], pin["version"])
+        assert set(inventory["versions"][pin["version"]]["state"][sha512(PAYLOAD)]) == {
+            entry["file"] for entry in components
+        }
+    print("Upgrade: older Discovery seal and pre-affirmation Retry Missing receipt survived; v2 pins verified")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("vault_parent", type=Path, help="Directory on supported local storage")
+    parser.add_argument("--previous-core", type=Path, help="Optional 71ef6f0 proof binary for the journal-upgrade witness")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="progressive-custody-", dir=args.vault_parent) as root:
         vault = Vault(Path(root) / "vault", args.binary.resolve())
         publication(vault, *acceptance(vault))
         partial(vault)
+        if args.previous_core:
+            upgrade(Path(root) / "upgrade", args.previous_core.resolve(strict=True), args.binary.resolve(strict=True))
 
 
 if __name__ == "__main__":
