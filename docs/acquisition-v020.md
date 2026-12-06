@@ -20,10 +20,12 @@ this Input profile from the full protocol surface a Rust SDK must implement.
   host, or compound Asset publication plan. The v0.19 adapter still adopts
   only the validated, successful lifecycle result, as documented in
   [Acquisition cutover](acquisition-cutover.md).
-- The original v0.20 tree is `a27c12e`; the reconciliation and acceptance
-  pin is Plugin API `01d44194852cbb28dea1f661a6e206644387b9c8`.
-  There is no v0.20 distribution tag at this checkpoint. Core's manifest pin
-  and RPC v1 negotiate entirely separate identities.
+- The canonical distribution is [Plugin API v0.20.0](https://github.com/Lost-and-Fonds/plugin-api/releases/tag/v0.20.0)
+  at `b33c7d9cc9ec0c7cd609aff2900c3652f379d323`. The released WIT, schemas,
+  protocol and vectors are byte-for-byte identical to the original acceptance
+  pin `01d44194852cbb28dea1f661a6e206644387b9c8`. The vector runner now pins
+  the release commit. Core's manifest pins `stashd:plugin@0.20.0`; the wire
+  transport uses RPC v1.
 
 ## Runtime and archive
 
@@ -128,7 +130,7 @@ grants after the public process is cut.
 
 ### Discovery Asset sealing
 
-[Progressive expectations](https://github.com/Lost-and-Fonds/plugin-api/blob/01d44194852cbb28dea1f661a6e206644387b9c8/protocol/input-acquisition.md#progressive-expectations)
+[Progressive expectations](https://github.com/Lost-and-Fonds/plugin-api/blob/v0.20.0/protocol/input-acquisition.md#progressive-expectations)
 blocks premature acquisition-side sealing and makes a sealed constituent set
 immutable. The standalone `seal-asset` is therefore subject to the same gate:
 Discovery may still declare a second component for that Asset and basis.
@@ -338,9 +340,9 @@ on normal `exit(137)`.
 
 The two acquisition protocol decisions now have canonical wording and
 real-process witnesses. The corresponding Plugin API change is
-[PR #71](https://github.com/Lost-and-Fonds/plugin-api/pull/71); merge it
-before Core PR #12. An independent SDK still needs independent peers for
-the worlds Core does not host.
+[PR #71](https://github.com/Lost-and-Fonds/plugin-api/pull/71), merged before
+Core PR #12 and included in the v0.20.0 distribution. An independent SDK
+still needs independent peers for the worlds Core does not host.
 
 ### Clearance measurements
 

@@ -22,7 +22,7 @@ from progressive_acquisition_acceptance import setup, schedule, scope_for
 from publication_acceptance import object_path, physical
 
 
-API_REVISION = "01d44194852cbb28dea1f661a6e206644387b9c8"
+API_REVISION = "b33c7d9cc9ec0c7cd609aff2900c3652f379d323"  # Plugin API v0.20.0
 CONTRACT = "stashd:plugin@0.20.0"
 FILES = ("input-acquisition-vectors.json", "helper-process-vectors.json")
 LEGACY_HOST = ("legacy-success", "legacy-rejects-modern")
