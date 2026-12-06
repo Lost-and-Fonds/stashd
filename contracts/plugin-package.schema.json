@@ -97,5 +97,5 @@
   ],
   "title": "Stashd Plugin Package Manifest",
   "type": "object",
-  "x-stashd-contract-package": "stashd:plugin@0.19.0"
+  "x-stashd-contract-package": "stashd:plugin@0.20.0"
 }

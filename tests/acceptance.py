@@ -38,8 +38,8 @@ def run(*args, env=None, check=True, timeout=15):
     return result
 
 
-def await_state(condition):
-    deadline = time.monotonic() + 12
+def await_state(condition, timeout=12):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if result := condition():
             return result
@@ -218,10 +218,10 @@ def vault_contract(workspace, root):
 
 
 @contextmanager
-def child(env, *args, stdout=subprocess.PIPE):
+def child(env, *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
     with subprocess.Popen(
         [str(BIN), *args], env=env, cwd=PROJECT, text=True,
-        stdout=stdout, stderr=subprocess.PIPE,
+        stdout=stdout, stderr=stderr,
     ) as process:
         try:
             yield process

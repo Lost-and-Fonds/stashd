@@ -173,6 +173,8 @@ async fn run_authorized(
             expected_epoch: epoch,
             lease_ms,
             maximum_bytes: PROOF_BYTES,
+            progressive: None,
+            restart: None,
         })?;
         Ok::<_, Error>((Arc::new(client), grant))
     })
@@ -346,6 +348,7 @@ pub(crate) async fn reconcile(
             Some(client.call(Request::Stop {
                 scope,
                 binding: job.binding.clone(),
+                restart: None,
             })?)
         } else {
             inspect(&client, scope)?

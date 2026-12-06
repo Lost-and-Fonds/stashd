@@ -56,6 +56,8 @@ pub(crate) struct DiscoveryItem {
     pub input_id: InputId,
     pub source_id: SourceId,
     pub observation: Document,
+    pub first_observation: Option<Document>,
+    pub expectation_observations: Option<Document>,
     #[belongs_to(foreign_key = "run_id")]
     pub run: BelongsTo<DiscoveryRun>,
 }

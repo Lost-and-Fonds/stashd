@@ -9,16 +9,17 @@ use serde_json::Value;
 use super::Acquisition;
 use crate::operations::telemetry::{self, AcquisitionPhase};
 use crate::operations::{self, Attempt};
+use crate::records_and_archives::custody::progressive::Intent;
 use crate::records_and_archives::custody::{
     Binding, Capture, Client, Component, Failure, FailureKind, Grant, MAXIMUM_CAPTURE_BYTES,
-    Preparation, PreparationId, Published, Receipt, Request, ScopeFacts, ScopeId,
+    Preparation, PreparationId, Published, Receipt, Request, Restart, ScopeFacts, ScopeId,
 };
 
 const LEASE_MS: u64 = 30_000;
 
 pub(super) struct Authority {
     pub scope: ScopeId,
-    client: Arc<Client>,
+    pub(super) client: Arc<Client>,
 }
 
 impl Authority {
@@ -50,6 +51,8 @@ impl Authority {
         attempt: &Attempt,
         binding: Binding,
         epoch: u64,
+        progressive: Option<Intent>,
+        restart: Option<Restart>,
     ) -> Result<Grant> {
         let attempt = operations::custody_offer(attempt).await?;
         self.request(Request::Activate {
@@ -59,6 +62,8 @@ impl Authority {
             expected_epoch: epoch,
             lease_ms: LEASE_MS,
             maximum_bytes: MAXIMUM_CAPTURE_BYTES,
+            progressive,
+            restart,
         })
         .await
     }
@@ -175,15 +180,20 @@ impl Authority {
         self.request(Request::Publish { scope: self.scope }).await
     }
 
-    pub(super) async fn stop(&self, binding: Binding) -> Result<ScopeFacts> {
+    pub(super) async fn stop(
+        &self,
+        binding: Binding,
+        restart: Option<Restart>,
+    ) -> Result<ScopeFacts> {
         self.request(Request::Stop {
             scope: self.scope,
             binding,
+            restart,
         })
         .await
     }
 
-    async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
+    pub(super) async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         request: Request,
     ) -> Result<T> {

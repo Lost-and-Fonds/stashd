@@ -16,11 +16,12 @@ def main():
               AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid AND c.relispartition)
         """).splitlines())
         assert tables == model_tables(), (tables - model_tables(), model_tables() - tables)
-        for package, case in (
-            ("laravel-postgres", "structured_clauses"),
-            ("stashd-core", "conditional_transitions_and_rollback"),
+        for case in (
+            "structured_clauses",
+            "conditional_transitions_and_rollback",
         ):
-            result = run("cargo", "test", "--locked", "-p", package, case, "--",
+            # Use the same test binaries as the preceding workspace check in CI.
+            result = run("cargo", "test", "--workspace", "--locked", "--all-features", case, "--",
                          "--ignored", "--nocapture", env=env, timeout=120)
             print(result.stdout, end="")
             assert "1 passed" in result.stdout, result.stderr

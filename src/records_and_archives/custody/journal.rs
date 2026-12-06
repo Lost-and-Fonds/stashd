@@ -7,11 +7,15 @@ use rustix::fs::Mode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::progressive::{
+    Compatibility, Coverage, DiscoveryObservation, Intent, Progressive, RetryPlan, Terminal, Update,
+};
+use super::progressive_publication::{ProgressiveCapture, Snapshot, snapshot_id};
 use super::storage::{Install, Storage, boottime, directory, entries, install, names, read_record};
 use super::{
-    Accepted, AttemptKey, Binding, Capture, Component, Continuation, Failure, FailureKind, Grant,
-    IncarnationId, MAXIMUM_BYTES, MAXIMUM_LEASE_MS, PreparationId, Published, Receipt, ReceiptId,
-    ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
+    Accepted, AttemptKey, Binding, Capture, Component, Failure, FailureKind, Grant, IncarnationId,
+    MAXIMUM_BYTES, MAXIMUM_LEASE_MS, Outcome, PreparationId, Published, Receipt, ReceiptId,
+    Restart, ScopeFacts, ScopeId, Settlement, Vault, deadline, failure, publication_boundary,
 };
 
 const FORMAT: u8 = 1;
@@ -26,6 +30,10 @@ pub(super) enum Event {
         binding: Binding,
         grant: Grant,
         lease_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progressive: Option<Intent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Renew {
         grant: Grant,
@@ -39,6 +47,8 @@ pub(super) enum Event {
     },
     Stop {
         binding: Binding,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Accept {
         accepted: Box<Accepted>,
@@ -49,7 +59,40 @@ pub(super) enum Event {
         grant: Grant,
         settlement: Settlement,
     },
+    ConfirmResume {
+        grant: Grant,
+        capture_basis: String,
+        compatibility: Compatibility,
+    },
+    UpdateExpectations {
+        grant: Grant,
+        update: Update,
+    },
+    ImportDiscovery {
+        grant: Grant,
+        index: usize,
+        observation: Option<DiscoveryObservation>,
+        closed: bool,
+    },
+    SeedRetry {
+        grant: Grant,
+        plan: RetryPlan,
+    },
+    SettleAcquisition {
+        grant: Grant,
+        terminal: Terminal,
+    },
     Release {
+        published: Box<Published>,
+    },
+    ReleaseProgressive {
+        published: Box<Published>,
+    },
+    SnapshotProgressive {
+        watermark: u64,
+    },
+    PublishProgressiveSnapshot {
+        snapshot: u64,
         published: Box<Published>,
     },
 }
@@ -72,9 +115,19 @@ impl Event {
             Self::Activate { grant, .. }
             | Self::Renew { grant, .. }
             | Self::Revoke { grant }
-            | Self::Settle { grant, .. } => Some(*grant),
+            | Self::Settle { grant, .. }
+            | Self::ConfirmResume { grant, .. }
+            | Self::UpdateExpectations { grant, .. }
+            | Self::ImportDiscovery { grant, .. }
+            | Self::SeedRetry { grant, .. }
+            | Self::SettleAcquisition { grant, .. } => Some(*grant),
             Self::Accept { accepted, .. } => Some(accepted.prepared.request.grant),
-            Self::Cancel { .. } | Self::Stop { .. } | Self::Release { .. } => None,
+            Self::Cancel { .. }
+            | Self::Stop { .. }
+            | Self::Release { .. }
+            | Self::SnapshotProgressive { .. }
+            | Self::PublishProgressiveSnapshot { .. }
+            | Self::ReleaseProgressive { .. } => None,
         }
     }
 }
@@ -110,15 +163,32 @@ pub(super) struct Scope {
     deadline: Option<Duration>,
     pub(super) cancelled: bool,
     pub(super) stopped: bool,
+    pub(super) restart_id: Option<Uuid>,
+    stop_sequence: u64,
     pub(super) accepted: BTreeMap<Component, Accepted>,
-    watermark: u64,
+    pub(super) watermark: u64,
     continuation: Option<String>,
     pub(super) settlement: Option<(Grant, Settlement)>,
+    pub(super) progressive: Option<Progressive>,
+    pub(super) intent: Option<Intent>,
     capture: Option<Capture>,
     released: Option<Published>,
+    pub(super) progressive_release: Option<Published>,
+    pub(super) snapshots: BTreeMap<u64, Snapshot>,
 }
 
 impl Scope {
+    pub(super) fn retry_plan(&self, id: ScopeId) -> Result<RetryPlan> {
+        let published = self.progressive_release.as_ref().ok_or_else(|| {
+            failure(
+                FailureKind::Conflict,
+                "Retry Missing requires verified prior publication",
+            )
+        })?;
+        self.progressive()?
+            .retry_plan(id, published.item.clone(), &self.accepted)
+    }
+
     fn empty(id: ScopeId) -> Self {
         Self {
             id,
@@ -134,12 +204,18 @@ impl Scope {
             deadline: None,
             cancelled: false,
             stopped: false,
+            restart_id: None,
+            stop_sequence: 0,
             accepted: BTreeMap::new(),
             watermark: 0,
             continuation: None,
             settlement: None,
+            progressive: None,
+            intent: None,
             capture: None,
             released: None,
+            progressive_release: None,
+            snapshots: BTreeMap::new(),
         }
     }
 
@@ -186,12 +262,113 @@ impl Scope {
             latest_attempt: self.latest_attempt,
             cancelled: self.cancelled,
             stopped: self.stopped,
+            restart_id: self.restart_id,
+            stop_sequence: self.stopped.then_some(self.stop_sequence),
             accepted: self.accepted.len(),
             watermark: self.watermark,
             continuation: self.continuation.clone(),
             settlement: self.settlement.as_ref().map(|(_, outcome)| outcome.clone()),
             captured: self.capture.is_some(),
+            progressive_position: self
+                .progressive
+                .as_ref()
+                .map(|state| state.position.clone()),
+            discovery_closed: self
+                .progressive
+                .as_ref()
+                .is_some_and(|state| state.discovery_closed),
+            progressive_terminal: self
+                .progressive
+                .as_ref()
+                .and_then(|state| state.terminal.clone()),
         }
+    }
+
+    pub(super) fn progressive(&self) -> Result<&Progressive> {
+        self.progressive.as_ref().ok_or_else(|| {
+            failure(
+                FailureKind::Invalid,
+                "Scope does not use progressive acquisition",
+            )
+        })
+    }
+
+    pub(super) fn check_restart(&self, restart: Option<Restart>) -> Result<bool> {
+        if restart.map(|restart| restart.id) == self.restart_id {
+            return Ok(false);
+        }
+        if let Some(restart) = restart
+            && self.stopped
+            && !restart.id.is_nil()
+            && restart.prior == self.restart_id
+            && restart.stopped_at == self.stop_sequence
+            && self.progressive()?.position.capture_basis.is_some()
+        {
+            return Ok(true);
+        }
+        Err(failure(
+            FailureKind::StaleAuthority,
+            "Stale acquisition restart or cancellation",
+        ))
+    }
+
+    pub(super) fn check_activation(
+        &self,
+        progressive: Option<Intent>,
+        restart: Option<Restart>,
+    ) -> Result<()> {
+        if self.check_restart(restart)?
+            && progressive == Some(Intent::Resume)
+            && self.settlement.is_none()
+        {
+            return Ok(());
+        }
+        self.require_open()
+    }
+
+    pub(super) fn require_progressive_mutation(&self) -> Result<&Progressive> {
+        self.progressive_mutation(false)
+    }
+
+    fn progressive_mutation(&self, recovering: bool) -> Result<&Progressive> {
+        let progressive = self.progressive()?;
+        // Earlier Retry Missing journals could accept before the basis echo.
+        let needs_confirmation = self.intent == Some(Intent::Resume)
+            || (self.intent == Some(Intent::RetryMissing) && !recovering);
+        progressive.check_mutation(needs_confirmation)?;
+        if self.intent == Some(Intent::RetryMissing) && progressive.retry.is_none() {
+            return Err(failure(
+                FailureKind::Conflict,
+                "Retry Missing selection has not been bound",
+            ));
+        }
+        Ok(progressive)
+    }
+
+    pub(super) fn validate_confirmation(
+        &self,
+        basis: &str,
+        compatibility: &Compatibility,
+    ) -> Result<()> {
+        let state = self.progressive()?;
+        if !matches!(self.intent, Some(Intent::Resume | Intent::RetryMissing)) {
+            return Err(failure(
+                FailureKind::Invalid,
+                "Confirmation requires Resume or Retry Missing",
+            ));
+        }
+        if state.position.capture_basis.as_deref() != Some(basis)
+            || state
+                .confirmation
+                .as_ref()
+                .is_some_and(|prior| prior != compatibility)
+        {
+            return Err(failure(
+                FailureKind::Conflict,
+                "Resume confirmation differs",
+            ));
+        }
+        compatibility.validate()
     }
 
     pub(super) fn capture_replay(
@@ -226,6 +403,37 @@ impl Scope {
         }
     }
 
+    pub(super) fn progressive_capture(
+        &self,
+        snapshot: Option<&Snapshot>,
+    ) -> Result<ProgressiveCapture> {
+        let state = self.progressive()?;
+        let (position, watermark, terminal) = if let Some(snapshot) = snapshot {
+            (&snapshot.position, snapshot.watermark, None)
+        } else {
+            let terminal = state.terminal.as_ref().ok_or_else(|| {
+                failure(
+                    FailureKind::Conflict,
+                    "Progressive acquisition has not settled",
+                )
+            })?;
+            (&state.position, self.watermark, Some(terminal.clone()))
+        };
+        Ok(ProgressiveCapture {
+            binding: self.binding.clone().expect("active scope has a binding"),
+            position: position.clone(),
+            terminal,
+            retry: state.retry.clone().filter(|_| state.retry_compatible),
+            watermark,
+            accepted: self
+                .accepted
+                .iter()
+                .filter(|(_, entry)| entry.receipt.sequence <= watermark)
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect(),
+        })
+    }
+
     fn require_recorded_grant(&self, grant: Grant) -> Result<()> {
         if self.active != Some(grant) {
             return Err(Error::msg("Custody record contradicts the active grant"));
@@ -233,7 +441,7 @@ impl Scope {
         Ok(())
     }
 
-    fn apply(&mut self, event: &Event, sequence: u64) -> Result<()> {
+    fn apply(&mut self, event: &Event, sequence: u64, recovering: bool) -> Result<()> {
         if let Event::Release { published } = event {
             if self.capture.is_none() || self.released.is_some() {
                 return Err(failure(
@@ -244,12 +452,84 @@ impl Scope {
             self.released = Some((**published).clone());
             return Ok(());
         }
-        self.require_open()?;
+        if let Event::ReleaseProgressive { published } = event {
+            if self.progressive()?.terminal.is_none()
+                || self.progressive_release.is_some()
+                || self
+                    .snapshots
+                    .values()
+                    .any(|snapshot| snapshot.published.is_none())
+            {
+                return Err(failure(
+                    FailureKind::Integrity,
+                    "Unexpected progressive custody release",
+                ));
+            }
+            self.progressive_release = Some((**published).clone());
+            return Ok(());
+        }
+        if let Event::SnapshotProgressive { watermark } = event {
+            let state = self.progressive()?;
+            if state.terminal.is_some()
+                || *watermark == 0
+                || *watermark != self.watermark
+                || self.snapshots.last_key_value().is_some_and(|(_, latest)| {
+                    latest.watermark >= *watermark || latest.published.is_none()
+                })
+            {
+                return Err(failure(
+                    FailureKind::Conflict,
+                    "Invalid progressive publication snapshot",
+                ));
+            }
+            self.snapshots.insert(
+                sequence,
+                Snapshot {
+                    position: state.position.clone(),
+                    watermark: *watermark,
+                    published: None,
+                },
+            );
+            return Ok(());
+        }
+        if let Event::PublishProgressiveSnapshot {
+            snapshot,
+            published,
+        } = event
+        {
+            let saved = self.snapshots.get_mut(snapshot).ok_or_else(|| {
+                failure(
+                    FailureKind::Integrity,
+                    "Missing progressive publication snapshot",
+                )
+            })?;
+            if saved.published.is_some()
+                || published.transaction_id != snapshot_id(self.id, *snapshot)
+            {
+                return Err(failure(
+                    FailureKind::Integrity,
+                    "Conflicting progressive publication snapshot",
+                ));
+            }
+            saved.published = Some((**published).clone());
+            return Ok(());
+        }
+        match event {
+            Event::Activate {
+                progressive,
+                restart,
+                ..
+            } => self.check_activation(*progressive, *restart)?,
+            Event::Stop { restart, .. } if self.check_restart(*restart)? => {}
+            _ => self.require_open()?,
+        }
         match event {
             Event::Activate {
                 binding,
                 grant,
                 lease_ms,
+                progressive,
+                restart,
             } => {
                 binding.validate()?;
                 if self.epoch.checked_add(1) != Some(grant.epoch)
@@ -265,6 +545,32 @@ impl Scope {
                         "Conflicting custody activation binding or epoch",
                     ));
                 }
+                match (self.epoch, progressive, &mut self.progressive) {
+                    (0, Some(Intent::New | Intent::RetryMissing), None) => {
+                        self.progressive = Some(Progressive::default())
+                    }
+                    (_, Some(Intent::New | Intent::RetryMissing), Some(state))
+                        if state.position.revision == 0
+                            && self.accepted.is_empty()
+                            && (recovering || state.position.capture_basis.is_none()) =>
+                    {
+                        state.confirmation = None;
+                    }
+                    (_, Some(Intent::Resume), Some(state))
+                        if state.position.capture_basis.is_some() =>
+                    {
+                        state.confirmation = None;
+                    }
+                    (_, None, None) => {}
+                    _ => {
+                        return Err(failure(
+                            FailureKind::Conflict,
+                            "Activation intent is incompatible with the custody scope",
+                        ));
+                    }
+                }
+                self.intent = *progressive;
+                self.restart_id = restart.map(|restart| restart.id);
                 self.attempts.insert(grant.attempt);
                 self.latest_attempt = Some(grant.attempt);
                 self.binding = Some(binding.clone());
@@ -272,6 +578,7 @@ impl Scope {
                 self.active = Some(*grant);
                 self.revoked = None;
                 self.cancelled = false;
+                self.stopped = false;
                 self.initial_lease_ms = *lease_ms;
             }
             Event::Renew { grant, lease_ms } => {
@@ -294,7 +601,7 @@ impl Scope {
                 self.cancelled = true;
                 self.active = None;
             }
-            Event::Stop { binding } => {
+            Event::Stop { binding, restart } => {
                 binding.validate()?;
                 if self
                     .binding
@@ -308,6 +615,8 @@ impl Scope {
                 }
                 self.binding = Some(binding.clone());
                 self.stopped = true;
+                self.stop_sequence = sequence;
+                self.restart_id = restart.map(|restart| restart.id);
                 self.cancelled = true;
                 self.active = None;
             }
@@ -326,6 +635,26 @@ impl Scope {
                     || self.accepted.contains_key(&request.key)
                 {
                     return Err(Error::msg("Contradictory custody acceptance"));
+                }
+                match &accepted.descriptor {
+                    Some(descriptor) if capture.is_none() => {
+                        let state = self.progressive_mutation(recovering)?;
+                        descriptor.validate()?;
+                        if descriptor.size_bytes != receipt.evidence.size {
+                            return Err(failure(
+                                FailureKind::Conflict,
+                                "Staged descriptor differs from verified length",
+                            ));
+                        }
+                        state.check_size(&request.key, receipt.evidence.size)?;
+                    }
+                    None if self.progressive.is_none() => {}
+                    _ => {
+                        return Err(failure(
+                            FailureKind::Invalid,
+                            "Invalid acceptance for this custody scope",
+                        ));
+                    }
                 }
                 if let Some(capture) = capture {
                     capture.check(self.binding.as_ref(), &request.key)?;
@@ -348,16 +677,18 @@ impl Scope {
                 self.accepted
                     .insert(request.key.clone(), (**accepted).clone());
                 self.watermark = sequence;
-                match &accepted.continuation {
-                    Continuation::Keep => {}
-                    Continuation::Set(value) => self.continuation = Some(value.clone()),
-                    Continuation::Clear => self.continuation = None,
+                if let Some(state) = &mut self.progressive {
+                    accepted
+                        .continuation
+                        .apply(&mut state.position.continuation);
+                } else {
+                    accepted.continuation.apply(&mut self.continuation);
                 }
             }
             Event::Settle { grant, settlement } => {
                 self.require_recorded_grant(*grant)?;
                 settlement.outcome.validate()?;
-                if settlement.watermark != self.watermark {
+                if self.progressive.is_some() || settlement.watermark != self.watermark {
                     return Err(failure(
                         FailureKind::Conflict,
                         "Custody settlement watermark differs",
@@ -367,7 +698,97 @@ impl Scope {
                 self.continuation = None;
                 self.active = None;
             }
-            Event::Release { .. } => unreachable!(),
+            Event::ConfirmResume {
+                grant,
+                capture_basis,
+                compatibility,
+            } => {
+                self.require_recorded_grant(*grant)?;
+                self.validate_confirmation(capture_basis, compatibility)?;
+                let state = self
+                    .progressive
+                    .as_mut()
+                    .expect("validated progressive scope");
+                if state.confirmation.is_some() {
+                    return Err(failure(
+                        FailureKind::Integrity,
+                        "Duplicate confirmation decision in journal",
+                    ));
+                }
+                state.retry_compatible |= state.retry.is_some() && compatibility.compatible();
+                state.confirmation = Some(compatibility.clone());
+            }
+            Event::UpdateExpectations { grant, update } => {
+                self.require_recorded_grant(*grant)?;
+                self.progressive_mutation(recovering)?;
+                self.progressive
+                    .as_mut()
+                    .expect("validated progressive scope")
+                    .update(update, recovering)?;
+            }
+            Event::ImportDiscovery {
+                grant,
+                index,
+                observation,
+                closed,
+            } => {
+                self.require_recorded_grant(*grant)?;
+                self.progressive()?;
+                self.progressive
+                    .as_mut()
+                    .expect("validated progressive scope")
+                    .import(*index, observation.as_ref(), *closed)?;
+            }
+            Event::SeedRetry { grant, plan } => {
+                self.require_recorded_grant(*grant)?;
+                if self.intent != Some(Intent::RetryMissing) || plan.parent == self.id {
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Retry Missing requires an independent capture",
+                    ));
+                }
+                self.progressive()?;
+                self.progressive
+                    .as_mut()
+                    .expect("validated progressive scope")
+                    .seed_retry(plan)?;
+            }
+            Event::SettleAcquisition { grant, terminal } => {
+                self.require_recorded_grant(*grant)?;
+                let state = self.progressive_mutation(recovering)?;
+                state.validate_terminal(terminal, |key| {
+                    self.accepted
+                        .get(key)
+                        .map(|entry| entry.receipt.evidence.size)
+                })?;
+                let summary = match terminal.outcome {
+                    Coverage::Complete => Outcome::Complete,
+                    Coverage::Partial(_) => {
+                        Outcome::Partial("progressive acquisition deficiencies".into())
+                    }
+                    Coverage::Indeterminate(_) => {
+                        Outcome::Indeterminate("progressive acquisition uncertainty".into())
+                    }
+                };
+                let state = self
+                    .progressive
+                    .as_mut()
+                    .expect("validated progressive scope");
+                state.terminal = Some(terminal.clone());
+                state.position.continuation = None;
+                self.settlement = Some((
+                    *grant,
+                    Settlement {
+                        watermark: self.watermark,
+                        outcome: summary,
+                    },
+                ));
+                self.active = None;
+            }
+            Event::Release { .. }
+            | Event::ReleaseProgressive { .. }
+            | Event::SnapshotProgressive { .. }
+            | Event::PublishProgressiveSnapshot { .. } => unreachable!(),
         }
         Ok(())
     }
@@ -419,7 +840,7 @@ impl Scope {
             {
                 return Err(Error::msg("Custody journal record binding differs"));
             }
-            scope.apply(&record.event, sequence)?;
+            scope.apply(&record.event, sequence, true)?;
             scope.sequence = sequence;
             if sequence == acknowledged {
                 matched_head = saved_head.as_ref().is_some_and(|head| head.sha512 == hash);
@@ -431,9 +852,23 @@ impl Scope {
                 "Custody acknowledgement head is missing or contradictory",
             ));
         }
+        for (sequence, snapshot) in &scope.snapshots {
+            if let Some(published) = &snapshot.published {
+                scope.progressive_capture(Some(snapshot))?.verify(
+                    vault,
+                    id,
+                    snapshot_id(id, *sequence),
+                    published,
+                )?;
+            }
+        }
         if let Some(released) = &scope.released {
             let (binding, capture, accepted, _) = scope.captured()?;
             released.verify(vault, id, &binding, &capture, &accepted)?;
+        } else if let Some(released) = &scope.progressive_release {
+            scope
+                .progressive_capture(None)?
+                .verify(vault, id, id, released)?;
         } else {
             for accepted in scope.accepted.values() {
                 if storage.verify_prepared(accepted.prepared.id)? != accepted.prepared {
@@ -689,7 +1124,7 @@ impl Journal {
         let directory = directory(&storage.scopes, &id.to_string(), false, true)?;
         // Apply only in memory first. If either persistence barrier fails, no
         // reader or mutator may use this in-memory state ahead of recovery.
-        scope.apply(&event, sequence)?;
+        scope.apply(&event, sequence, false)?;
         let record = Record {
             format: FORMAT,
             vault: storage.profile.vault().into(),

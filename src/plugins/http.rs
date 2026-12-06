@@ -16,10 +16,12 @@ use reqwest::{Method, Url};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use super::packages::Input;
 use super::rpc::{RUNTIME_MOUNTS, record};
+use crate::records_and_archives::custody::{MAXIMUM_CAPTURE_BYTES, StagingAllocation};
 
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const TRANSFER_BUDGET: u64 = 16 * 1024 * 1024;
@@ -37,6 +39,8 @@ struct Policy {
     address: IpAddr,
     ca_pem: Option<String>,
     credential: Option<Binding>,
+    #[serde(default)]
+    maximum_transfer_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, laravel::Newtype)]
@@ -68,6 +72,7 @@ pub(super) struct Http {
     policy: Policy,
     origin: Url,
     remaining: u64,
+    progressive: bool,
     pub managed: bool,
     pub blocked_until: Option<i64>,
 }
@@ -130,6 +135,7 @@ pub(super) struct Received {
     pub headers: Vec<Value>,
     pub file: File,
     pub size: u64,
+    pub allocation: Option<Arc<StagingAllocation>>,
 }
 
 impl HttpConfig {
@@ -204,11 +210,23 @@ impl HttpConfig {
                 "Use a canonical HTTPS origin with a DNS name, or anonymous loopback HTTP",
             ));
         }
+        let remaining = match policy.maximum_transfer_bytes {
+            None => TRANSFER_BUDGET,
+            Some(limit) if input.progressive && (1..=MAXIMUM_CAPTURE_BYTES).contains(&limit) => {
+                limit
+            }
+            Some(_) => {
+                return Err(Error::msg(
+                    "HTTP transfer allowance requires a bounded v0.20 grant",
+                ));
+            }
+        };
         Ok(Some(Http {
             directory,
             policy,
             origin,
-            remaining: TRANSFER_BUDGET,
+            remaining,
+            progressive: input.progressive,
             managed: false,
             blocked_until: None,
         }))
@@ -273,7 +291,11 @@ impl Http {
         &mut self,
         request: Request,
         body: Option<Vec<u8>>,
+        allocate: Option<super::staging::Disk>,
     ) -> Result<Received, Value> {
+        if allocate.is_none() {
+            self.remaining = self.remaining.min(TRANSFER_BUDGET);
+        }
         let denied = || json!({"error":"denied"});
         let unavailable = || failure("unavailable", "HTTP transport unavailable");
         let credential = match request.credential.as_deref() {
@@ -347,7 +369,14 @@ impl Http {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .resolve(host, SocketAddr::new(self.policy.address, port))
-            .timeout(Duration::from_secs(10));
+            .timeout(Duration::from_secs(
+                if self.progressive && allocate.is_some() {
+                    1800
+                } else {
+                    10
+                },
+            ))
+            .read_timeout(Duration::from_secs(10));
         if let Some(pem) = &self.policy.ca_pem {
             let ca = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| unavailable())?;
             client = client.tls_certs_only([ca]);
@@ -394,11 +423,22 @@ impl Http {
         {
             return Err(quota());
         }
-        let file = task::spawn_blocking(tempfile::tempfile)
-            .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
-        let mut file = tokio::fs::File::from_std(file);
+        let declared = response.content_length();
+        let mut capacity = declared.unwrap_or(self.remaining.min(1024 * 1024));
+        let (file, allocation) = task::spawn_blocking(move || {
+            let allocation = allocate
+                .map(|disk| disk.allocate(capacity))
+                .transpose()?
+                .map(Arc::new);
+            let file = match &allocation {
+                Some(allocation) => allocation.tempfile()?,
+                None => tempfile::tempfile()?,
+            };
+            Ok::<_, Error>((Arc::new(file), allocation))
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| failure("body-failed", "HTTP response storage unavailable"))?;
         let mut size = 0;
         while let Some(chunk) = response
             .chunk()
@@ -406,19 +446,44 @@ impl Http {
             .map_err(|_| failure("body-failed", "Response body interrupted"))?
         {
             let count = chunk.len() as u64;
+            let remaining = self.remaining;
             if !self.charge(count) {
                 self.remaining = 0;
                 return Err(quota());
             }
-            file.write_all(&chunk).await.map_err(|_| unavailable())?;
+            let output = file.clone();
+            let disk = allocation.clone();
+            let next = size + count;
+            let grow = disk.is_some() && next > capacity;
+            if grow {
+                capacity = next.max(capacity.saturating_mul(2)).min(size + remaining);
+            }
+            task::spawn_blocking(move || {
+                if let Some(disk) = &disk
+                    && grow
+                {
+                    disk.resize(capacity)?;
+                }
+                output.write_all_at(&chunk, size)?;
+                Ok::<_, Error>(())
+            })
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| failure("body-failed", "HTTP response storage unavailable"))?;
             size += count;
         }
-        file.flush().await.map_err(|_| unavailable())?;
+        if let Some(disk) = allocation.clone() {
+            task::spawn_blocking(move || disk.resize(size))
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())?;
+        }
         Ok(Received {
             status,
             headers,
-            file: file.into_std().await,
+            file: Arc::into_inner(file).expect("response writer joined"),
             size,
+            allocation,
         })
     }
 }

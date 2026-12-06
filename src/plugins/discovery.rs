@@ -4,12 +4,14 @@ use laravel::{Error, Result};
 use serde_json::{Value, json};
 
 use super::rpc::{canonical_u64, record};
+use crate::records_and_archives::custody::progressive::{DiscoveryObservation, MAX_CHANGES};
 
 pub const MAX_DISCOVERIES: usize = 100;
 
 pub struct DiscoveryBatch {
     pub items: Vec<Value>,
     pub progress: DiscoveryProgress,
+    pub expectations: Vec<(String, DiscoveryObservation)>,
 }
 
 pub enum DiscoveryProgress {
@@ -20,8 +22,13 @@ pub enum DiscoveryProgress {
 }
 
 impl DiscoveryBatch {
-    pub fn from_wire(value: Value) -> Result<Self> {
-        let batch = record(&value, &["items", "progress"])?;
+    pub fn from_wire(value: Value, progressive: bool) -> Result<Self> {
+        let fields = if progressive {
+            &["items", "progress", "expectations"][..]
+        } else {
+            &["items", "progress"]
+        };
+        let batch = record(&value, fields)?;
         let items = batch["items"]
             .as_array()
             .ok_or_else(|| Error::msg("Expected discovery Items"))?;
@@ -76,9 +83,40 @@ impl DiscoveryBatch {
             },
             _ => return Err(Error::msg("Invalid discovery progress variant")),
         };
+        let mut expectations = Vec::new();
+        if progressive {
+            let supplied = batch["expectations"]
+                .as_array()
+                .ok_or_else(|| Error::msg("Expected discovery expectations"))?;
+            let mut count = 0;
+            for entry in supplied {
+                let fields = record(entry, &["item-id", "capture-basis", "changes"])?;
+                let changes = fields["changes"]
+                    .as_array()
+                    .ok_or_else(|| Error::msg("Expected discovery expectation changes"))?;
+                count += changes.len();
+                if changes.is_empty() || count > MAX_CHANGES {
+                    return Err(crate::integration::DiscoveryRejected(
+                        "Discovery change count is outside its bound".into(),
+                    )
+                    .into());
+                }
+                expectations.push((
+                    text(&fields["item-id"])?.into(),
+                    DiscoveryObservation {
+                        basis: text(&fields["capture-basis"])?.into(),
+                        changes: changes
+                            .iter()
+                            .map(super::progressive::expectation_change)
+                            .collect::<Result<_>>()?,
+                    },
+                ));
+            }
+        }
         Ok(Self {
             items: items.clone(),
             progress,
+            expectations,
         })
     }
 }

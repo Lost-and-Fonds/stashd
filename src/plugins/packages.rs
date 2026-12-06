@@ -15,6 +15,7 @@ use crate::json;
 
 const MANIFEST: &str = "stashd-plugin.json";
 const CONTRACT: &str = "stashd:plugin@0.19.0";
+const PROGRESSIVE_CONTRACT: &str = "stashd:plugin@0.20.0";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 static SCHEMA: LazyLock<std::result::Result<jsonschema::Validator, String>> = LazyLock::new(|| {
@@ -56,6 +57,7 @@ pub(super) struct Input {
     pub root: PathBuf,
     pub executable: PathBuf,
     pub credential_slots: BTreeMap<String, CredentialSlot>,
+    pub progressive: bool,
 }
 
 pub(crate) struct Packages(PathBuf);
@@ -122,11 +124,21 @@ impl Packages {
                 executable: executable(&root, &entry.artifact)?,
                 root,
                 credential_slots: entry.credential_slots,
+                progressive: manifest.contract == PROGRESSIVE_CONTRACT,
             }),
             _ => Err(Error::msg(
                 "This revision does not contain the selected Input component",
             )),
         }
+    }
+
+    pub(crate) fn progressive_input(
+        &self,
+        plugin: &str,
+        revision: &str,
+        component: &str,
+    ) -> Result<bool> {
+        Ok(self.input(plugin, revision, component)?.progressive)
     }
 
     fn verified(&self, revision: &str) -> Result<PathBuf> {
@@ -163,7 +175,7 @@ fn load_manifest(root: &Path) -> Result<Manifest> {
         return Err(Error::msg("Invalid plugin component manifest"));
     }
     let manifest: Manifest = serde_json::from_value(value)?;
-    if manifest.contract != CONTRACT {
+    if !matches!(manifest.contract.as_str(), CONTRACT | PROGRESSIVE_CONTRACT) {
         return Err(Error::msg("Unsupported plugin wire contract"));
     }
     for component in manifest.components.values() {

@@ -45,10 +45,49 @@ struct Delta {
 
 #[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Change {
+struct FileChange {
     file: String,
     size: u64,
     digest: String,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Change {
+    Single(FileChange),
+    Compound {
+        components: BTreeMap<String, FileChange>,
+    },
+}
+
+impl Change {
+    fn files(&self) -> impl Iterator<Item = (&str, &FileChange)> {
+        let (single, compound) = match self {
+            Self::Single(file) => (Some(("data.bin", file)), None),
+            Self::Compound { components } => (None, Some(components.iter())),
+        };
+        single.into_iter().chain(
+            compound
+                .into_iter()
+                .flatten()
+                .map(|(name, file)| (name.as_str(), file)),
+        )
+    }
+}
+
+fn custody_files(delta: &Delta) -> impl Iterator<Item = &FileChange> {
+    delta
+        .changes
+        .iter()
+        .flat_map(|(_, change)| change.files().map(|(_, file)| file))
+}
+
+type AssetPayloads = BTreeMap<String, BTreeMap<String, Payload>>;
+
+fn single_file_assets(data: BTreeMap<String, Payload>) -> AssetPayloads {
+    data.into_iter()
+        .map(|(key, payload)| (key, BTreeMap::from([("data.bin".into(), payload)])))
+        .collect()
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -214,7 +253,7 @@ impl Vault {
                 "Retention requires the exact unplanned legacy acquisition seal and unchanged Item head",
             ));
         }
-        for (_, change) in candidate.delta.changes.iter() {
+        for change in custody_files(&candidate.delta) {
             verify_custody(&directory, change)?;
         }
         let journals = self.transaction_directory()?;
@@ -281,13 +320,32 @@ impl Vault {
         data: BTreeMap<String, Payload>,
         metadata: Value,
     ) -> Result<Completion> {
+        self.publish_components(publication, id, uri, single_file_assets(data), metadata)
+    }
+
+    pub(super) fn publish_components(
+        &self,
+        publication: &Publication<'_>,
+        id: &str,
+        uri: &str,
+        data: AssetPayloads,
+        metadata: Value,
+    ) -> Result<Completion> {
         let expected = data
             .iter()
-            .map(|(key, payload)| match payload {
-                Payload::Acquired { evidence, .. } => Ok((key.clone(), evidence.clone())),
-                _ => Err(Error::msg(
-                    "Captured preservation requires exact accepted files",
-                )),
+            .map(|(key, files)| {
+                let files = files
+                    .iter()
+                    .map(|(logical, payload)| match payload {
+                        Payload::Acquired { evidence, .. } => {
+                            Ok((logical.clone(), evidence.clone()))
+                        }
+                        _ => Err(Error::msg(
+                            "Captured preservation requires exact accepted files",
+                        )),
+                    })
+                    .collect::<Result<BTreeMap<_, _>>>()?;
+                Ok((key.clone(), files))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         if !self.has_transaction(id)? {
@@ -305,8 +363,13 @@ impl Vault {
             || saved.delta.metadata != metadata
             || saved.delta.changes.iter().count() != expected.len()
             || saved.delta.changes.iter().any(|(key, change)| {
-                expected.get(key).is_none_or(|evidence| {
-                    (evidence.size, &evidence.digest) != (change.size, &change.digest)
+                expected.get(key).is_none_or(|files| {
+                    files.len() != change.files().count()
+                        || change.files().any(|(logical, file)| {
+                            files.get(logical).is_none_or(|evidence| {
+                                (evidence.size, &evidence.digest) != (file.size, &file.digest)
+                            })
+                        })
                 })
             })
         {
@@ -351,7 +414,8 @@ impl Vault {
         metadata: Value,
         pins: Vec<Pin>,
     ) -> Result<Seal> {
-        let prepared = self.stage_candidate(id, uri, sources, metadata, pins)?;
+        let prepared =
+            self.stage_candidate(id, uri, single_file_assets(sources), metadata, pins)?;
         let _publication = self.publication()?;
         self.accept_candidate(prepared)
     }
@@ -360,7 +424,7 @@ impl Vault {
         &self,
         id: String,
         uri: String,
-        sources: BTreeMap<String, Payload>,
+        sources: AssetPayloads,
         mut metadata: Value,
         pins: Vec<Pin>,
     ) -> Result<PreparedCandidate> {
@@ -381,28 +445,46 @@ impl Vault {
             .prefix(&format!("{bucket}.preparing-"))
             .tempdir_in(descriptor_path(&transactions))?;
         let mut changes = BTreeMap::new();
-        for (key, payload) in sources {
+        let mut count = 0;
+        for (key, files) in sources {
             asset_id(&uri, &key)?;
             validate_metadata_name(&key)?;
-            let Payload::Acquired { mut file, evidence } = payload else {
-                return Err(Error::msg("Expected an acquired file"));
-            };
-            let name = format!("custody-{}", changes.len());
-            let destination = staged.path().join(&name);
-            io::copy(&mut file, &mut File::create(&destination)?)?;
-            if Evidence::measure(File::open(&destination)?)? != evidence {
-                return Err(Error::msg(
-                    "Private custody copy does not match acquisition",
-                ));
+            let mut components = BTreeMap::new();
+            for (logical, payload) in files {
+                let Payload::Acquired { mut file, evidence } = payload else {
+                    return Err(Error::msg("Expected an acquired file"));
+                };
+                validate_component_path(&logical)?;
+                let name = format!("custody-{count}");
+                count += 1;
+                let destination = staged.path().join(&name);
+                io::copy(&mut file, &mut File::create(&destination)?)?;
+                if Evidence::measure(File::open(&destination)?)? != evidence {
+                    return Err(Error::msg(
+                        "Private custody copy does not match acquisition",
+                    ));
+                }
+                components.insert(
+                    logical,
+                    FileChange {
+                        file: name,
+                        size: evidence.size,
+                        digest: evidence.digest,
+                    },
+                );
             }
-            changes.insert(
-                key,
-                Change {
-                    file: name,
-                    size: evidence.size,
-                    digest: evidence.digest,
-                },
-            );
+            if components.is_empty() {
+                return Err(Error::msg("Asset requires a custody file"));
+            }
+            let change = if components.len() == 1 {
+                match components.remove("data.bin") {
+                    Some(file) => Change::Single(file),
+                    None => Change::Compound { components },
+                }
+            } else {
+                Change::Compound { components }
+            };
+            changes.insert(key, change);
         }
         let preconditions = if pins.is_empty() {
             Value::Array(Vec::new())
@@ -410,7 +492,7 @@ impl Vault {
             serde_json::json!({ "pins": pins })
         };
         let candidate = Candidate {
-            format: "stashd-transaction-1".into(),
+            format: candidate_format(changes.values()).into(),
             vault: self.identity().urn().into(),
             base: before,
             delta: Delta {
@@ -458,7 +540,7 @@ impl Vault {
                 ));
             }
             if !present(&existing, "complete.json")? {
-                for (_, change) in saved.delta.changes.iter() {
+                for change in custody_files(&saved.delta) {
                     verify_custody(&existing, change)?;
                 }
             }
@@ -584,7 +666,7 @@ impl Vault {
             return Err(Error::msg("Custody release contradicts completed evidence"));
         }
         let mut remove = Vec::new();
-        for (_, change) in candidate.delta.changes.iter() {
+        for change in custody_files(&candidate.delta) {
             validate_custody_name(&change.file)?;
             if present(directory, &change.file)? {
                 verify_custody(directory, change)?;
@@ -734,7 +816,8 @@ fn candidate_from(directory: &File, vault: &Vault, id: &str) -> Result<(Candidat
         return Err(Error::msg("Candidate seal differs from the retained bytes"));
     }
     let candidate: Candidate = decode(&bytes)?;
-    if candidate.format != "stashd-transaction-1"
+    if candidate.format
+        != candidate_format(candidate.delta.changes.iter().map(|(_, change)| change))
         || candidate.vault != vault.identity().urn()
         || candidate.delta.id != id
     {
@@ -742,7 +825,23 @@ fn candidate_from(directory: &File, vault: &Vault, id: &str) -> Result<(Candidat
             "Candidate does not match the requested transaction or Vault",
         ));
     }
+    for (_, change) in candidate.delta.changes.iter() {
+        if change.files().count() == 0 {
+            return Err(Error::msg("Asset requires a custody file"));
+        }
+        for (logical, _) in change.files() {
+            validate_component_path(logical)?;
+        }
+    }
     Ok((candidate, candidate_digest))
+}
+
+fn candidate_format<'a>(mut changes: impl Iterator<Item = &'a Change>) -> &'static str {
+    if changes.any(|change| matches!(change, Change::Compound { .. })) {
+        "stashd-transaction-2"
+    } else {
+        "stashd-transaction-1"
+    }
 }
 
 fn recover(publication: &Publication<'_>, id: &str, directory: &File) -> Result<Completion> {
@@ -788,20 +887,23 @@ fn recover(publication: &Publication<'_>, id: &str, directory: &File) -> Result<
     // one Object. Passing the intended version number is never sufficient.
     let mut seen = BTreeSet::new();
     for ((key, change), (_, step)) in candidate.delta.changes.iter().zip(plan.assets.iter()) {
-        validate_custody_name(&change.file)?;
-        if !seen.insert(&change.file) {
-            return Err(Error::msg("Custody file names must be unique"));
+        let mut custody = BTreeMap::new();
+        for (logical, file) in change.files() {
+            validate_custody_name(&file.file)?;
+            if !seen.insert(&file.file) {
+                return Err(Error::msg("Custody file names must be unique"));
+            }
+            if !completion_exists {
+                custody.insert(logical.to_owned(), verify_custody(directory, file)?);
+            }
         }
-        let custody = if completion_exists {
-            None
-        } else {
-            Some(verify_custody(directory, change)?)
-        };
         let progress = asset_progress(vault, &candidate, key, change, step, &binding)?;
         if !matches!(progress, StepProgress::Published) {
-            let custody = custody.ok_or_else(|| {
-                Error::msg("Completed transaction lost an acknowledged Asset version")
-            })?;
+            if completion_exists {
+                return Err(Error::msg(
+                    "Completed transaction lost an acknowledged Asset version",
+                ));
+            }
             pending_assets.insert(key, (step, change, custody, progress));
         }
     }
@@ -811,14 +913,14 @@ fn recover(publication: &Publication<'_>, id: &str, directory: &File) -> Result<
             "Completed transaction lost its acknowledged Item version",
         ));
     }
-    for (key, (step, change, payload, progress)) in pending_assets {
+    for (key, (step, change, payloads, progress)) in pending_assets {
         if let StepProgress::Detached(digest) = progress {
             publication.acknowledge_detached(&step.object_id, step.version, &digest)?;
         } else {
             publication.publish_asset(
                 candidate.delta.uri.clone(),
                 key.clone(),
-                BTreeMap::from([("data.bin".into(), payload)]),
+                payloads,
                 Some(binding.clone()),
             )?;
         }
@@ -888,11 +990,15 @@ fn create_plan(
     let mut assets = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for (key, change) in candidate.delta.changes.iter() {
-        if !seen.insert(&change.file) {
-            return Err(Error::msg("Custody file names must be unique"));
+        for (_, file) in change.files() {
+            if !seen.insert(&file.file) {
+                return Err(Error::msg("Custody file names must be unique"));
+            }
         }
         assets.insert(key.clone(), Step::plan(vault, asset_id(uri, key)?, id)?);
-        verify_custody(directory, change)?;
+        for (_, file) in change.files() {
+            verify_custody(directory, file)?;
+        }
     }
     let assets = Named::new(assets);
     let (metadata, pins) = outcome(vault, candidate, &item.object_id, &assets)?;
@@ -1033,7 +1139,7 @@ fn named_metadata(value: &Value) -> Result<Map<String, Value>> {
     }
 }
 
-fn verify_custody(directory: &File, change: &Change) -> Result<Payload> {
+fn verify_custody(directory: &File, change: &FileChange) -> Result<Payload> {
     validate_custody_name(&change.file)?;
     let mut file = open_regular(directory, &change.file)?;
     let evidence = Evidence::measure(&mut file)?;
@@ -1042,6 +1148,15 @@ fn verify_custody(directory: &File, change: &Change) -> Result<Payload> {
     }
     file.rewind()?;
     Ok(Payload::Acquired { file, evidence })
+}
+
+fn validate_component_path(path: &str) -> Result<()> {
+    // Progressive callers encode components as flat logical files, so there
+    // is no collision with the Asset record or a file/directory prefix.
+    if !super::ocfl::safe_path(path) || path.contains('/') {
+        return Err(Error::msg("Invalid logical component path"));
+    }
+    Ok(())
 }
 
 fn validate_custody_name(name: &str) -> Result<()> {
@@ -1126,11 +1241,13 @@ fn verify_asset_record(
     if asset.transaction.as_ref() != Some(binding)
         || asset.item_uri != candidate.delta.uri
         || asset.asset_key != key
-        || asset.files.len() != 1
-        || !asset
-            .files
-            .get("data.bin")
-            .is_some_and(|file| file.size == change.size && file.digest == change.digest)
+        || asset.files.len() != change.files().count()
+        || change.files().any(|(logical, expected)| {
+            asset
+                .files
+                .get(logical)
+                .is_none_or(|file| file.size != expected.size || file.digest != expected.digest)
+        })
     {
         return Err(Error::msg(
             "Planned Asset lacks the exact accepted custody and transaction binding",

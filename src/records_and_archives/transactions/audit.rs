@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::{
     Candidate, Completion, MAX_JOURNAL, Plan, Release, StepProgress, TransactionBinding, Vault,
-    asset_progress, bucket, candidate_from, confined_open, decode, evidence, item_id,
-    item_progress, present, read_small, validate_plan, verify_custody,
+    asset_progress, bucket, candidate_from, confined_open, custody_files, decode, evidence,
+    item_id, item_progress, present, read_small, validate_plan, verify_custody,
 };
 use crate::records_and_archives::Pin;
 
@@ -123,7 +123,7 @@ impl Vault {
         }
         let mut copies = 0;
         let mut names = HashSet::new();
-        for (_, change) in candidate.delta.changes.iter() {
+        for change in custody_files(&candidate.delta) {
             super::validate_custody_name(&change.file)?;
             if !names.insert(&change.file) {
                 return Err(Error::msg("Duplicate sealed custody file identity"));

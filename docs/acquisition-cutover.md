@@ -172,10 +172,8 @@ bytes, archived versions and pins, and SQL receipts. They reproduce both
 legacy SQL rollbacks with the old binary and check containment and fresh
 custody with the replacements.
 
-## Before v0.20 runtime integration
+## Plugin API v0.20
 
-The external adapter retains the released v0.19 contract. v0.20 runtime
-integration still needs expectation and source-generation binding,
-Resume and continuation validation, and grant-bound writer and acceptance
-callbacks with independent reconciliation. The bundled v0.19 lifecycle
-result is not a substitute for those component checkpoints.
+The progressive adapter uses the same authority and publication machinery.
+See [v0.20 acquisition](acquisition-v020.md) for its contract coverage,
+compatibility gates and independent process verification.

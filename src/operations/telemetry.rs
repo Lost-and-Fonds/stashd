@@ -120,6 +120,16 @@ pub enum AcquisitionPhase {
     ExternalPreparation,
 }
 
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AcquisitionProgress {
+    BytesReceived,
+    BytesVerified,
+    ComponentsAccepted,
+    ComponentsPublished,
+    ItemsPreserved,
+}
+
 impl AcquisitionPhase {
     pub(super) fn workload(self) -> Workload {
         match self {
@@ -137,6 +147,7 @@ pub struct LiveSnapshot {
     /// Most recent completed measurement of each activity; absent until observed.
     pub activities: BTreeMap<Activity, Timing>,
     pub acquisition_bytes: BTreeMap<AcquisitionPhase, u64>,
+    pub(crate) acquisition_progress: BTreeMap<AcquisitionProgress, u64>,
     pub capacity: Option<CapacityStatus>,
 }
 
@@ -156,6 +167,7 @@ struct State {
     workloads: BTreeMap<Workload, WorkloadTotals>,
     activities: BTreeMap<Activity, Timing>,
     acquisition_bytes: BTreeMap<AcquisitionPhase, u64>,
+    acquisition_progress: BTreeMap<AcquisitionProgress, u64>,
     history: VecDeque<Arc<ResourceSample>>,
     last_sample_at: Option<Instant>,
     capacity: Option<CapacityStatus>,
@@ -174,6 +186,7 @@ impl State {
             workloads: self.workloads.clone(),
             activities: self.activities.clone(),
             acquisition_bytes: self.acquisition_bytes.clone(),
+            acquisition_progress: self.acquisition_progress.clone(),
             capacity: self.capacity.clone(),
         }
     }
@@ -223,6 +236,15 @@ pub(crate) fn acquisition_bytes(phase: AcquisitionPhase, bytes: u64) {
         let mut state = local();
         let count = state.acquisition_bytes.entry(phase).or_default();
         *count = count.saturating_add(bytes);
+    }
+}
+
+pub(crate) fn acquisition_progress(progress: AcquisitionProgress, increase: u64) {
+    if increase != 0 {
+        let mut state = local();
+        let total = state.acquisition_progress.entry(progress).or_default();
+        *total = total.saturating_add(increase);
+        tracing::debug!(?progress, increase, "Progressive acquisition progress");
     }
 }
 /// Publish a local observation after sampling. The exporter and reader do not drive sampling.

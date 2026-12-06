@@ -1,6 +1,8 @@
 mod capture;
 mod journal;
 mod legacy;
+pub(crate) mod progressive;
+mod progressive_publication;
 mod storage;
 
 use std::fmt;
@@ -18,13 +20,16 @@ use serde_json::{Value, json};
 use tokio::task::{self, JoinSet};
 use uuid::Uuid;
 
-use crate::operations::telemetry::{self, Activity, Disposition};
+use crate::operations::telemetry::{self, AcquisitionProgress, Activity, Disposition};
 
 use super::{Evidence, Vault, publication_boundary};
 pub(super) use capture::LINK as CAPTURE_LINK;
 pub(crate) use capture::{Capture, Published};
 use journal::{Event, Journal};
 pub(crate) use legacy::{legacy_binding, pack_legacy};
+use progressive::{Compatibility, Entry, Page, Stamp, Terminal, Update};
+pub(crate) use progressive_publication::progressive_asset_id;
+pub(crate) use storage::StagingAllocation;
 use storage::{RECORD_LIMIT, Storage};
 
 const MAXIMUM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -58,6 +63,10 @@ pub(crate) enum FailureKind {
     Cancelled,
     Settled,
     Conflict,
+    LimitExceeded,
+    NotDeclared,
+    ResumeRequired,
+    SourceIncompatible,
     Integrity,
     Uncertain,
     Unavailable,
@@ -109,7 +118,7 @@ pub(crate) struct Grant {
     incarnation: IncarnationId,
     token: Uuid,
     pub epoch: u64,
-    maximum_bytes: u64,
+    pub maximum_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -121,23 +130,26 @@ pub(crate) struct Component {
 
 impl Component {
     fn validate(&self) -> Result<()> {
-        for key in [&self.asset, &self.component] {
-            if key.len() > 255
-                || key.split('/').any(|part| {
-                    matches!(part, "" | "." | "..")
-                        || !part
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-                })
-            {
-                return Err(failure(
-                    FailureKind::Invalid,
-                    "Invalid custody component key",
-                ));
-            }
-        }
-        Ok(())
+        semantic_key(&self.asset)?;
+        semantic_key(&self.component)
     }
+}
+
+fn semantic_key(key: &str) -> Result<()> {
+    if key.len() > 255
+        || key.split('/').any(|part| {
+            matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
+    {
+        return Err(failure(
+            FailureKind::Invalid,
+            "Invalid custody semantic key",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -189,6 +201,14 @@ impl Continuation {
         }
         Ok(())
     }
+
+    fn apply(&self, value: &mut Option<String>) {
+        match self {
+            Self::Keep => {}
+            Self::Set(next) => *value = Some(next.clone()),
+            Self::Clear => *value = None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -211,9 +231,9 @@ impl Outcome {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Receipt {
-    id: ReceiptId,
-    key: Component,
-    evidence: Evidence,
+    pub id: ReceiptId,
+    pub key: Component,
+    pub evidence: Evidence,
     pub sequence: u64,
 }
 
@@ -223,6 +243,8 @@ struct Accepted {
     receipt: Receipt,
     prepared: Prepared,
     continuation: Continuation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    descriptor: Option<progressive::Descriptor>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -247,6 +269,24 @@ pub(crate) struct ScopeFacts {
     continuation: Option<String>,
     pub settlement: Option<Settlement>,
     pub captured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressive_position: Option<progressive::Position>,
+    #[serde(default)]
+    pub discovery_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressive_terminal: Option<Terminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequence: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Restart {
+    pub id: Uuid,
+    pub prior: Option<Uuid>,
+    pub stopped_at: u64,
 }
 
 fn text(value: &str, maximum: usize) -> Result<()> {
@@ -277,6 +317,10 @@ pub(crate) enum Request {
         expected_epoch: u64,
         lease_ms: u64,
         maximum_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progressive: Option<progressive::Intent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Renew {
         scope: ScopeId,
@@ -294,12 +338,72 @@ pub(crate) enum Request {
     Stop {
         scope: ScopeId,
         binding: Binding,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<Restart>,
     },
     Accept {
         scope: ScopeId,
         grant: Grant,
         prepared: PreparationId,
         continuation: Continuation,
+    },
+    Checkpoint {
+        scope: ScopeId,
+        grant: Grant,
+        prepared: PreparationId,
+        continuation: Continuation,
+        descriptor: progressive::Descriptor,
+    },
+    AcquisitionState {
+        scope: ScopeId,
+        grant: Grant,
+        stamp: Option<Stamp>,
+        offset: usize,
+    },
+    CheckComponent {
+        scope: ScopeId,
+        grant: Grant,
+        key: Component,
+    },
+    CheckGrant {
+        scope: ScopeId,
+        grant: Grant,
+        mutation: bool,
+    },
+    Stage {
+        scope: ScopeId,
+        grant: Grant,
+    },
+    ConfirmResume {
+        scope: ScopeId,
+        grant: Grant,
+        capture_basis: String,
+        compatibility: Compatibility,
+    },
+    UpdateExpectations {
+        scope: ScopeId,
+        grant: Grant,
+        update: Update,
+    },
+    ImportDiscovery {
+        scope: ScopeId,
+        grant: Grant,
+        index: usize,
+        observation: Option<progressive::DiscoveryObservation>,
+        closed: bool,
+    },
+    SeedRetry {
+        scope: ScopeId,
+        grant: Grant,
+        parent: ScopeId,
+    },
+    CheckRetry {
+        scope: ScopeId,
+    },
+    SettleAcquisition {
+        scope: ScopeId,
+        grant: Grant,
+        terminal: Terminal,
     },
     Adopt {
         scope: ScopeId,
@@ -330,7 +434,11 @@ impl Request {
     fn data(&self) -> bool {
         matches!(
             self,
-            Self::Accept { .. } | Self::Adopt { .. } | Self::Publish { .. } | Self::Collect
+            Self::Accept { .. }
+                | Self::Checkpoint { .. }
+                | Self::Adopt { .. }
+                | Self::Publish { .. }
+                | Self::Collect
         )
     }
 }
@@ -364,7 +472,17 @@ impl Service {
             continuation,
         } = request
         {
-            return self.accept(scope, grant, prepared, continuation, None);
+            return self.accept(scope, grant, prepared, continuation, None, None);
+        }
+        if let Request::Checkpoint {
+            scope,
+            grant,
+            prepared,
+            continuation,
+            descriptor,
+        } = request
+        {
+            return self.accept(scope, grant, prepared, continuation, None, Some(descriptor));
         }
         if let Request::Adopt {
             scope,
@@ -374,7 +492,14 @@ impl Service {
         } = request
         {
             capture.validate()?;
-            return self.accept(scope, grant, prepared, Continuation::Keep, Some(capture));
+            return self.accept(
+                scope,
+                grant,
+                prepared,
+                Continuation::Keep,
+                Some(capture),
+                None,
+            );
         }
         if let Request::Publish { scope } = request {
             return self.publish(scope).map(|result| json!(result));
@@ -406,10 +531,14 @@ impl Service {
                 )
             }
             Request::Prepare { preparation } => {
+                let current = journal.scope(preparation.scope)?;
+                current.require_live(incarnation, preparation.grant)?;
                 preparation.validate()?;
-                journal
-                    .scope(preparation.scope)?
-                    .require_live(incarnation, preparation.grant)?;
+                if current.progressive.is_some() {
+                    current
+                        .require_progressive_mutation()?
+                        .component(&preparation.key)?;
+                }
                 json!(self.storage.limits)
             }
             Request::Activate {
@@ -419,6 +548,8 @@ impl Service {
                 expected_epoch,
                 lease_ms,
                 maximum_bytes,
+                progressive,
+                restart,
             } => {
                 binding.validate()?;
                 deadline(lease_ms)?;
@@ -429,13 +560,15 @@ impl Service {
                     ));
                 }
                 let current = journal.open_scope(&self.storage, scope)?;
-                current.require_open()?;
+                current.check_activation(progressive, restart)?;
                 if let Some(grant) = current.live(incarnation) {
                     if grant.attempt == attempt
                         && grant.epoch.checked_sub(1) == Some(expected_epoch)
                         && grant.maximum_bytes == maximum_bytes
                         && current.initial_lease_ms == lease_ms
                         && current.binding.as_ref() == Some(&binding)
+                        && current.intent == progressive
+                        && current.restart_id == restart.map(|restart| restart.id)
                     {
                         return Ok(json!(grant));
                     }
@@ -467,6 +600,8 @@ impl Service {
                         binding,
                         grant,
                         lease_ms,
+                        progressive,
+                        restart,
                     },
                 )?;
                 json!(grant)
@@ -511,7 +646,11 @@ impl Service {
                 }
                 Value::Null
             }
-            Request::Stop { scope, binding } => {
+            Request::Stop {
+                scope,
+                binding,
+                restart,
+            } => {
                 binding.validate()?;
                 let current = journal.open_scope(&self.storage, scope)?;
                 if current
@@ -524,8 +663,9 @@ impl Service {
                         "Custody cancellation binding differs",
                     ));
                 }
-                if !current.stopped && current.settlement.is_none() {
-                    journal.commit(&self.storage, scope, Event::Stop { binding })?;
+                let advances = current.check_restart(restart)?;
+                if (!current.stopped || advances) && current.settlement.is_none() {
+                    journal.commit(&self.storage, scope, Event::Stop { binding, restart })?;
                 }
                 json!(journal.scope(scope)?.inspect(incarnation))
             }
@@ -537,6 +677,12 @@ impl Service {
             } => {
                 outcome.validate()?;
                 let current = journal.scope(scope)?;
+                if current.progressive.is_some() {
+                    return Err(failure(
+                        FailureKind::Invalid,
+                        "Progressive scope requires a typed terminal result",
+                    ));
+                }
                 let settlement = Settlement { watermark, outcome };
                 if let Some((recorded_grant, recorded)) = &current.settlement {
                     if *recorded_grant == grant && *recorded == settlement {
@@ -558,8 +704,198 @@ impl Service {
                 )?;
                 json!(settlement)
             }
+            Request::AcquisitionState {
+                scope,
+                grant,
+                stamp,
+                offset,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                let state = current.progressive()?;
+                let position = &state.position;
+                let version = Stamp {
+                    revision: position.revision,
+                    watermark: current.watermark,
+                };
+                if stamp.is_some_and(|stamp| stamp != version) || (stamp.is_none() && offset != 0) {
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Acquisition snapshot changed",
+                    ));
+                }
+                let entry = state.entry(offset, &current.accepted);
+                json!(Page {
+                    stamp: version,
+                    position: position.clone(),
+                    entry
+                })
+            }
+            Request::CheckComponent { scope, grant, key } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                let state = current.require_progressive_mutation()?;
+                key.validate()?;
+                json!(Entry::Component {
+                    expectation: state.component(&key)?.clone(),
+                    receipt: current
+                        .accepted
+                        .get(&key)
+                        .map(|saved| saved.receipt.clone()),
+                })
+            }
+            Request::CheckGrant {
+                scope,
+                grant,
+                mutation,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                if mutation {
+                    current.require_progressive_mutation()?;
+                }
+                Value::Null
+            }
+            Request::Stage { scope, grant } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                current.progressive()?;
+                json!(self.storage.limits)
+            }
+            Request::ConfirmResume {
+                scope,
+                grant,
+                capture_basis,
+                compatibility,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                current.validate_confirmation(&capture_basis, &compatibility)?;
+                let compatible = compatibility.compatible();
+                if current.progressive()?.confirmation.is_none() {
+                    journal.commit(
+                        &self.storage,
+                        scope,
+                        Event::ConfirmResume {
+                            grant,
+                            capture_basis,
+                            compatibility,
+                        },
+                    )?;
+                }
+                if !compatible {
+                    return Err(failure(
+                        FailureKind::SourceIncompatible,
+                        "Source compatibility was refused",
+                    ));
+                }
+                Value::Null
+            }
+            Request::UpdateExpectations {
+                scope,
+                grant,
+                update,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                if let Some(position) = current.require_progressive_mutation()?.replay(&update)? {
+                    return Ok(json!(position));
+                }
+                journal.commit(
+                    &self.storage,
+                    scope,
+                    Event::UpdateExpectations { grant, update },
+                )?;
+                json!(journal.scope(scope)?.progressive()?.position)
+            }
+            Request::ImportDiscovery {
+                scope,
+                grant,
+                index,
+                observation,
+                closed,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                if current
+                    .progressive()?
+                    .check_import(index, observation.as_ref(), closed)?
+                {
+                    journal.commit(
+                        &self.storage,
+                        scope,
+                        Event::ImportDiscovery {
+                            grant,
+                            index,
+                            observation,
+                            closed,
+                        },
+                    )?;
+                }
+                Value::Null
+            }
+            Request::SeedRetry {
+                scope,
+                grant,
+                parent,
+            } => {
+                let current = journal.scope(scope)?;
+                current.require_live(incarnation, grant)?;
+                if let Some(retry) = &current.progressive()?.retry {
+                    if retry.parent != parent {
+                        return Err(failure(
+                            FailureKind::Conflict,
+                            "Retry Missing belongs to a different capture",
+                        ));
+                    }
+                    return Ok(Value::Null);
+                }
+                let original = journal.scope(parent)?;
+                if current.binding != original.binding {
+                    return Err(failure(
+                        FailureKind::Conflict,
+                        "Retry Missing source or producer differs",
+                    ));
+                }
+                let plan = original.retry_plan(parent)?;
+                journal.commit(&self.storage, scope, Event::SeedRetry { grant, plan })?;
+                Value::Null
+            }
+            Request::CheckRetry { scope } => {
+                journal.scope(scope)?.retry_plan(scope)?;
+                Value::Null
+            }
+            Request::SettleAcquisition {
+                scope,
+                grant,
+                terminal,
+            } => {
+                let current = journal.scope(scope)?;
+                if let Some(saved) = &current.progressive()?.terminal {
+                    if saved == &terminal
+                        && current
+                            .settlement
+                            .as_ref()
+                            .is_some_and(|(owner, _)| *owner == grant)
+                    {
+                        return Ok(json!(saved));
+                    }
+                    return Err(failure(FailureKind::Settled, "Acquisition has settled"));
+                }
+                current.require_live(incarnation, grant)?;
+                journal.commit(
+                    &self.storage,
+                    scope,
+                    Event::SettleAcquisition {
+                        grant,
+                        terminal: terminal.clone(),
+                    },
+                )?;
+                json!(terminal)
+            }
             Request::Status
             | Request::Accept { .. }
+            | Request::Checkpoint { .. }
             | Request::Adopt { .. }
             | Request::Publish { .. }
             | Request::Collect => unreachable!(),
@@ -574,6 +910,7 @@ impl Service {
         id: PreparationId,
         continuation: Continuation,
         capture: Option<Capture>,
+        descriptor: Option<progressive::Descriptor>,
     ) -> Result<Value> {
         continuation.validate()?;
         let binding = {
@@ -586,6 +923,27 @@ impl Service {
                 return Ok(json!(saved));
             }
             current.require_live(journal.incarnation, grant)?;
+            if descriptor.is_some() {
+                current.require_progressive_mutation()?;
+                if let Some(saved) = current
+                    .accepted
+                    .values()
+                    .find(|entry| entry.prepared.id == id)
+                {
+                    if saved.prepared.request.grant == grant
+                        && saved.continuation == continuation
+                        && saved.descriptor == descriptor
+                    {
+                        return Ok(json!(saved.receipt));
+                    }
+                    return Err(failure(FailureKind::Conflict, "Checkpoint replay differs"));
+                }
+            } else if current.progressive.is_some() {
+                return Err(failure(
+                    FailureKind::Invalid,
+                    "Progressive scope requires a staged checkpoint",
+                ));
+            }
             current.binding.clone()
         };
         let _keep_prepared = self.storage.read_preparations()?;
@@ -603,6 +961,13 @@ impl Service {
             .storage
             .verify_payload(&directory, &prepared)
             .map_err(|error| failure(FailureKind::Integrity, error.to_string()))?;
+        let progressive = descriptor.is_some();
+        if progressive {
+            telemetry::acquisition_progress(
+                AcquisitionProgress::BytesVerified,
+                prepared.evidence.size,
+            );
+        }
         if let Some(capture) = &capture {
             capture.check(binding.as_ref(), &prepared.request.key)?;
             capture.verify_payload(&mut file, scope, binding.as_ref().expect("checked binding"))?;
@@ -652,10 +1017,14 @@ impl Service {
                     receipt: receipt.clone(),
                     prepared,
                     continuation,
+                    descriptor,
                 }),
             },
         )?;
         drop(journal);
+        if progressive {
+            telemetry::acquisition_progress(AcquisitionProgress::ComponentsAccepted, 1);
+        }
         publication_boundary("custody-before-reply");
         Ok(json!(receipt))
     }
@@ -672,6 +1041,9 @@ impl Service {
         // Neither byte verification nor OCFL I/O holds the custody decision mutex.
         let _payloads = self.storage.read_preparations()?;
         let publication = self.vault.durable_publication()?;
+        if self.journal()?.scope(scope)?.progressive.is_some() {
+            return self.publish_progressive(&publication, scope);
+        }
         let (binding, capture, accepted, released) = {
             let journal = self.journal()?;
             journal.require_healthy()?;
@@ -714,6 +1086,155 @@ impl Service {
         self.storage.release_payload(&accepted.prepared)?;
         publication_boundary("custody-after-release");
         Ok(result)
+    }
+
+    fn publish_progressive(
+        &self,
+        publication: &super::ocfl::Publication<'_>,
+        scope: ScopeId,
+    ) -> Result<Published> {
+        let interrupted = self.publish_interrupted(publication, scope)?;
+        let (snapshot, released, prior_watermark) = {
+            let journal = self.journal()?;
+            journal.require_healthy()?;
+            let current = journal.scope(scope)?;
+            if current.progressive()?.terminal.is_none() {
+                return interrupted.ok_or_else(|| {
+                    failure(FailureKind::Conflict, "No interrupted capture to publish")
+                });
+            }
+            (
+                current.progressive_capture(None)?,
+                current.progressive_release.clone(),
+                current
+                    .snapshots
+                    .last_key_value()
+                    .map_or(0, |(_, snapshot)| snapshot.watermark),
+            )
+        };
+        let released = if let Some(released) = released {
+            snapshot.verify(&self.vault, scope, scope, &released)?;
+            released
+        } else {
+            let published = snapshot.publish(publication, &self.storage, scope, scope)?;
+            snapshot.verify(&self.vault, scope, scope, &published)?;
+            #[cfg(feature = "custody-fault-injection")]
+            if std::env::var("STASHD_CUSTODY_FAIL").as_deref() == Ok("archive-sync-before-release")
+            {
+                return Err(failure(
+                    FailureKind::Unavailable,
+                    "Injected archive sync failure before custody release",
+                ));
+            }
+            publication.sync()?;
+            publication_boundary("custody-before-release-authorization");
+            let mut journal = self.journal()?;
+            journal.require_healthy()?;
+            journal.commit(
+                &self.storage,
+                scope,
+                Event::ReleaseProgressive {
+                    published: Box::new(published.clone()),
+                },
+            )?;
+            drop(journal);
+            telemetry::acquisition_progress(
+                AcquisitionProgress::ComponentsPublished,
+                snapshot
+                    .accepted
+                    .values()
+                    .filter(|entry| entry.receipt.sequence > prior_watermark)
+                    .count() as u64,
+            );
+            if published.status == capture::Status::Preserved {
+                telemetry::acquisition_progress(AcquisitionProgress::ItemsPreserved, 1);
+            }
+            publication_boundary("custody-release-authorized");
+            published
+        };
+        self.vault
+            .release_captured(publication, &scope.to_string())?;
+        for entry in snapshot.accepted.values() {
+            self.storage.release_payload(&entry.prepared)?;
+        }
+        publication_boundary("custody-after-release");
+        Ok(released)
+    }
+
+    fn publish_interrupted(
+        &self,
+        publication: &super::ocfl::Publication<'_>,
+        scope: ScopeId,
+    ) -> Result<Option<Published>> {
+        let (sequence, capture, saved, prior_watermark) = {
+            let mut journal = self.journal()?;
+            journal.require_healthy()?;
+            let current = journal.scope(scope)?;
+            let latest = current.snapshots.last_key_value();
+            let pending = latest.is_some_and(|(_, snapshot)| snapshot.published.is_none());
+            let settled = current.progressive()?.terminal.is_some();
+            if !pending
+                && !settled
+                && latest.is_none_or(|(_, snapshot)| snapshot.watermark < current.watermark)
+            {
+                if current.live(journal.incarnation).is_some() {
+                    return Err(failure(
+                        FailureKind::Busy,
+                        "Acquisition still has a live grant",
+                    ));
+                }
+                let watermark = current.watermark;
+                journal.commit(
+                    &self.storage,
+                    scope,
+                    Event::SnapshotProgressive { watermark },
+                )?;
+            }
+            let current = journal.scope(scope)?;
+            let mut snapshots = current.snapshots.iter().rev();
+            let Some((&sequence, snapshot)) = snapshots.next() else {
+                return Ok(None);
+            };
+            let prior_watermark = snapshots.next().map_or(0, |(_, prior)| prior.watermark);
+            (
+                sequence,
+                current.progressive_capture(Some(snapshot))?,
+                snapshot.published.clone(),
+                prior_watermark,
+            )
+        };
+        let transaction = progressive_publication::snapshot_id(scope, sequence);
+        let published = if let Some(saved) = saved {
+            capture.verify(&self.vault, scope, transaction, &saved)?;
+            saved
+        } else {
+            let result = capture.publish(publication, &self.storage, scope, transaction)?;
+            capture.verify(&self.vault, scope, transaction, &result)?;
+            publication.sync()?;
+            let mut journal = self.journal()?;
+            journal.require_healthy()?;
+            journal.commit(
+                &self.storage,
+                scope,
+                Event::PublishProgressiveSnapshot {
+                    snapshot: sequence,
+                    published: Box::new(result.clone()),
+                },
+            )?;
+            drop(journal);
+            telemetry::acquisition_progress(
+                AcquisitionProgress::ComponentsPublished,
+                capture
+                    .accepted
+                    .values()
+                    .filter(|entry| entry.receipt.sequence > prior_watermark)
+                    .count() as u64,
+            );
+            result
+        };
+        self.vault
+            .release_captured(publication, &transaction.to_string())?;
+        Ok(Some(published))
     }
 }
 
@@ -826,7 +1347,9 @@ impl Client {
             Request::Activate { .. } => Activity::CustodyActivate,
             Request::Renew { .. } => Activity::CustodyRenew,
             Request::Prepare { .. } => Activity::CustodyPrepareDecision,
-            Request::Accept { .. } | Request::Adopt { .. } => Activity::CustodyAccept,
+            Request::Accept { .. } | Request::Adopt { .. } | Request::Checkpoint { .. } => {
+                Activity::CustodyAccept
+            }
             Request::Publish { .. } => Activity::CustodyPublish,
             _ => Activity::CustodyControl,
         };
@@ -874,6 +1397,19 @@ impl Client {
             || self.storage.prepare_file(request, file, None, limits),
             classify_decision,
         )
+    }
+
+    pub(crate) fn staging(
+        &self,
+        scope: ScopeId,
+        grant: Grant,
+        bytes: u64,
+    ) -> Result<StagingAllocation> {
+        if bytes > grant.maximum_bytes {
+            return Err(failure(FailureKind::Capacity, "Staging exceeds grant"));
+        }
+        let limits = self.call(Request::Stage { scope, grant })?;
+        self.storage.staging(bytes, limits)
     }
 }
 

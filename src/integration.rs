@@ -8,11 +8,14 @@ pub use acquisition::{
     ACQUISITION, EXTERNAL_ACQUISITION, acquire, acquire_external, acquisition_status, acquisitions,
     admit_acquisition,
 };
-pub(crate) use acquisition::{custody_backed, custody_failure_kind, reconcile_acquisition};
+pub(crate) use acquisition::{
+    custody_backed, custody_failure_kind, reconcile_acquisition, resume_stopped, retry_missing,
+};
 pub use broadcast::{
     BROADCAST, admit_broadcast, broadcast_status, build, create_broadcast, select_stash,
 };
 pub(crate) use broadcast::{BroadcastId, SelectionId};
+pub(crate) use external::DiscoveryImport;
 pub use external::{EXTERNAL_DISCOVERY, configure_external, discover_external};
 
 use std::path::{Path, PathBuf};
@@ -31,6 +34,7 @@ use crate::event_management::{
 };
 use crate::operations::models::{Assignment, AssignmentId, Demand, Document, JobType};
 use crate::operations::{self, Attempt, Outcome, Priority, WorkKey};
+use crate::records_and_archives::custody::progressive::DiscoveryObservation;
 
 use models::{
     CatalogueSource, Component, DiscoveryItem, DiscoveryRun, Input, InputId, RunId, SourceId,
@@ -384,6 +388,8 @@ pub async fn discover(attempt: &Attempt) -> Result<Outcome<Value>> {
                 continuation: &continuation,
                 coverage: cover.as_deref(),
                 refresh: None,
+                expectations: &[],
+                progressive: false,
             },
         )
         .await?;
@@ -415,7 +421,20 @@ struct Batch<'a> {
     continuation: &'a Option<String>,
     coverage: Option<&'a RawValue>,
     refresh: Option<&'a Option<external::EncodedToken>>,
+    expectations: &'a [(String, DiscoveryObservation)],
+    progressive: bool,
 }
+
+#[derive(Debug)]
+pub(crate) struct DiscoveryRejected(pub String);
+
+impl std::fmt::Display for DiscoveryRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DiscoveryRejected {}
 
 struct Observation {
     source: SourceId,
@@ -440,6 +459,8 @@ async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
         continuation,
         coverage,
         refresh,
+        expectations,
+        progressive,
     } = update;
     #[derive(Deserialize)]
     struct Coverage {
@@ -476,6 +497,10 @@ async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
                     DiscoveryItem::observation,
                     pg::json_text(Some(item.wire.get())),
                 )
+                .expression(
+                    DiscoveryItem::first_observation,
+                    pg::json_text(progressive.then_some(item.wire.get())),
+                )
         });
         if let Some(batch) = Insert::batch(rows)? {
             batch
@@ -494,6 +519,9 @@ async fn save_batch(attempt: &Attempt, update: Batch<'_>) -> Result<()> {
                 .on(tx)?
                 .insert()
                 .await?;
+        }
+        if !expectations.is_empty() {
+            external::save_expectations(tx, run, expectations).await?;
         }
         if let Some(refresh) = refresh {
             external::save_refresh(tx, input, refresh).await?;

@@ -10,9 +10,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::operations::{self, Attempt, Outcome, Priority, WorkKey};
-use crate::plugins::{Packages, invoke_acquire};
+use crate::plugins::{Packages, ProgressiveSession, invoke_acquire, invoke_progressive};
+use crate::records_and_archives::custody::progressive::{Intent, Page, Terminal};
 use crate::records_and_archives::custody::{
-    Binding, Capture, Component as AssetComponent, legacy_binding, pack_legacy,
+    Binding, Capture, Component as AssetComponent, Request, Restart, ScopeId, legacy_binding,
+    pack_legacy,
 };
 use crate::records_and_archives::{Vault, publication_boundary};
 
@@ -34,6 +36,10 @@ struct Acquisition {
     source: SourceId,
     transaction: TransactionId,
     vault: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart: Option<Restart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_of: Option<ScopeId>,
 }
 
 pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> Result<Value> {
@@ -48,7 +54,11 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
         let mut admitted = 0;
         for row in rows {
             let transaction = row.transaction_id.unwrap_or_else(|| TransactionId(Uuid::new_v4()));
-            let job = Acquisition { run, source: row.source_id, transaction, vault: vault.clone() };
+            let job = if let Some(saved) = row.previous_input {
+                serde_json::from_str(saved.0.get())?
+            } else {
+                Acquisition { run, source: row.source_id, transaction, vault: vault.clone(), restart: None, retry_of: None }
+            };
             let key = WorkKey::new(format!("{}/{}", job.run, row.item_uri))?;
             let assignment = operations::admit(tx, kind, &key, &job, priority).await?;
             persistence::save(tx, &job, Uuid::parse_str(&assignment)?.into()).await?;
@@ -76,7 +86,13 @@ pub async fn acquire(attempt: &Attempt, vault: PathBuf) -> Result<Value> {
         return authority::published_json(authority.publish().await?);
     }
     let grant = authority
-        .start(attempt, binding, facts.map_or(0, |facts| facts.epoch))
+        .start(
+            attempt,
+            binding,
+            facts.map_or(0, |facts| facts.epoch),
+            None,
+            None,
+        )
         .await?;
     let result = async {
         let root_path = filesystem::root_path(PathBuf::from(&source.root), false)?;
@@ -164,8 +180,13 @@ pub(crate) async fn reconcile_acquisition(
         (job, binding, historical)
     } else if let Some(job) = persistence::for_assignment(assignment, EXTERNAL_ACQUISITION).await? {
         let source = external_source(&job, assignment).await?;
-        let binding = legacy_binding(source.uri.clone(), &source.provenance)?;
-        let historical = historical_external(root.clone(), &job, &source).await?;
+        let (binding, historical) = match source.progressive_binding()? {
+            Some(binding) => (binding, None),
+            None => (
+                legacy_binding(source.uri.clone(), &source.provenance)?,
+                historical_external(root.clone(), &job, &source).await?,
+            ),
+        };
         (job, binding, historical)
     } else {
         return Ok(false);
@@ -179,13 +200,13 @@ pub(crate) async fn reconcile_acquisition(
     }
     let authority = authority::Authority::open(&root, &job).await?;
     let facts = if operations::custody_stop_requested(assignment).await? {
-        Some(authority.stop(binding.clone()).await?)
+        Some(authority.stop(binding.clone(), job.restart).await?)
     } else {
         authority.inspect().await?
     };
     authority::check_binding(facts.as_ref(), &binding)?;
     if let Some(facts) = facts {
-        if facts.captured {
+        if facts.captured || facts.progressive_terminal.is_some() {
             operations::reconcile_publication(assignment, &authority.publish().await?).await?;
         } else if facts.stopped {
             operations::record_custody_stop(assignment).await?;
@@ -201,6 +222,9 @@ pub async fn acquire_external(
 ) -> Result<Outcome<Value>> {
     let job: Acquisition = serde_json::from_str(attempt.input())?;
     let source = external_source(&job, attempt.assignment()).await?;
+    if let Some(binding) = source.progressive_binding()? {
+        return acquire_progressive(attempt, &job, root, store, source, binding).await;
+    }
     if let Some(result) = historical_external(root.clone(), &job, &source).await? {
         return Ok(Outcome::Succeeded(result));
     }
@@ -214,7 +238,13 @@ pub async fn acquire_external(
         )?));
     }
     let grant = authority
-        .start(attempt, binding, facts.map_or(0, |facts| facts.epoch))
+        .start(
+            attempt,
+            binding,
+            facts.map_or(0, |facts| facts.epoch),
+            None,
+            None,
+        )
         .await?;
     let result = async {
         let discovered = source.discovered;
@@ -286,6 +316,235 @@ struct ExternalSource {
     discovered: external::Job,
     item: Value,
     provenance: Value,
+}
+
+impl ExternalSource {
+    fn progressive_binding(&self) -> Result<Option<Binding>> {
+        let discovered = &self.discovered;
+        let Some(namespace) = &discovered.producer_namespace else {
+            return Ok(None);
+        };
+        let producer = serde_json::to_vec(&(&discovered.plugin, &discovered.component, namespace))?;
+        let selection = serde_json::to_vec(&(
+            discovered.input,
+            &discovered.resolved,
+            &self.provenance["source_id"],
+            &self.provenance["observation_sha256"],
+        ))?;
+        Ok(Some(Binding {
+            item: self.uri.clone(),
+            producer: format!("external/v0.20/{:x}", Sha256::digest(producer)),
+            source: format!("{:x}", Sha256::digest(selection)),
+        }))
+    }
+}
+
+async fn acquire_progressive(
+    attempt: &Attempt,
+    job: &Acquisition,
+    root: PathBuf,
+    store: impl FnOnce() -> Result<PathBuf>,
+    source: ExternalSource,
+    binding: Binding,
+) -> Result<Outcome<Value>> {
+    use crate::operations::telemetry::{self, Activity, Disposition};
+
+    let authority = authority::Authority::open(&root, job).await?;
+    let facts = authority.inspect().await?;
+    authority::check_binding(facts.as_ref(), &binding)?;
+    if facts
+        .as_ref()
+        .is_some_and(|facts| facts.progressive_terminal.is_some())
+    {
+        return Ok(Outcome::Succeeded(authority::published_json(
+            authority.publish().await?,
+        )?));
+    }
+    let epoch = facts.as_ref().map_or(0, |facts| facts.epoch);
+    let discovery_closed = facts.as_ref().is_some_and(|facts| facts.discovery_closed);
+    let position = facts
+        .and_then(|facts| facts.progressive_position)
+        .unwrap_or_default();
+    let intent = if position.capture_basis.is_some() {
+        Intent::Resume
+    } else if job.retry_of.is_some() {
+        Intent::RetryMissing
+    } else {
+        Intent::New
+    };
+    let packages = Packages::open(&store()?)?;
+    let discovered = source.discovered;
+    let grant = authority
+        .start(attempt, binding.clone(), epoch, Some(intent), job.restart)
+        .await?;
+    publication_boundary("acquisition-progressive-grant-active");
+    let result = async {
+        let mut discovery = super::DiscoveryImport {
+            run: job.run,
+            source: job.source.clone(),
+            imported: 0,
+            closed: job.retry_of.is_some() || discovery_closed,
+            basis: position.capture_basis,
+        };
+        if let Some(parent) = job.retry_of {
+            authority
+                .request::<()>(Request::SeedRetry {
+                    scope: authority.scope,
+                    grant,
+                    parent,
+                })
+                .await?;
+        }
+        discovery
+            .sync(&authority.client, authority.scope, grant)
+            .await?;
+        let launch: Page = authority
+            .request(Request::AcquisitionState {
+                scope: authority.scope,
+                grant,
+                stamp: None,
+                offset: 0,
+            })
+            .await?;
+        let request = ProgressiveSession::launch(intent, &launch.position)?;
+        let session = ProgressiveSession::open(
+            authority.client.clone(),
+            authority.scope,
+            grant,
+            binding,
+            discovery,
+        )
+        .await?;
+        let invocation = invoke_progressive(
+            packages,
+            (discovered.plugin, discovered.revision, discovered.component),
+            source.item,
+            request,
+            session,
+            authority.maintain_grant(grant),
+        );
+        let reply = telemetry::measure(
+            Activity::ExternalAcquire,
+            invocation,
+            |result| match result {
+                Ok(reply) if reply["result"].get("ok").is_some() => Disposition::Accepted,
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::plugins::ProviderWait>()
+                        .is_some() =>
+                {
+                    Disposition::ProviderWait
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::plugins::CapacityBusy>()
+                        .is_some() =>
+                {
+                    Disposition::Busy
+                }
+                _ => Disposition::Failed,
+            },
+        )
+        .await;
+        let reply = match reply {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::UnexpectedEof) =>
+            {
+                authority.revoke(grant).await;
+                return Ok(Outcome::Retryable(
+                    "External acquisition process closed its RPC channel".into(),
+                ));
+            }
+            result => result?,
+        };
+        if let Some(failure) = external::invocation_failure(&reply, "acquisition") {
+            authority.revoke(grant).await;
+            return Ok(failure);
+        }
+        let terminal = ProgressiveSession::terminal(&reply["result"]["ok"])?;
+        authority
+            .request::<Terminal>(Request::SettleAcquisition {
+                scope: authority.scope,
+                grant,
+                terminal,
+            })
+            .await?;
+        publication_boundary("acquisition-progressive-settled");
+        Ok(Outcome::Succeeded(authority::published_json(
+            authority.publish().await?,
+        )?))
+    }
+    .await;
+    if let Err(error) = &result {
+        authority.revoke_on_failure(grant, error).await;
+    }
+    result
+}
+
+pub(crate) async fn resume_stopped(
+    prior: operations::AssignmentId,
+    root: PathBuf,
+) -> Result<Value> {
+    if let Some(assignment) = persistence::successor(prior).await? {
+        return Ok(json!({"assignment_id":assignment}));
+    }
+    let mut job = persistence::for_assignment(prior, EXTERNAL_ACQUISITION)
+        .await?
+        .ok_or_else(|| Error::msg("Unknown external acquisition Assignment"))?;
+    let source = external_source(&job, prior).await?;
+    let binding = source
+        .progressive_binding()?
+        .ok_or_else(|| Error::msg("Explicit Resume requires Plugin API v0.20"))?;
+    let authority = authority::Authority::open(&root, &job).await?;
+    let facts = authority.inspect().await?;
+    authority::check_binding(facts.as_ref(), &binding)?;
+    let facts = facts
+        .filter(|facts| {
+            facts.progressive_terminal.is_none()
+                && facts
+                    .progressive_position
+                    .as_ref()
+                    .is_some_and(|position| position.capture_basis.is_some())
+        })
+        .ok_or_else(|| Error::msg("Scope is settled or lacks a saved capture basis"))?;
+    let stopped_at = facts
+        .stop_sequence
+        .ok_or_else(|| Error::msg("Custody scope was not stopped"))?;
+    job.restart = Some(Restart {
+        id: Uuid::new_v4(),
+        prior: facts.restart_id,
+        stopped_at,
+    });
+    let assignment = persistence::follow_up(prior, &job, &source.uri, true).await?;
+    Ok(json!({"assignment_id":assignment}))
+}
+
+pub(crate) async fn retry_missing(prior: operations::AssignmentId, root: PathBuf) -> Result<Value> {
+    if let Some(assignment) = persistence::successor(prior).await? {
+        return Ok(json!({"assignment_id":assignment}));
+    }
+    let mut job = persistence::for_assignment(prior, EXTERNAL_ACQUISITION)
+        .await?
+        .ok_or_else(|| Error::msg("Unknown external acquisition Assignment"))?;
+    let source = external_source(&job, prior).await?;
+    let binding = source
+        .progressive_binding()?
+        .ok_or_else(|| Error::msg("Retry Missing requires Plugin API v0.20"))?;
+    let authority = authority::Authority::open(&root, &job).await?;
+    let facts = authority.inspect().await?;
+    authority::check_binding(facts.as_ref(), &binding)?;
+    authority
+        .request::<()>(Request::CheckRetry {
+            scope: authority.scope,
+        })
+        .await?;
+    job.retry_of = Some(authority.scope);
+    job.restart = None;
+    job.transaction = TransactionId(Uuid::new_v4());
+    let assignment = persistence::follow_up(prior, &job, &source.uri, false).await?;
+    Ok(json!({"assignment_id":assignment}))
 }
 
 async fn external_source(

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Stdio;
@@ -18,8 +19,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
 use super::capacity::{Admission, CapacityConfig};
+use super::helper::Helpers;
 use super::http::{Http, HttpConfig};
-use super::packages::{Input, Packages};
+use super::packages::Packages;
+use super::progressive::Session as Progressive;
 use super::staging::{Adopted, Response, Staging};
 use crate::json as strict_json;
 use crate::operations::telemetry::{self, Activity, Disposition};
@@ -66,6 +69,7 @@ enum Services<'a, C> {
     None,
     Discovery(C),
     Staging(&'a mut Staging),
+    Progressive(Box<Progressive>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,6 +170,38 @@ pub(crate) async fn invoke_discovery(
     .await
 }
 
+pub(crate) async fn invoke_progressive(
+    packages: Packages,
+    pin: (String, String, String),
+    item: Value,
+    request: Value,
+    session: Progressive,
+    stop: impl Future<Output = Result<()>> + Send,
+) -> Result<Value> {
+    invoke(
+        packages,
+        pin,
+        InputMethod::Acquire,
+        json!({"item":item,"options":{"options":[],"credentials":[]},"request":request}),
+        progressive_invocation_limit(),
+        Services::<()>::Progressive(Box::new(session)),
+        stop,
+    )
+    .await
+}
+
+fn progressive_invocation_limit() -> Duration {
+    #[cfg(feature = "custody-fault-injection")]
+    if let Some(seconds) = std::env::var("STASHD_TEST_PROGRESSIVE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (1..=4500).contains(seconds))
+    {
+        return Duration::from_secs(seconds);
+    }
+    Duration::from_secs(1800)
+}
+
 async fn invoke(
     packages: Packages,
     (plugin, revision, component): (String, String, String),
@@ -175,8 +211,14 @@ async fn invoke(
     services: Services<'_, impl CommitDiscovery + Send>,
     stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<Value> {
-    if deadline.is_zero() || deadline > Duration::from_secs(60) {
-        return Err(Error::msg("Plugin timeout must be in (0, 60] seconds"));
+    let maximum = match &services {
+        Services::Progressive(_) => progressive_invocation_limit(),
+        _ => Duration::from_secs(60),
+    };
+    if deadline.is_zero() || deadline > maximum {
+        return Err(Error::msg(
+            "Plugin timeout is outside the supported interval",
+        ));
     }
     let selected = revision.clone();
     let selected_plugin = plugin.clone();
@@ -192,6 +234,18 @@ async fn invoke(
         Ok::<_, Error>((input, http))
     })
     .await??;
+    let progressive = input.progressive;
+    if method == InputMethod::Acquire
+        && progressive != matches!(&services, Services::Progressive(_))
+    {
+        return Err(Error::msg(
+            "Acquisition adapter does not match the pinned plugin contract",
+        ));
+    }
+    if method == InputMethod::Discover && progressive {
+        params["request"]["maximum-expectation-changes-per-batch"] =
+            json!(crate::records_and_archives::custody::progressive::MAX_CHANGES);
+    }
     if let Some(http) = &mut http {
         http.managed = matches!(method, InputMethod::Discover | InputMethod::Acquire);
         if http.managed
@@ -207,7 +261,12 @@ async fn invoke(
     }
     let mut admission = telemetry::measure(
         Activity::PluginAdmission,
-        async { task::spawn_blocking(move || capacity.reserve(&plugin)).await? },
+        async {
+            task::spawn_blocking(move || {
+                capacity.reserve(&plugin, progressive && method == InputMethod::Discover)
+            })
+            .await?
+        },
         |result| match result {
             Ok(Some(_)) => Disposition::Accepted,
             Ok(None) => Disposition::NotConfigured,
@@ -231,7 +290,22 @@ async fn invoke(
         // The Operations worker drains its claimed Attempt at shutdown.
         None
     };
-    let (mut child, info, ready) = sandbox(input, admission.as_ref())?;
+    let root = input.root;
+    let exe = Path::new("/plugin").join(input.executable);
+    let mut helpers = Helpers::new(
+        root.clone(),
+        admission
+            .as_ref()
+            .map(|admission| admission.placement.try_clone())
+            .transpose()?,
+    );
+    let (mut child, info, ready) = sandbox(
+        &root,
+        &exe,
+        &[],
+        admission.as_ref().map(|a| &a.placement),
+        None,
+    )?;
     crate::operations::capacity::external_started();
     // The launcher is already a member of the reserved group by the time
     // spawn returns. Other processes can now count its physical reservation.
@@ -239,20 +313,22 @@ async fn invoke(
         .take()
         .map(|Admission { plugin_lock, .. }| plugin_lock);
     let launcher = child.id().ok_or_else(|| Error::from(TeardownFailed))?;
-    let namespace =
-        match tokio::time::timeout(NAMESPACE_TIMEOUT, namespace_pidfd(info, launcher)).await {
-            Ok(Ok(namespace)) => namespace,
-            _ => {
-                stop_launcher(&mut child).await?;
-                return Err(TeardownFailed.into());
-            }
-        };
+    let bootstrap =
+        async { tokio::time::timeout(NAMESPACE_TIMEOUT, namespace_pidfd(info, launcher)).await? };
+    let namespace = match bootstrap.await {
+        Ok(namespace) => namespace,
+        Err(error) => {
+            tracing::warn!(%error, "Could not bind the plugin namespace pidfd");
+            stop_launcher(&mut child).await?;
+            return Err(TeardownFailed.into());
+        }
+    };
     // Bubblewrap will not start the untrusted executable until this gate
     // closes, by which time the trusted namespace PID is bound to a pidfd.
     drop(ready);
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut())) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut(), &mut helpers)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = async {
@@ -267,16 +343,14 @@ async fn invoke(
     telemetry::measure(
         Activity::PluginTeardown,
         async {
+            let drained = helpers.close().await;
             stop_namespace(&namespace, &mut child).await?;
-            if let Some(group) = plugin_lock
-                && task::spawn_blocking(move || super::capacity::populated(&group))
+            if let Some(group) = plugin_lock {
+                task::spawn_blocking(move || wait_for_empty_cgroup(&group))
                     .await
-                    .map_err(|_| TeardownFailed)?
-                    .map_err(|_| TeardownFailed)?
-            {
-                return Err(TeardownFailed.into());
+                    .map_err(|_| TeardownFailed)??;
             }
-            Ok(())
+            drained
         },
         |result| {
             if result.is_ok() {
@@ -298,7 +372,39 @@ async fn invoke(
     Ok(json!({ "revision": revision, "invocation": invocation, "result": result }))
 }
 
-async fn namespace_pidfd(info: tokio::net::UnixStream, launcher: u32) -> Result<AsyncFd<OwnedFd>> {
+fn wait_for_empty_cgroup(group: &std::fs::File) -> Result<()> {
+    let deadline = std::time::Instant::now() + NAMESPACE_TIMEOUT;
+    if !super::capacity::populated(group).map_err(|error| {
+        tracing::warn!(%error, "Could not confirm plugin cgroup drain");
+        TeardownFailed
+    })? {
+        return Ok(());
+    }
+    // Namespace/launcher exit and cgroup accounting need not become visible
+    // in the same kernel observation. Keep the group lock until both agree.
+    tracing::debug!("Waiting for plugin cgroup to drain after namespace exit");
+    loop {
+        match super::capacity::populated(group) {
+            Ok(false) => return Ok(()),
+            Ok(true) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(true) => {
+                tracing::warn!("Plugin cgroup remained populated after namespace exit");
+                return Err(TeardownFailed.into());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not confirm plugin cgroup drain");
+                return Err(TeardownFailed.into());
+            }
+        }
+    }
+}
+
+pub(super) async fn namespace_pidfd(
+    info: tokio::net::UnixStream,
+    launcher: u32,
+) -> Result<AsyncFd<OwnedFd>> {
     #[derive(Deserialize)]
     struct Namespace {
         #[serde(rename = "child-pid")]
@@ -331,7 +437,7 @@ async fn namespace_pidfd(info: tokio::net::UnixStream, launcher: u32) -> Result<
     )
 }
 
-async fn stop_launcher(child: &mut Child) -> Result<()> {
+pub(super) async fn stop_launcher(child: &mut Child) -> Result<()> {
     if child.try_wait().map_err(|_| TeardownFailed)?.is_none() {
         child.start_kill().map_err(|_| TeardownFailed)?;
         tokio::time::timeout(NAMESPACE_TIMEOUT, child.wait())
@@ -342,29 +448,47 @@ async fn stop_launcher(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Result<()> {
+pub(super) async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Child) -> Result<()> {
     match pidfd_send_signal(namespace.get_ref(), Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-        Err(_) => return Err(TeardownFailed.into()),
+        Err(error) => {
+            tracing::warn!(%error, "Could not signal plugin namespace through pidfd");
+            return Err(TeardownFailed.into());
+        }
     }
     // The namespace init cannot exit until Linux has killed and reaped the
     // namespace descendants. A launcher exit alone is not this proof.
     drop(
         tokio::time::timeout(NAMESPACE_TIMEOUT, namespace.readable())
             .await
-            .map_err(|_| TeardownFailed)?
-            .map_err(|_| TeardownFailed)?,
+            .map_err(|_| {
+                tracing::warn!("Plugin namespace pidfd did not report exit before its deadline");
+                TeardownFailed
+            })?
+            .map_err(|error| {
+                tracing::warn!(%error, "Could not observe plugin namespace pidfd");
+                TeardownFailed
+            })?,
     );
     tokio::time::timeout(NAMESPACE_TIMEOUT, child.wait())
         .await
-        .map_err(|_| TeardownFailed)?
-        .map_err(|_| TeardownFailed)?;
+        .map_err(|_| {
+            tracing::warn!("Plugin launcher did not exit before its deadline");
+            TeardownFailed
+        })?
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not reap plugin launcher");
+            TeardownFailed
+        })?;
     Ok(())
 }
 
-fn sandbox(
-    input: Input,
-    admission: Option<&Admission>,
+pub(super) fn sandbox(
+    root: &Path,
+    executable: &Path,
+    arguments: &[String],
+    placement: Option<&File>,
+    helper_status: Option<BorrowedFd<'_>>,
 ) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
     let (reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
@@ -373,7 +497,12 @@ fn sandbox(
     let (gated, ready) = UnixStream::pair()?;
     let gate_fd = gated.as_raw_fd();
     let parent = std::process::id() as i32;
-    let placement = admission.map(|admission| admission.placement.as_raw_fd());
+    let placement = placement.map(AsRawFd::as_raw_fd);
+    let supervisor = helper_status
+        .map(|_| File::open("/proc/self/exe"))
+        .transpose()?;
+    let supervisor_fd = supervisor.as_ref().map(AsRawFd::as_raw_fd);
+    let helper_fd = helper_status.map(|fd| fd.as_raw_fd());
     let mut command = Command::new("/usr/bin/prlimit");
     command
         .args([
@@ -400,7 +529,11 @@ fn sandbox(
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if helper_status.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true);
     for path in RUNTIME_MOUNTS {
         if Path::new(path).is_dir() {
@@ -417,7 +550,7 @@ fn sandbox(
             "/tmp",
             "--ro-bind",
         ])
-        .arg(input.root)
+        .arg(root)
         .args([
             "/plugin",
             "--chdir",
@@ -431,11 +564,20 @@ fn sandbox(
             "--setenv",
             "PHP_INI_SCAN_DIR",
             "",
-            "--",
-        ])
-        .arg(Path::new("/plugin").join(input.executable));
+        ]);
+    if let (Some(supervisor_fd), Some(helper_fd)) = (supervisor_fd, helper_fd) {
+        use crate::helper_supervisor::{ENTRY, PATH};
+        command
+            .arg("--ro-bind-fd")
+            .arg(supervisor_fd.to_string())
+            .args([PATH, "--", PATH, ENTRY])
+            .arg(helper_fd.to_string());
+    } else {
+        command.arg("--");
+    }
+    command.arg(executable).args(arguments);
     // SAFETY: only Linux syscalls and errno handling run after fork. Keep
-    // the stdlib error pipe until exec and pass only the two launcher FDs.
+    // the stdlib error pipe until exec; explicitly pass only sandbox FDs.
     unsafe {
         command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
@@ -458,9 +600,12 @@ fn sandbox(
             {
                 return Err(io::Error::last_os_error());
             }
-            // Only the trusted launcher receives these channels and closes
-            // them before running the component.
-            for fd in [info_fd, gate_fd] {
+            // Bubblewrap consumes the launch FDs and passes the status FD to the
+            // trusted helper supervisor; it is closed before the tool execs.
+            for fd in [Some(info_fd), Some(gate_fd), supervisor_fd, helper_fd]
+                .into_iter()
+                .flatten()
+            {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
@@ -516,6 +661,7 @@ async fn exchange(
     invocation: &str,
     mut services: Services<'_, impl CommitDiscovery + Send>,
     mut http: Option<&mut Http>,
+    helpers: &mut Helpers,
 ) -> Result<Value> {
     let mut send = child
         .stdin
@@ -588,10 +734,20 @@ async fn exchange(
                 params,
             } => {
                 validate_invocation(protocol, &peer, invocation)?;
+                // These sequential calls can stream gigabytes. Their IDs only
+                // correlate the current reply; resource handles carry authority.
+                let streaming = matches!(&services, Services::Progressive(_))
+                    && matches!(
+                        capability.as_str(),
+                        "stashd:plugin/io-host.staged-writer.write"
+                            | "stashd:plugin/io-host.byte-stream.read"
+                            | "stashd:plugin/io-host.helper-process.next-event"
+                    );
                 if id.is_empty()
                     || id == request_id
-                    || callbacks.len() >= 16_384
-                    || !callbacks.insert(<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
+                    || !streaming
+                        && (callbacks.len() >= 16_384
+                            || !callbacks.insert(<[u8; 32]>::from(Sha256::digest(id.as_bytes()))))
                 {
                     return Err(Error::msg("Unexpected or excessive RPC capability call"));
                 }
@@ -644,16 +800,59 @@ async fn exchange(
                         let bytes_limit = (limit as usize).saturating_sub(boundary) / 4;
                         let staging = match &mut services {
                             Services::Staging(staging) => staging,
+                            Services::Progressive(session) => {
+                                if Helpers::handles(capability, &params) {
+                                    let overhead = serde_json::to_vec(&callback(
+                                        &id,
+                                        invocation,
+                                        Value::Null,
+                                    ))?
+                                    .len()
+                                        - 4;
+                                    let value = helpers
+                                        .call(
+                                            session,
+                                            capability,
+                                            params,
+                                            (limit as usize).saturating_sub(overhead),
+                                        )
+                                        .await?;
+                                    write_frame(&mut send, limit, callback(&id, invocation, value))
+                                        .await?;
+                                    continue;
+                                }
+                                if Progressive::handles(capability, &params) {
+                                    let overhead = serde_json::to_vec(&callback(
+                                        &id,
+                                        invocation,
+                                        Value::Null,
+                                    ))?
+                                    .len()
+                                        - 4;
+                                    let value = session
+                                        .call(
+                                            capability,
+                                            params,
+                                            (limit as usize).saturating_sub(overhead),
+                                        )
+                                        .await?;
+                                    write_frame(&mut send, limit, callback(&id, invocation, value))
+                                        .await?;
+                                    continue;
+                                }
+                                if matches!(
+                                    capability,
+                                    "stashd:plugin/io-host.staged-writer.write"
+                                        | "stashd:plugin/io-host.staged-writer.finish"
+                                ) {
+                                    session.require_live().await?;
+                                }
+                                &mut session.staging
+                            }
                             _ => &mut io,
                         };
                         let result = staging
-                            .call(
-                                capability,
-                                params,
-                                bytes_limit,
-                                http.as_deref_mut(),
-                                method == InputMethod::Acquire,
-                            )
+                            .call(capability, params, bytes_limit, http.as_deref_mut())
                             .await?;
                         match result {
                             Response::Json(value) => {

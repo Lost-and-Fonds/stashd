@@ -943,6 +943,36 @@ async fn reconcile_acquisition(assignment: Uuid, config: Section<ArchiveConfig>)
     Ok(())
 }
 
+/// Resume a stopped v0.20 acquisition under a new Assignment.
+#[command("input:resume-acquisition")]
+async fn resume_acquisition(
+    assignment: Uuid,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::resume_stopped(assignment.into(), config.root()?)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Capture only the declared component gaps of a verified partial acquisition.
+#[command("input:retry-missing")]
+async fn retry_missing(
+    assignment: Uuid,
+    config: Section<ArchiveConfig>,
+    console: &mut Console,
+) -> Result<()> {
+    console.line(
+        crate::integration::retry_missing(assignment.into(), config.root()?)
+            .await?
+            .to_string(),
+    );
+    Ok(())
+}
+
 /// Retain an exact unplanned legacy seal after quiescing all acquisition writers.
 #[command("vault:retain-legacy-acquisition")]
 async fn retain_legacy_acquisition(
@@ -983,6 +1013,7 @@ async fn create_external_input(
     revision: String,
     component: String,
     reference: String,
+    #[arg(long)] producer_namespace: Option<String>,
     config: Section<PluginConfig>,
     console: &mut Console,
 ) -> Result<()> {
@@ -992,6 +1023,7 @@ async fn create_external_input(
         revision,
         component,
         reference,
+        producer_namespace,
     )
     .await?;
     console.line(input.to_string());
