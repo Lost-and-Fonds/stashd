@@ -6,14 +6,15 @@ import json
 from pathlib import Path
 import signal
 import tempfile
+import time
 import traceback
+from uuid import uuid4
 
 from acceptance import await_state, cli, database, reply, run as command
 from custody_acceptance import reap, stopped
 from discovery_acceptance import pages
 from filesystem_custody_cutover import decisions
 from fixtures import acquisition_trace_vectors as trace
-from fixtures import helper_vectors
 from fixtures.acquisition_wire_lifecycle import CASES as LIFECYCLE_CASES
 from fixtures.acquisition_wire_vectors import CASES as WIRE_CASES
 from fixtures.helper_ownership_vectors import CASES as OWNERSHIP_CASES
@@ -116,6 +117,8 @@ def trace_result(vault, scope, status, case, expected, prior):
                 assert "Scope is open" in error or "Terminal expectation revision differs" in error, status
             elif last_op == "settle" and last_response == "source-incompatible":
                 assert "Source compatibility was refused" in error, status
+            elif last_op == "declare" and last_response == "protocol-failure":
+                assert "Invalid custody semantic key" in error, status
             else:
                 assert error == "External acquisition returned failed", status
         if prior:
@@ -130,7 +133,38 @@ def trace_result(vault, scope, status, case, expected, prior):
     check_publication(vault, status["demands"][0]["result"], expected)
 
 
+def namespace_lookup(vault, scope, facts, name, namespace, expected):
+    assert expected == "denied"
+    accepted, = [event["accepted"]["receipt"] for event in decisions(vault, scope) if event["kind"] == "accept"]
+    key = accepted["key"]
+    assert key["component"] == name
+    binding = {**facts["binding"], "producer": namespace}
+
+    # The RPC peer cannot name a scope. Prove the boundary with a real grant
+    # for the very same Item and source under another producer namespace.
+    other = str(uuid4())
+    grant = vault.submit("activate", **{**vault.activation(other), "binding": binding}, progressive="new")
+    vault.submit("acquisition-state", scope=scope, grant=grant, stamp=None, offset=0,
+                 error="Stale", kind="stale-authority")
+    vault.submit("check-component", scope=scope, grant=grant, key=key,
+                 error="Stale", kind="stale-authority")
+    assert vault.submit("acquisition-state", scope=other, grant=grant, stamp=None, offset=0)["entry"] is None
+    vault.submit("revoke", scope=other, grant=grant)
+    assert vault.submit("check-component", scope=scope, grant=facts["live_grant"], key=key)["receipt"] == accepted
+
+
 def run_attempt(vault, sql, assignment, case, deployment):
+    foreign = [(args, expected) for op, args, expected in case["steps"] if op == "lookup" and len(args) == 2]
+    if foreign:
+        (args, expected), = foreign
+        scope = scope_for(sql, assignment)
+        with vault.process("operations:work", pause="acquisition-before-checkpoint-reply") as worker:
+            stopped(worker)
+            namespace_lookup(vault, scope, vault.submit("inspect", scope=scope), *args, expected)
+            worker.send_signal(signal.SIGCONT)
+            stdout, stderr = worker.communicate(timeout=15)
+            assert worker.returncode == 0, (stdout, stderr)
+        return
     pause = trace.fault(case)
     if not pause:
         reply(vault.env, "operations:work")
@@ -215,7 +249,13 @@ def execute(vault, revision, sql, family, argument, vector, acquisition, helper,
             finally:
                 limit.write_text(prior_limit)
     else:
-        if family == "helper" and argument == "staged_stdout":
+        if family == "helper" and argument == "slow_consumer":
+            delay = vector["consumer_delay_seconds"]
+            before = time.monotonic()
+            command(str(vault.binary), "operations:work",
+                    env={**env, "STASHD_TEST_PROGRESSIVE_TIMEOUT_SECS": str(delay + 300)}, timeout=delay + 420)
+            assert time.monotonic() - before >= delay
+        elif family == "helper" and argument == "staged_stdout":
             command(str(vault.binary), "operations:work", env=env, timeout=180)
         else:
             reply(env, "operations:work")
@@ -250,6 +290,9 @@ def execute(vault, revision, sql, family, argument, vector, acquisition, helper,
                 expected = {"page-1": expected}
         elif argument == "staged_stdout":
             length = helper["staged_stdout"]["activity_counts"][-1]
+            expected = {"content": (digest_zeroes(length), length)}
+        elif argument == "slow_consumer":
+            length = vector["child_output_bytes"]
             expected = {"content": (digest_zeroes(length), length)}
         check_publication(vault, status["demands"][0]["result"], expected, legacy=legacy)
         if family == "helper" and argument == "child-crash-retains-output":
@@ -319,8 +362,6 @@ def label(family, argument):
 
 def run(api, patterns, binary, vault_parent, deployment):
     raw, acquisition, helper = fixtures(api)
-    helper_unsupported = helper_vectors.UNSUPPORTED
-
     cases = [("trace", str(i), case, trace.unsupported(case)) for i, case in enumerate(acquisition["traces"])]
     cases += [("wire", name, indices, None) for name, indices in WIRE_CASES.items()]
     cases += [("lifecycle", name, indices, None) for name, indices in LIFECYCLE_CASES.items()]
@@ -329,10 +370,11 @@ def run(api, patterns, binary, vault_parent, deployment):
               for i, sample in enumerate(acquisition["wire"]) if i not in mapped]
     cases += [("legacy", mode, None, None)
               for mode in (*LEGACY_HOST, "modern-success", "modern-rejects-legacy")]
-    cases += [("helper", case["name"], case, helper_unsupported.get(case["name"]) or helper_unsupported.get("event_order"))
+    cases += [("helper", case["name"], case, None)
               for case in helper["event_order"]]
-    cases += [("helper", group, helper[group], helper_unsupported.get(group))
+    cases += [("helper", group, helper[group], None)
               for group in helper if group not in {"contract", "event_order"}]
+    cases.append(("helper", "exit-kind-with-writer", None, None))
     cases += [("ownership", name, None, None) for name in OWNERSHIP_CASES]
     labels = [label(family, argument) for family, argument, _, _ in cases]
     assert len(labels) == len(set(labels)), "Duplicate canonical vector labels"

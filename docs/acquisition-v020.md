@@ -1,11 +1,10 @@
 # Plugin API v0.20 acquisition in Rust Core
 
-PR #12 at [`cf5fa5a`](https://github.com/Lost-and-Fonds/stashd-core-rust/pull/12/files)
+[PR #12](https://github.com/Lost-and-Fonds/stashd-core-rust/pull/12)
 implements a v0.20 Input host profile. It includes overlapping Discovery,
 explicit Resume after an Operations stop, gap-only Retry Missing, and
-contained helper transfer into a staged writer. The draft PR description
-predates those changes. The matrix distinguishes this Input profile from the
-full protocol surface a Rust SDK must implement.
+contained helper transfer into a staged writer. The matrix distinguishes
+this Input profile from the full protocol surface a Rust SDK must implement.
 
 ## Baseline and contract
 
@@ -73,7 +72,8 @@ mutation. Publication verifies the exact prior Item and Asset evidence before
 carrying forward applicable components.
 
 The Core service can set `STASHD_PLUGIN_HELPERS` to a comma-separated list of
-approved `/usr/bin` executable names. The helper runs in its own sandbox
+approved `/usr/bin` executable names. Helpers require Bubblewrap 0.10 or later
+for `--ro-bind-fd`. The helper runs in its own sandbox
 namespace inside the invocation's configured cgroup. A transferred writer is
 unavailable to the plugin until returned on normal exit with the same resource
 ID. The worker drains stdio independently of polls and bounds diagnostic
@@ -113,7 +113,7 @@ grants after the public process is cut.
 | Canonical Input source, credentialless `can-resolve`, one `resolve`, retained cross-Input provenance | `src/integration/external.rs`, `src/plugins/rpc.rs`, `src/plugins/discovery.rs` | Public probe and resolution fixtures; malformed callback tests | Implementation: externally configured Input is explicitly selected and supplied with a reference; no generic route from a discovered `source` to another Input with provenance. |
 | Bounded Discovery batch delivery; atomic Items, progress, terminal coverage and refresh state | `src/plugins/discovery.rs`, `src/integration.rs`, `src/integration/external.rs` | `tests/external_discovery_acceptance.py`; v0.20 overlap fixture loses a batch acknowledgement | Verification: dedicated v0.20 coverage for all terminal and invalid batch shapes is incomplete. |
 | Discovery expectation observations, ordered import, overlap and seal gate | `save_expectations` and `DiscoveryImport::sync` in `src/integration/external.rs`; Vault gates new Asset and scope seals while the contribution is open | `overlap` in `tests/progressive_acquisition_acceptance.py`: first checkpoint, standalone Asset-seal refusal, late component import and checkpoint, invalid target, and exact publication before Input-wide terminal coverage | Verification: concurrent incompatible claims and basis selection alternatives lack a dedicated witness. |
-| Canonical Item, namespace, source selection and semantic keys | `ExternalSource::progressive_binding` in `src/integration/acquisition.rs`; Vault custody and publication | `tests/progressive_custody_acceptance.py`: wrong namespace/source and component claims refused | Limit: exact pinned registrations; no automatic remapping across incompatible package or source changes. |
+| Canonical Item, namespace, source selection and semantic keys | `ExternalSource::progressive_binding` in `src/integration/acquisition.rs`; Vault custody and publication | Pinned namespace trace: foreign grant denied by Vault, malformed semantic key rejected by RPC; direct custody suite also refuses wrong producer and source bindings | Limit: exact pinned registrations; no automatic remapping across incompatible package or source changes. |
 | Progressive declarations, size revisions, atomic updates, exact replay and continuation | `src/plugins/progressive.rs`, `src/records_and_archives/custody/{progressive,journal}.rs` | Direct custody fault suite and public notebook: failed update is atomic, exact replay leaves later progress intact | Verification: not every acquisition vector is driven through public RPC. |
 | Bounded state snapshots, Resume compatibility and cancellation fencing | `src/plugins/progressive.rs`; Vault grant/confirmation and restart fence; `resume_stopped` in `src/integration/acquisition.rs` | Public notebook and direct custody: same receipts after losing reply, changed/wrong basis, stopped Assignment successor and stale Stop refused after successor activation | Limit: one entry per page is advertised and valid. Verification: remaining refusal/cursor permutations. |
 | Independent `new` (including Re-acquire), scoped Retry Missing, no implicit custody credit | `acquire_progressive`, `retry_missing`, Vault retry plan, shared `confirm-resume` gate and progressive publication | `follow_up` and canonical Retry Missing traces: refused unconfirmed mutations, exact positive/negative replay, mismatch conflict, renewed affirmation after death or lost replies and exact prior pins on publication | Limit: known declared gaps in a published partial result; no Item-targeted Re-acquire operation against an existing Assignment. |
@@ -121,14 +121,14 @@ grants after the public process is cut.
 | Durable verified checkpoint, receipt replay, continuation and settlement ordering | Vault grant, preparation, journal and `validate_terminal`; artifact-free terminal parsing in `src/plugins/progressive.rs` | Public and direct custody suite: worker and peer death, package/SQL absence, lost checkpoint reply, cancellation, complete, partial and indeterminate coverage | Verification: alternate evidence shapes lack dedicated public peers. Abrupt host restart remains a deployment qualification obligation. |
 | Recoverable partial preservation, exact archive pins and release | `custody/progressive_publication.rs`, `transactions.rs`, `input:reconcile-acquisition` | Watermark snapshots, later exact pins, independent OCFL inventory and publication fault injection | Limit: archive recovery works without SQL; reconstructing lost Operations history still requires backup. Archive format and scheduler details are Core policy. |
 | Host-mediated HTTP and credentials, owned request/response streams | `src/plugins/{http,staging}.rs`; existing component binding and HTTPS policy | `tests/plugin_http_acceptance.py`: pinned TLS, revocation/rotation, range headers, typed errors and owned upload | Implementation: one mediated HTTP binding; raw `input-host.open-credential` always denies. Limit: hard 16 MiB buffered upload budget; `maximum_transfer_bytes` can raise the response budget for v0.20. |
-| Helper resources, output writer transfer, terminal events, cancellation observation and credentials | `src/plugins/{helper,rpc,staging}.rs` and existing sandbox/cgroup placement | Public size sweep and worker-death fixture: stdout activity, splitting, normal nonzero exit, explicit cancel, sticky end and writer return | Implementation: v0.20 acquisition only; helper credentials always deny. Verification: full timing/failure/cancellation vector coverage is missing. Spool and time bounds are host policy. |
+| Helper resources, output writer transfer, terminal events, cancellation observation and credentials | `src/plugins/{helper,rpc,staging}.rs`, private `src/helper_supervisor.rs` and existing sandbox/cgroup placement | Pinned helper event, ownership and lifecycle cases; separate worker-death, launch-failure and signal-vs-exit tests | Implementation: v0.20 acquisition only; helper credentials always deny. Spool and time bounds are host policy. |
 | Broadcast collection, invocation Asset grants/ranges, reporter, publication and operation | No external `broadcast-plugin` dispatcher; native Broadcast is a separate Core path | `tests/broadcast_acceptance.py` exercises native publication | Architectural gap in external host coverage. Native acceptance does not exercise the Plugin API Broadcast world. |
 | Enrichment capability discovery/configuration and execution, Asset grants and derived-output adoption | No external `enrichment-plugin` dispatcher | API vectors only | Architectural gap in external host coverage. |
 | One-shot Collection Export lifecycle, negotiated frame bounds and host-only artifact limit | No external `collection-export-plugin` dispatcher | API vectors only | Architectural gap in external host coverage. |
 
 ### Discovery Asset sealing
 
-[Progressive expectations](https://github.com/Lost-and-Fonds/plugin-api/blob/a27c12e4d2128b56819c8b59531d9484767347f0/protocol/input-acquisition.md#progressive-expectations)
+[Progressive expectations](https://github.com/Lost-and-Fonds/plugin-api/blob/01d44194852cbb28dea1f661a6e206644387b9c8/protocol/input-acquisition.md#progressive-expectations)
 blocks premature acquisition-side sealing and makes a sealed constituent set
 immutable. The standalone `seal-asset` is therefore subject to the same gate:
 Discovery may still declare a second component for that Asset and basis.
@@ -189,7 +189,7 @@ needs the v0.20 generated bindings, an acquisition request carrying position and
 intent, typed expectation/state/confirmation and reservation APIs, and an
 artifact-free terminal result. Its development host will also need the new
 callback and replay model. Those changes and production migrations are outside
-this draft.
+this PR.
 
 ## Reproduce the proof
 
@@ -250,11 +250,11 @@ traces, plus the helper vectors. It validates the API's reference artifacts.
 | Vector or decision group | Rust witness |
 | --- | --- |
 | Acquisition start, state, declarations, seal and immutable revision; exact and stale replay | Pinned `trace` vectors and public notebook peer |
-| Grant/size refusals and staging without custody; namespace, source and component conflicts | Pinned capacity and staging vectors; direct custody covers namespace/source binding because RPC does not let a peer select a foreign namespace |
+| Grant/size refusals and staging without custody; namespace, source and component conflicts | Pinned capacity and staging vectors; the namespace trace uses the Vault authority for the foreign lookup and public RPC for all other steps |
 | Lost ACK, compatible/incompatible Resume, kept receipts, partial and indeterminate settlement, publication recovery | Pinned `trace` vectors through real RPC, fault pauses and Vault/OCFL audit |
 | Helper stdout/stderr, arbitrary bytes, frame splitting, zero/nonzero exit, cancel and EOF | Pinned helper event cases, including the 4 KiB frame limit |
 | Helper ownership, activity, writer return, descendant and worker death | Pinned helper ownership, start failure, lifecycle and 1 GiB writer-return cases; separate public lost-start-ACK recovery |
-| Helper interleaving, slow consumer, timeout, stream failure, child crash, late cancellation and credential mediation | Pinned helper events pass except child-crash exit classification; one-hour slow consumer is outside the host invocation limit; helper credentials are still unsupported |
+| Helper interleaving, slow consumer, timeout, stream failure, child crash, late cancellation and credential mediation | Public helper event vectors include terminal failure, cancellation, and timeout; exact one-hour case uses a proof-only deadline; helper credentials remain outside this Core profile |
 
 ### Running the canonical vectors against Core
 
@@ -283,11 +283,16 @@ payload; the debug binary exceeded the witness's 180-second worker deadline.
 
 The runner reports each selected supported or unsupported case and fails on
 unmatched selectors, a failing assertion, or a selection with no executable
-cases. On PostgreSQL 19.0/Btrfs, **19 of 20** acquisition traces passed. The
-abstract foreign-namespace lookup is reported unsupported as a public
-vector: the transport selects a namespace at invocation and exposes no
-namespace parameter in `acquisition-state`. The authority process suite
-separately verifies that the same scope rejects foreign producer and source
+cases. On PostgreSQL 19.0/Btrfs, **all 20 acquisition traces passed**. The
+namespace trace pauses Core after a durable checkpoint and uses a real grant
+for the same Item and source under a different producer namespace. Vault
+refuses state and component access to the original scope under that grant.
+The original receipt is unchanged, and reading the foreign scope returns no
+entry. RPC binds the scope at launch and exposes no foreign lookup parameter.
+The peer resumes through public RPC, receives the checkpoint receipt, and
+sends the malformed semantic key. Core aborts that channel and the driver
+independently verifies the retained receipt and bytes. The separate authority
+suite also verifies that the same scope rejects foreign producer and source
 bindings.
 
 The four legacy isolation cases passed: both the v0.19 staged-artifact
@@ -304,30 +309,35 @@ by a refused start. A cgroup process limit forced a real sandbox launch
 failure. The probes rejected the consumed handles, drained their cgroups,
 and left no custody or published Object.
 
-**20 helper executions passed** across the debug and release runs, including
-the full 1 GiB staged stdout case in the release proof. The peer delayed
-its first poll for one second, observed cumulative activity, received the
-same writer back, and checkpointed it. The driver independently read and
-hashed the exact pinned OCFL bytes. The canonical one-hour slow-consumer
-case was reported unsupported because it exceeds the host's 30-minute
-invocation ceiling; this shorter delay is not a pass for that case.
+All **22 helper executions other than the one-hour vector** passed in the
+release proof. In the 1 GiB staged stdout case, the peer waits one second
+before polling, observes cumulative activity, receives the same writer
+back, and checkpoints it. The driver independently reads and hashes
+the exact pinned OCFL bytes. The `helper:slow_consumer` selection uses the
+canonical 1 GiB and **3,600 seconds** before the first poll. Its first poll
+must report the full staged byte count, then stderr and the terminal must
+arrive before sticky EOF. The runner extends only the proof build's
+acquisition deadline by setting `STASHD_TEST_PROGRESSIVE_TIMEOUT_SECS`
+for this case. Normal Core has fixed 30-minute progressive invocation and
+15-minute helper limits; the helper finishes before the consumer polls.
+Plugin API component execution leaves wall deadlines to host policy.
 
-**Helper exit-status gap:** Bubblewrap 0.13.1 reported exit `137` for both
-a child killed by `SIGKILL` and a child that called `exit(137)`, including
-its JSON status FD. The `child-crash-retains-output` vector reproduced this
-through public RPC: the expected stdout arrived, but the terminal was
-`exited({code: 137, output: null})` instead of `failed`. The protocol
-distinguishes these cases; classifying
-all codes above 128 as crashes would also break valid normal exits. The
-launcher must preserve the child's exit kind before Core can claim this
-part of helper conformance. A fix should demonstrate both cases with an
-attached writer: signal termination discards it, and normal `exit(137)`
-returns it.
+**Helper exit status:** At `8bf1c89` the real `child-crash-retains-output`
+vector received the correct stdout but observed `exited(137)`. Bubblewrap
+0.13.1 returns that launcher status for both `SIGKILL` and normal `exit(137)`.
+Core now starts a private wait supervisor inside the existing sandbox.
+It reports successful exec and the actual exit kind over an inherited
+close-on-exec descriptor; the helper cannot write to that channel.
+The host uses the namespace pidfd for teardown and publishes the terminal
+only after draining accepted output. The pinned crash case now reports
+`failed`; an attached writer is discarded on signal death and returned
+on normal `exit(137)`.
 
 The two acquisition protocol decisions now have canonical wording and
-real-process witnesses. The helper exit defect blocks full Core host
-conformance; an independent SDK still needs independent peers for the
-worlds Core does not host.
+real-process witnesses. The corresponding Plugin API change is
+[PR #71](https://github.com/Lost-and-Fonds/plugin-api/pull/71); merge it
+before Core PR #12. An independent SDK still needs independent peers for
+the worlds Core does not host.
 
 ### Clearance measurements
 

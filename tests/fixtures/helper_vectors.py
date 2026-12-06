@@ -6,9 +6,6 @@ import time
 
 
 PREFIX = "io-host.helper-process."
-UNSUPPORTED = {
-    "slow_consumer": "canonical one-hour delay exceeds this host's 30-minute invocation ceiling",
-}
 
 
 def spawn(peer, program, writer=None):
@@ -117,10 +114,18 @@ def event_case(peer, case):
     return terminal
 
 
-def staged_stdout(peer, vector, request):
+def staged_stdout(peer, vector, request, slow=None):
     events = vector["events"]
     total = vector["activity_counts"][-1]
     assert total == vector["stdout_activity_event"]["stdout-activity"]
+    delay = 1
+    if slow is not None:
+        assert total == slow["child_output_bytes"]
+        assert slow["stdout_and_stderr_drained_independently_of_consumer"]
+        assert slow["bounded_buffering_or_spooling_required"]
+        assert not slow["os_pipe_may_block_child"] and not slow["silent_truncation_allowed"]
+        assert slow["accepted_bytes_delivered_before_terminal"]
+        delay = slow["consumer_delay_seconds"]
     position = peer.update(request["position"], [
         peer.variant("declare-asset", {"asset-key": "helper", "size": peer.variant("exact", str(total))}),
         peer.variant("declare-component", {"key": peer.key("helper", "content"), "exact-bytes": str(total)}),
@@ -143,11 +148,13 @@ def staged_stdout(peer, vector, request):
             assert entry["output"]["channel"] == "stderr"
             program.append(f"os.write(2, {bytes_from(entry['output'])!r})")
     helper = spawn(peer, "\n".join(program), writer)
-    time.sleep(1)
+    time.sleep(delay)
     first = peer.callback(PREFIX + "next-event", self=helper, **{"wait-ms": 0})
     assert not first["invocation-cancel-requested"] and first["state"]["tag"] == "event", first
     first_event = first["state"]["value"]
     assert first_event["tag"] == "stdout-activity" and int(first_event["value"]) > 0, first_event
+    if slow is not None:
+        assert first_event["value"] == str(total), first_event
     remaining, terminal = drain(peer, helper)
     observed = [first_event, *remaining]
     expected = events[-1]["terminal"]["exited"]
@@ -168,8 +175,9 @@ def staged_stdout(peer, vector, request):
 
 
 def run(case, vectors, peer, request):
-    if case == "staged_stdout":
-        position = staged_stdout(peer, vectors[case], request)
+    if case in ("staged_stdout", "slow_consumer"):
+        position = staged_stdout(peer, vectors["staged_stdout"], request,
+                                 slow=vectors["slow_consumer"] if case == "slow_consumer" else None)
     else:
         position = request["position"]
         if case == "ownership":
@@ -179,6 +187,25 @@ def run(case, vectors, peer, request):
             helper = spawn(peer, "import time; time.sleep(30)", writer)
             assert peer.callback(PREFIX + "cancel", self=helper) is None
             assert drain(peer, helper) == ([], "cancelled")
+        elif case == "exit-kind-with-writer":
+            crash = next(row for row in vectors["event_order"] if row["name"] == "child-crash-retains-output")
+            data = bytes_from(crash["events"][0]["output"])
+            for signal in (False, True):
+                area = peer.callback("io-host.open-staging-area")
+                writer = peer.callback("io-host.staging-area.create", self=area,
+                                       **{"media-type": None, "metadata": []})["ok"]
+                exit_action = "os.kill(os.getpid(), 9)" if signal else "sys.exit(137)"
+                events, terminal = drain(peer, spawn(peer, f"import os, sys; os.write(1, {data!r}); {exit_action}", writer))
+                assert events == [peer.variant("stdout-activity", str(len(data)))], events
+                if signal:
+                    expect_terminal(peer, crash["events"][-1]["terminal"], terminal)
+                    continue
+                assert terminal == peer.variant("exited", {"code": 137, "output": writer}), terminal
+                artifact = peer.callback(peer.WRITER + "finish", self=writer)["ok"]
+                stream = peer.callback("io-host.open-staged-artifact", artifact=artifact, offset="0", length=None)["ok"]
+                assert peer.callback("io-host.byte-stream.read", self=stream) == {"ok": list(data)}
+                peer.drop(stream)
+                peer.drop(area)
         elif case == "lifecycle":
             rules = vectors[case]
             assert (rules["terminal_event_count"], rules["events_after_terminal"], rules["eof_after_terminal_consumed"]) == (1, 0, True)
