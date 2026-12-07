@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import resource
 import select
@@ -92,6 +93,8 @@ class Vault:
         self.root = folder
         self.root.mkdir(mode=0o700)
         self.env = application(self.root, url)
+        if os.environ.get("STASHD_TEST_CUSTODY_LOOP") == "1":
+            self.env["STASHD_TEST_CUSTODY_LOOP"] = "1"
         self.binary = binary
         self.identity = json.loads(self.cli("vault:init").stdout)["identifier"]
         self.journal = self.root / "extensions/stashd-custody"

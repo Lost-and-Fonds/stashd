@@ -284,6 +284,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="progressive-custody-", dir=args.vault_parent) as root:
         vault = Vault(Path(root) / "vault", args.binary.resolve())
+        if "STASHD_TEST_CUSTODY_LOOP" in vault.env:
+            not_opted_in = vault.cli("custody:serve", "--proof", check=False,
+                                     extra={"STASHD_TEST_CUSTODY_LOOP": "0"})
+            assert not_opted_in.returncode != 0 and "Unsupported custody mount" in not_opted_in.stderr
+            not_proof = vault.cli("custody:serve", check=False)
+            assert not_proof.returncode != 0 and "deployment qualification" in not_proof.stderr
+            assert not vault.journal.exists()
         publication(vault, *acceptance(vault))
         partial(vault)
         if args.previous_core:

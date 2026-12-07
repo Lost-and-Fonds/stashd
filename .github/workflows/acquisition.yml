@@ -1,0 +1,64 @@
+name: Acquisition regression
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acquisition:
+    concurrency:
+      group: acquisition-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    env:
+      ACQUISITION_SUITE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'acquisition-acceptance')) && 'full' || 'pr' }}
+      STASHD_TEST_CUSTODY_LOOP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Lost-and-Fonds/plugin-api
+          ref: v0.20.0
+          path: plugin-api-ci
+          persist-credentials: false
+      - name: Install process-test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap dbus-user-session e2fsprogs podman postgresql-client
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          runtime="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+      - name: Verify sandbox and prepare disposable storage
+        run: |
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --ro-bind / / \
+            --ro-bind-fd 3 /etc/hostname /usr/bin/cmp /etc/hostname /etc/hosts 3</etc/hosts
+          podman pull docker.io/library/postgres:19.0-alpine
+          image="$RUNNER_TEMP/stashd-custody.ext4"
+          umask 077
+          truncate -s 8G "$image"
+          mkfs.ext4 -F -m 0 "$image"
+          sudo mkdir -p /mnt/stashd-ci-vault
+          sudo mount -o loop,nodev,nosuid "$image" /mnt/stashd-ci-vault
+          sudo chown "$(id -u):$(id -g)" /mnt/stashd-ci-vault
+          findmnt --mountpoint /mnt/stashd-ci-vault
+          df -h /mnt/stashd-ci-vault "$RUNNER_TEMP"
+      - name: Build the release process-crash binary
+        timeout-minutes: 25
+        run: cargo build --release --locked --features custody-fault-injection
+      - name: Run acquisition and custody suites
+        timeout-minutes: ${{ env.ACQUISITION_SUITE == 'full' && 120 || 5 }}
+        run: |
+          bash tests/acquisition_ci.sh "$ACQUISITION_SUITE" \
+            target/release/stashd-core /mnt/stashd-ci-vault plugin-api-ci

@@ -238,8 +238,8 @@ before checkpoint notification and before SQL projection. It pauses
 PostgreSQL, verifies that the plugin cgroup drains, and recovers through the same
 scope. The existing custody suite additionally
 injects syscall failures, expires and revokes grants, and verifies quarantine
-of contradictory evidence. Hosted CI runs the Rust and PostgreSQL checks;
-the custody and cgroup proof requires the named local storage and privileges.
+of contradictory evidence. Hosted CI also runs selected custody and cgroup proof suites; see
+[Acquisition CI](acquisition-ci.md) for the gates and their limits.
 
 Local regressions passed for the independent v0.19 SDK package and staged
 artifact peer, PHP-authored v1 publication and transaction recovery, native
