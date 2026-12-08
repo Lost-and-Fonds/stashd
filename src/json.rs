@@ -4,9 +4,9 @@ use serde_json::{Map, Number, Value, value::RawValue};
 
 /// Deserialize without losing duplicate names or changing numeric lexemes.
 ///
-/// Laravel enables serde_json's arbitrary-precision numbers. Going through
-/// `deserialize_any` would confuse a real object with serde's internal number
-/// representation; dispatch on JSON syntax before decoding individual scalars.
+/// `deserialize_any` with serde_json's arbitrary-precision numbers could
+/// confuse a real object with serde's internal number representation.
+/// Dispatch on JSON syntax before decoding individual scalars.
 pub fn decode(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     let mut parser = Parser(bytes);
     let value = parser.value(0)?;

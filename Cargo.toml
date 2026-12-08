@@ -20,7 +20,7 @@ opentelemetry = ["laravel-rust/opentelemetry"]
 [dependencies]
 httpdate = "1"
 icu_casemap = "2.4"
-laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-postgres"] }
+laravel-rust = { version = "=0.2.0", default-features = false, features = ["database-postgres"] }
 laravel-postgres = { path = "crates/laravel-postgres" }
 jiff = { version = "0.2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false }
@@ -29,7 +29,7 @@ procfs = { version = "0.18", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustix = { version = "1", features = ["fs", "process", "thread", "time"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
