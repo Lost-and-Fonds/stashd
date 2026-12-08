@@ -21,10 +21,10 @@ jobs:
       ACQUISITION_SUITE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'acquisition-acceptance')) && 'full' || 'pr' }}
       STASHD_TEST_CUSTODY_LOOP: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Lost-and-Fonds/plugin-api
           ref: v0.20.0
