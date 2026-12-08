@@ -278,7 +278,7 @@ impl Staging {
                 to_raw_value(&reply)?
             }
             Method::IoHostStagedWriterWrite => {
-                let args: StagedWriterWriteParams = payload.decode()?;
+                let args = decode_write(payload)?;
                 let progressive = self.allocation.is_some();
                 let Resource::Writer(writer) = self.lookup(args.receiver.0.id(), WRITER)? else {
                     unreachable!()
@@ -651,6 +651,23 @@ fn wire_receipt(value: &Value) -> Result<StagedArtifact> {
     let artifact: StagedArtifact = decode(value)?;
     validate_metadata(&artifact.metadata)?;
     Ok(artifact)
+}
+
+fn decode_write(payload: Payload<'_>) -> Result<StagedWriterWriteParams> {
+    let error = match payload.decode() {
+        Ok(args) => return Ok(args),
+        Err(error) => error,
+    };
+    // These messages can be stored in a public acquisition result.
+    let value = crate::json::decode(payload.as_bytes())?;
+    let fields = record(&value, &["self", "bytes"])?;
+    if !fields["bytes"].is_array() {
+        return Err(Error::msg("Expected a WIT byte list"));
+    }
+    if decode::<Vec<u8>>(&fields["bytes"]).is_err() {
+        return Err(Error::msg("Invalid WIT byte value"));
+    }
+    Err(error.into())
 }
 
 fn legacy_descriptor(receipt: &StagedArtifact, metadata: Value) -> Result<Value> {
