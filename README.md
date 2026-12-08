@@ -1,11 +1,30 @@
-# Stashd Core (Rust)
+# Stashd
 
-Independent Laravel Rust application for the Stashd vNext architecture. This is
-an in-progress reimplementation; it cannot yet replace PHP Core.
+Stashd Core is the primary Stashd application, built with Rust and Laravel Rust.
+It is in active development. The maintained
+[PHP reference](https://github.com/Lost-and-Fonds/stashd-core-php) remains the
+application for existing PHP installations.
+Rust is not a drop-in upgrade for those installations.
 
 Start with the [implementation brief](docs/implementation.md), then consult
 the [decisions](docs/decisions.md), [coverage matrix](docs/coverage.md), and
 [verification journal](docs/verification.md).
+
+The [Plugin API v0.20.0 Input profile](docs/acquisition-v020.md) supports
+progressive acquisition and helpers, with a separate legacy v0.19 Input path.
+External Broadcast, Enrichment, and Collection Export are not hosted here.
+
+## Licensing
+
+First-party Core code, including the internal `laravel-postgres` crate, is
+licensed under [AGPL-3.0-only](LICENSE). Third-party material retains its
+applicable licences; see [notices](NOTICE.md).
+
+Independent plugins that communicate with Core over the documented external
+[Plugin API](https://github.com/Lost-and-Fonds/plugin-api) may use their own
+licences, including proprietary licences. Check the licences of any code a
+plugin copies or links. See [contributing](CONTRIBUTING.md) for the Core,
+protocol and SDK licensing policy.
 
 ## Isolated development
 

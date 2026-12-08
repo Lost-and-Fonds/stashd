@@ -2,8 +2,8 @@
 
 ## Mission
 
-Build Stashd Core as a native Rust and Laravel Rust application. The current
-Core is the behavioural reference. Preserve the departmental responsibilities,
+Stashd Core is the primary native Rust and Laravel Rust application. The
+maintained PHP application is the behavioural reference. Preserve the departmental responsibilities,
 terms and invariants, and the independently specified acceptance outcomes.
 Keep PostgreSQL as operational authority (development and CI use 19.0) and OCFL Vaults as preservation
 authority. A lost or corrupt projection cannot authorize archival changes or
@@ -12,6 +12,10 @@ workspaces, PHP Core, or private checkouts. The Plugin API, its WIT, manifests,
 packages and RPC v1 remain authoritative; unmodified independent SDKs must
 interoperate with an isolated host. Preserve current guarantees and keep incomplete
 specifications distinguishable from verified behaviour.
+
+The [v0.20.0 Input profile](acquisition-v020.md) describes current runtime
+coverage. The dated provenance and early milestones below document the
+reference baseline, including its v0.19 contracts.
 
 ## Provenance (2026-12-02)
 
@@ -22,15 +26,15 @@ specifications distinguishable from verified behaviour.
   checkout/workspace pointer `8c6dc0b6ecf74ab4782c7c3196457103a03b1a39` is
   131 commits behind. Upstream default `main` is `a4336d9c8c50c7ad98f14b2d489f9bb49a421b14`
   (older plugin runtime, not the vNext implementation baseline).
-- [#100](https://github.com/Lost-and-Fonds/stashd/pull/100) at
+- [PHP PR #100](https://github.com/Lost-and-Fonds/stashd-core-php/pull/100) at
   `d3d38baf6c9c5d5832a9fb5fd17929d14c7b1a63` is open; its distinct reference
   for external discovery includes commit/ack boundaries, resume positions and
   exact revision retention. External acquisition is explicitly blocked in that
   PR. Revision migration preserving existing input/Catalogue identities is
-  unresolved. [#96](https://github.com/Lost-and-Fonds/stashd/pull/96) is a draft
+  unresolved. [PHP PR #96](https://github.com/Lost-and-Fonds/stashd-core-php/pull/96) is a draft
   stress CLI, not a public product contract. Older Operations branches cover
   historical Messenger/lease experiments.
-- [Core charter #38](https://github.com/Lost-and-Fonds/stashd/issues/38) and
+- [PHP charter #38](https://github.com/Lost-and-Fonds/stashd-core-php/issues/38) and
   [Stashd Architecture Reset](https://github.com/orgs/Lost-and-Fonds/projects/1)
   govern department and repository boundaries and active planning. Workspace
   `docs/architecture/README.md` confirms the Vault/Broadcast boundary.
@@ -108,17 +112,18 @@ resume the same Demand without a retry debit. Operations can distinguish
 actual local worker processes from database leases with 80,000 durable jobs.
 Routine work gets a shared claim turn while higher-priority work is queued.
 The next enabling work includes
-Discovery/acquisition reconciliation and damaged archival evidence. Helpers,
-custody-bearing cancellation, and whole-deployment budgets remain open.
+Discovery/acquisition reconciliation and damaged archival evidence. The separate
+[v0.20.0 Input profile](acquisition-v020.md) describes the subsequent custody,
+cancellation and helper coverage and its remaining limits.
 The [storage qualification](storage.md) records what local deployment
 assumptions are proven. [Migration readiness](migration.md) identifies state
 that needs operational export/import rather than Vault reconstruction.
 
-## Legacy acquisition boundary and planned custody
+## Historical v0.19 acquisition boundary
 
 The [custody implementation plan](acquisition-custody-plan.md) describes the
 successor authority and the first proof independent of plugin RPC. The
-implementation below still runs with the legacy acquisition boundary.
+account below describes the original v0.19 implementation.
 
 The ratified acquisition design requires a completed component to receive a durable
 custody acknowledgement before the plugin returns, then to remain recoverable
@@ -128,5 +133,5 @@ only receipts returned by successful lifecycle results. Its Input records
 also lack the stable Item-relative Asset/component identity and exact-or-
 estimated per-Asset scope required to reserve capacity or calculate missing
 components. A provider-specific metadata facet cannot establish those generic
-guarantees. The Rust host still uses the legacy bindings and records
+guarantees. The v0.19 adapter uses the legacy bindings and records
 validated partial outcomes without inferring stable replacements or Resume.

@@ -1,10 +1,14 @@
 # Reference contract coverage
 
-Reference: Core `4f8c835`; see [provenance](implementation.md). “Verified” here
+Reference: PHP Core `4f8c835`; see [provenance](implementation.md). “Verified” here
 names evidence for a stated boundary, not certification of the entire department.
 Older independently authored contract suites sometimes test a superseded
 infrastructure mechanism. Retain their observation and failure conditions
 while testing equivalent Rust boundaries.
+
+The v0.19 rows below describe the legacy Input profile. See the
+[v0.20.0 Input coverage](acquisition-v020.md#specification-coverage) for
+progressive acquisition, helpers, and current host limits.
 
 | Contract / provenance in PHP Core | PHP state and evidence | Rust equivalent / remaining gap |
 |---|---|---|
