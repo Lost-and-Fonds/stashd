@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Release candidate commit or tag (blank uses the selected branch)
+        description: Full release candidate commit SHA or tag (blank uses the selected branch)
         type: string
         default: ''
   push:

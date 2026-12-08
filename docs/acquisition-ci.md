@@ -31,7 +31,7 @@ resource or writer lifetime, grant renewal, or progressive custody; check that
 the PR's endurance run passes before merging such a change. Before publishing
 a release, wait for a successful endurance run for the exact candidate commit.
 Push the `v*` tag without publishing the release, or dispatch explicitly with
-`gh workflow run acquisition-endurance.yml -f candidate=<commit-or-tag>`.
+`gh workflow run acquisition-endurance.yml -f candidate=<full-sha-or-tag>`.
 The scheduled run tests the default branch; it does not qualify a different
 release candidate. A failed endurance run is a failed **Acquisition endurance
 qualification** check: open its job log for the `helper:slow_consumer` failure
