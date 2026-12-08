@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
@@ -11,10 +11,23 @@ use std::time::Duration;
 use laravel::{Error, Result, task};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{
+    Map, Value, json,
+    value::{RawValue, to_raw_value},
+};
 use sha2::{Digest, Sha256};
-use stashd_protocol::Method;
-use stashd_protocol::rpc::{Frame, Payload};
+use stashd_protocol::input_world::{
+    input_host::{CommitDiscoveryBatchReply, Source},
+    input_plugin::{
+        AcquireParams, AcquireReply, AcquisitionOptions, AcquisitionRequest, AcquisitionResult,
+        CanResolveParams, DiscoverParams, DiscoverReply, PluginError, ResolveParams, ResolveReply,
+        ResolvedInput,
+    },
+    io_host::{ByteStreamReadReply, CredentialBinding},
+    logging_host, progress_host,
+};
+use stashd_protocol::rpc::{Frame, Outcome, Payload};
+use stashd_protocol::{Method, ResourceKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, unix::AsyncFd};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
@@ -25,7 +38,7 @@ use super::helper::Helpers;
 use super::http::{Http, HttpConfig};
 use super::packages::Packages;
 use super::progressive::Session as Progressive;
-use super::staging::{Adopted, Response, Staging};
+use super::staging::{Adopted, Response, Staging, handle};
 use crate::json as strict_json;
 use crate::operations::telemetry::{self, Activity, Disposition};
 
@@ -62,11 +75,11 @@ pub(crate) trait CommitDiscovery {
         &mut self,
         batch: Value,
         payload: Payload<'_>,
-    ) -> impl Future<Output = Result<Value>> + Send;
+    ) -> impl Future<Output = Result<CommitDiscoveryBatchReply>> + Send;
 }
 
 impl CommitDiscovery for () {
-    async fn commit(&mut self, _: Value, _: Payload<'_>) -> Result<Value> {
+    async fn commit(&mut self, _: Value, _: Payload<'_>) -> Result<CommitDiscoveryBatchReply> {
         Err(Error::msg("Discovery requires an active Run"))
     }
 }
@@ -98,6 +111,90 @@ impl FromStr for InputMethod {
     }
 }
 
+enum InputRequest {
+    Probe(CanResolveParams),
+    Resolve(ResolveParams),
+    Discover(DiscoverParams),
+    LegacyAcquire(Value),
+    Acquire(Box<AcquireParams>),
+}
+
+impl InputRequest {
+    fn method(&self) -> InputMethod {
+        match self {
+            Self::Probe(_) => InputMethod::CanResolve,
+            Self::Resolve(_) => InputMethod::Resolve,
+            Self::Discover(_) => InputMethod::Discover,
+            Self::LegacyAcquire(_) | Self::Acquire(_) => InputMethod::Acquire,
+        }
+    }
+
+    fn encode(
+        self,
+        progressive: bool,
+        credentials: Vec<CredentialBinding>,
+    ) -> Result<Box<RawValue>> {
+        Ok(match self {
+            Self::Probe(params) => to_raw_value(&params)?,
+            Self::Resolve(mut params) => {
+                params.credentials = credentials;
+                to_raw_value(&params)?
+            }
+            Self::Discover(mut params) => {
+                params.credentials = credentials;
+                if progressive {
+                    to_raw_value(&params)?
+                } else {
+                    let mut request = serde_json::to_value(params.request)?;
+                    // This limit belongs only to the v0.20 request.
+                    request
+                        .as_object_mut()
+                        .expect("WIT record")
+                        .shift_remove("maximum-expectation-changes-per-batch");
+                    to_raw_value(&json!({"request": request, "credentials": params.credentials}))?
+                }
+            }
+            Self::LegacyAcquire(item) => {
+                let options = AcquisitionOptions {
+                    options: Vec::new(),
+                    credentials,
+                };
+                to_raw_value(&json!({"item": item, "options": options}))?
+            }
+            Self::Acquire(mut params) => {
+                params.options.credentials = credentials;
+                to_raw_value(&params)?
+            }
+        })
+    }
+}
+
+pub(crate) struct Invocation {
+    revision: String,
+    id: String,
+    pub(crate) result: Outcome<InputSuccess, PluginError>,
+}
+
+impl Invocation {
+    pub(crate) fn into_json(self) -> Value {
+        let result = match self.result {
+            Outcome::Ok(InputSuccess::Probe(accepted)) => json!(accepted),
+            Outcome::Ok(InputSuccess::Resolved(input)) => json!({"ok": input}),
+            Outcome::Error(error) => json!({"error": error}),
+            _ => unreachable!("only probe and resolve are exposed on the console"),
+        };
+        json!({"revision": self.revision, "invocation": self.id, "result": result})
+    }
+}
+
+pub(crate) enum InputSuccess {
+    Probe(bool),
+    Resolved(ResolvedInput),
+    Discovered,
+    LegacyAcquired(Value),
+    Acquired(AcquisitionResult),
+}
+
 pub(crate) async fn run_input(
     packages: Packages,
     plugin: String,
@@ -106,15 +203,21 @@ pub(crate) async fn run_input(
     method: InputMethod,
     reference: String,
     deadline: Duration,
-) -> Result<Value> {
+) -> Result<Invocation> {
     let _host = laravel::config()
         .section::<crate::operations::host::HostConfig>()
         .lock(false)
         .await?;
-    let source = json!({ "reference": reference, "values": [] });
+    let source = Source {
+        reference: Some(reference),
+        values: Vec::new(),
+    };
     let args = match method {
-        InputMethod::CanResolve => json!({"source": source}),
-        InputMethod::Resolve => json!({"source": source, "credentials": []}),
+        InputMethod::CanResolve => InputRequest::Probe(CanResolveParams { source }),
+        InputMethod::Resolve => InputRequest::Resolve(ResolveParams {
+            source,
+            credentials: Vec::new(),
+        }),
         InputMethod::Discover | InputMethod::Acquire => {
             return Err(Error::msg("This call requires an active Assignment"));
         }
@@ -122,7 +225,6 @@ pub(crate) async fn run_input(
     invoke(
         packages,
         (plugin, revision, component),
-        method,
         args,
         deadline,
         Services::<()>::None,
@@ -137,63 +239,81 @@ pub(crate) async fn invoke_acquire(
     item: Value,
     deadline: Duration,
     stop: impl Future<Output = Result<()>> + Send,
-) -> Result<(Value, Vec<Adopted>)> {
+) -> Result<Outcome<(Value, Vec<Adopted>), PluginError>> {
     let mut staging = Staging::default();
     let reply = invoke(
         packages,
         pin,
-        InputMethod::Acquire,
-        json!({"item":item,"options":{"options":[],"credentials":[]}}),
+        InputRequest::LegacyAcquire(item),
         deadline,
         Services::<()>::Staging(&mut staging),
         stop,
     )
     .await?;
-    let artifacts = match reply["result"].get("ok") {
-        Some(value) => staging.adopt(value)?,
-        None => Vec::new(),
-    };
-    Ok((reply, artifacts))
+    match reply.result {
+        Outcome::Ok(InputSuccess::LegacyAcquired(mut value)) => {
+            let artifacts = staging.adopt(&value)?;
+            Ok(Outcome::Ok((value["outcome"].take(), artifacts)))
+        }
+        Outcome::Error(error) => Ok(Outcome::Error(error)),
+        _ => unreachable!("legacy acquisition response"),
+    }
 }
 
 pub(crate) async fn invoke_discovery(
     packages: Packages,
     pin: (String, String, String),
-    params: Value,
+    params: DiscoverParams,
     deadline: Duration,
     commit: impl CommitDiscovery + Send,
     stop: impl Future<Output = Result<()>> + Send,
-) -> Result<Value> {
-    invoke(
+) -> Result<DiscoverReply> {
+    let reply = invoke(
         packages,
         pin,
-        InputMethod::Discover,
-        params,
+        InputRequest::Discover(params),
         deadline,
         Services::Discovery(commit),
         stop,
     )
-    .await
+    .await?;
+    match reply.result {
+        Outcome::Ok(InputSuccess::Discovered) => Ok(Outcome::Ok(())),
+        Outcome::Error(error) => Ok(Outcome::Error(error)),
+        _ => unreachable!("discovery response"),
+    }
 }
 
 pub(crate) async fn invoke_progressive(
     packages: Packages,
     pin: (String, String, String),
     item: Value,
-    request: Value,
+    request: AcquisitionRequest,
     session: Progressive,
     stop: impl Future<Output = Result<()>> + Send,
-) -> Result<Value> {
-    invoke(
+) -> Result<AcquireReply> {
+    let params = AcquireParams {
+        item: super::discovery::decode(&item)?,
+        options: AcquisitionOptions {
+            options: Vec::new(),
+            credentials: Vec::new(),
+        },
+        request,
+    };
+    let reply = invoke(
         packages,
         pin,
-        InputMethod::Acquire,
-        json!({"item":item,"options":{"options":[],"credentials":[]},"request":request}),
+        InputRequest::Acquire(Box::new(params)),
         progressive_invocation_limit(),
         Services::<()>::Progressive(Box::new(session)),
         stop,
     )
-    .await
+    .await?;
+    match reply.result {
+        Outcome::Ok(InputSuccess::Acquired(result)) => Ok(Outcome::Ok(result)),
+        Outcome::Error(error) => Ok(Outcome::Error(error)),
+        _ => unreachable!("progressive acquisition response"),
+    }
 }
 
 fn progressive_invocation_limit() -> Duration {
@@ -211,12 +331,12 @@ fn progressive_invocation_limit() -> Duration {
 async fn invoke(
     packages: Packages,
     (plugin, revision, component): (String, String, String),
-    method: InputMethod,
-    mut params: Value,
+    request: InputRequest,
     deadline: Duration,
     services: Services<'_, impl CommitDiscovery + Send>,
     stop: impl Future<Output = Result<()>> + Send,
-) -> Result<Value> {
+) -> Result<Invocation> {
+    let method = request.method();
     let maximum = match &services {
         Services::Progressive(_) => progressive_invocation_limit(),
         _ => Duration::from_secs(60),
@@ -248,10 +368,6 @@ async fn invoke(
             "Acquisition adapter does not match the pinned plugin contract",
         ));
     }
-    if method == InputMethod::Discover && progressive {
-        params["request"]["maximum-expectation-changes-per-batch"] =
-            json!(crate::records_and_archives::custody::progressive::MAX_CHANGES);
-    }
     if let Some(http) = &mut http {
         http.managed = matches!(method, InputMethod::Discover | InputMethod::Acquire);
         if http.managed
@@ -259,12 +375,11 @@ async fn invoke(
         {
             return Err(ProviderWait(until).into());
         }
-        let bindings = http.credentials();
-        match method {
-            InputMethod::Acquire => params["options"]["credentials"] = bindings,
-            _ => params["credentials"] = bindings,
-        }
     }
+    let params = request.encode(
+        progressive,
+        http.as_ref().map_or_else(Vec::new, Http::credentials),
+    )?;
     let mut admission = telemetry::measure(
         Activity::PluginAdmission,
         async {
@@ -369,13 +484,17 @@ async fn invoke(
     .await?;
     crate::operations::capacity::external_finished();
     let result = result?;
-    if result["error"]["tag"] == "rate-limited"
-        && result["error"]["value"]["retryable"] == true
+    if let Outcome::Error(PluginError::RateLimited(detail)) = &result
+        && detail.retryable
         && let Some(until) = http.and_then(|http| http.blocked_until)
     {
         return Err(ProviderWait(until).into());
     }
-    Ok(json!({ "revision": revision, "invocation": invocation, "result": result }))
+    Ok(Invocation {
+        revision,
+        id: invocation,
+        result,
+    })
 }
 
 fn wait_for_empty_cgroup(group: &std::fs::File) -> Result<()> {
@@ -645,12 +764,12 @@ struct HelloParams {
 async fn exchange(
     child: &mut Child,
     method: InputMethod,
-    params: Value,
+    params: Box<RawValue>,
     invocation: &str,
     mut services: Services<'_, impl CommitDiscovery + Send>,
     mut http: Option<&mut Http>,
     helpers: &mut Helpers,
-) -> Result<Value> {
+) -> Result<Outcome<InputSuccess, PluginError>> {
     let mut send = child
         .stdin
         .take()
@@ -685,19 +804,32 @@ async fn exchange(
     .await?;
     let limit = hello.params.max_frame_bytes;
     let name = match method {
-        InputMethod::CanResolve => "stashd:plugin/input-plugin.can-resolve",
-        InputMethod::Resolve => "stashd:plugin/input-plugin.resolve",
-        InputMethod::Discover => "stashd:plugin/input-plugin.discover",
-        InputMethod::Acquire => "stashd:plugin/input-plugin.acquire",
+        InputMethod::CanResolve => Method::InputPluginCanResolve,
+        InputMethod::Resolve => Method::InputPluginResolve,
+        InputMethod::Discover => Method::InputPluginDiscover,
+        InputMethod::Acquire => Method::InputPluginAcquire,
     };
     let request_id = "input";
+    #[derive(Serialize)]
+    struct Request<'a> {
+        protocol: u32,
+        kind: &'static str,
+        id: &'a str,
+        invocation: &'a str,
+        method: Method,
+        params: Box<RawValue>,
+    }
     write_frame(
         &mut send,
         limit,
-        json!({
-            "protocol": 1, "kind": "request", "id": request_id, "invocation": invocation,
-            "method": name, "params": params
-        }),
+        Request {
+            protocol: 1,
+            kind: "request",
+            id: request_id,
+            invocation,
+            method: name,
+            params,
+        },
     )
     .await?;
     let mut callbacks = HashSet::new();
@@ -715,9 +847,7 @@ async fn exchange(
                 if id != request_id {
                     return Err(Error::msg("Unmatched RPC response"));
                 }
-                let result = strict_json::decode(result.as_bytes())?;
-                validate_result(method, &result)?;
-                return Ok(result);
+                return decode_result(method, matches!(services, Services::Progressive(_)), result);
             }
             Frame::Request {
                 id,
@@ -726,14 +856,17 @@ async fn exchange(
                 params,
             } => {
                 validate_invocation(&peer, invocation)?;
+                let wire_method = capability.parse::<Method>().ok();
                 // These sequential calls can stream gigabytes. Their IDs only
                 // correlate the current reply; resource handles carry authority.
                 let streaming = matches!(&services, Services::Progressive(_))
                     && matches!(
-                        capability.as_str(),
-                        "stashd:plugin/io-host.staged-writer.write"
-                            | "stashd:plugin/io-host.byte-stream.read"
-                            | "stashd:plugin/io-host.helper-process.next-event"
+                        wire_method,
+                        Some(
+                            Method::IoHostStagedWriterWrite
+                                | Method::IoHostByteStreamRead
+                                | Method::IoHostHelperProcessNextEvent
+                        )
                     );
                 if id.is_empty()
                     || id == request_id
@@ -744,7 +877,7 @@ async fn exchange(
                     return Err(Error::msg("Unexpected or excessive RPC capability call"));
                 }
                 if method == InputMethod::Discover
-                    && capability == Method::InputHostCommitDiscoveryBatch.as_str()
+                    && wire_method == Some(Method::InputHostCommitDiscoveryBatch)
                 {
                     let Services::Discovery(commit) = &mut services else {
                         return Err(Error::msg("Discovery requires an active Run"));
@@ -756,45 +889,40 @@ async fn exchange(
                     write_frame(&mut send, limit, callback(&id, invocation, result)).await?;
                     continue;
                 }
-                if capability == Method::InputHostUpdateExpectations.as_str()
-                    && let Services::Progressive(session) = &mut services
+                if let Services::Progressive(session) = &mut services
+                    && let Some(wire_method) =
+                        wire_method.filter(|method| Progressive::handles(*method))
                 {
-                    let result = session.update_expectations(params.decode()?).await?;
-                    let reply = serde_json::to_vec(&callback(&id, invocation, result))?;
-                    if reply.len() > limit as usize {
-                        return Err(Error::msg(
-                            "Acquisition response exceeds the negotiated frame",
-                        ));
-                    }
-                    write_frame_bytes(&mut send, limit, &reply).await?;
+                    let overhead = serde_json::to_vec(&callback(&id, invocation, ()))?.len() - 4;
+                    let result = session
+                        .call(
+                            wire_method,
+                            params,
+                            (limit as usize).saturating_sub(overhead),
+                        )
+                        .await?;
+                    write_frame(&mut send, limit, callback(&id, invocation, result)).await?;
                     continue;
                 }
-                let params = strict_json::decode(params.as_bytes())?;
-                let result = match (method, capability.as_str()) {
+                let result = match (method, wire_method) {
                     (
                         InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,
-                        "stashd:plugin/logging-host.log",
+                        Some(Method::LoggingHostLog),
                     ) if diagnostics < MAX_DIAGNOSTICS => {
-                        if !record(&params, &["message"])?["message"].is_string() {
-                            return Err(Error::msg("Invalid RPC diagnostic"));
-                        }
+                        params.decode::<logging_host::LogParams>()?;
                         diagnostics += 1;
                         tracing::info!(invocation, "External Input reported a diagnostic");
                         Value::Null
                     }
                     (
                         InputMethod::Discover | InputMethod::Acquire,
-                        "stashd:plugin/progress-host.report-progress",
+                        Some(Method::ProgressHostReportProgress),
                     ) if diagnostics < MAX_DIAGNOSTICS => {
-                        let progress = record(
-                            &record(&params, &["progress"])?["progress"],
-                            &["stage", "fraction"],
-                        )?;
-                        if !progress["stage"].is_string()
-                            || !(progress["fraction"].is_null()
-                                || progress["fraction"]
-                                    .as_f64()
-                                    .is_some_and(|value| (0.0..=1.0).contains(&value)))
+                        let report: progress_host::ReportProgressParams = params.decode()?;
+                        if report
+                            .progress
+                            .fraction
+                            .is_some_and(|value| !(0.0..=1.0).contains(&value.get()))
                         {
                             return Err(Error::msg("Invalid Input discovery progress"));
                         }
@@ -803,58 +931,78 @@ async fn exchange(
                     }
                     (
                         InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,
-                        capability,
+                        wire_method,
                     ) => {
-                        let empty = callback(&id, invocation, json!({"ok":[]}));
+                        let Some(wire_method) = wire_method else {
+                            if capability != "stashd:plugin/rpc.resource-drop" {
+                                return Err(Error::msg(
+                                    "Capability is not granted to this invocation",
+                                ));
+                            }
+                            // Resource drop is an RPC control message shared by all WIT resources.
+                            let raw = strict_json::decode(params.as_bytes())?;
+                            let (kind, resource_id) =
+                                handle(&record(&raw, &["resource"])?["resource"])?;
+                            let kind: ResourceKind = kind.parse()?;
+                            let staging = match &mut services {
+                                Services::Progressive(session) => match kind {
+                                    ResourceKind::IoHostHelperProcess => {
+                                        helpers.drop_process(resource_id).await?;
+                                        write_frame(
+                                            &mut send,
+                                            limit,
+                                            callback(&id, invocation, ()),
+                                        )
+                                        .await?;
+                                        continue;
+                                    }
+                                    ResourceKind::InputHostAcquisitionReservation => {
+                                        let result = session.drop_reservation(resource_id).await?;
+                                        write_frame(
+                                            &mut send,
+                                            limit,
+                                            callback(&id, invocation, result),
+                                        )
+                                        .await?;
+                                        continue;
+                                    }
+                                    _ => &mut session.staging,
+                                },
+                                Services::Staging(staging) => staging,
+                                _ => &mut io,
+                            };
+                            staging.drop_resource(kind, resource_id)?;
+                            write_frame(&mut send, limit, callback(&id, invocation, ())).await?;
+                            continue;
+                        };
+                        let empty =
+                            callback(&id, invocation, ByteStreamReadReply::Ok(Some(Vec::new())));
                         let boundary = serde_json::to_vec(&empty)?.len();
                         // Each encoded u8 costs at most three digits and a comma.
                         let bytes_limit = (limit as usize).saturating_sub(boundary) / 4;
                         let staging = match &mut services {
                             Services::Staging(staging) => staging,
                             Services::Progressive(session) => {
-                                if Helpers::handles(capability, &params) {
-                                    let overhead = serde_json::to_vec(&callback(
-                                        &id,
-                                        invocation,
-                                        Value::Null,
-                                    ))?
-                                    .len()
-                                        - 4;
-                                    let value = helpers
+                                if Helpers::handles(wire_method) {
+                                    let overhead =
+                                        serde_json::to_vec(&callback(&id, invocation, ()))?.len()
+                                            - 4;
+                                    let reply = helpers
                                         .call(
                                             session,
-                                            capability,
+                                            wire_method,
                                             params,
                                             (limit as usize).saturating_sub(overhead),
                                         )
                                         .await?;
-                                    write_frame(&mut send, limit, callback(&id, invocation, value))
-                                        .await?;
-                                    continue;
-                                }
-                                if Progressive::handles(capability, &params) {
-                                    let overhead = serde_json::to_vec(&callback(
-                                        &id,
-                                        invocation,
-                                        Value::Null,
-                                    ))?
-                                    .len()
-                                        - 4;
-                                    let value = session
-                                        .call(
-                                            capability,
-                                            params,
-                                            (limit as usize).saturating_sub(overhead),
-                                        )
-                                        .await?;
-                                    write_frame(&mut send, limit, callback(&id, invocation, value))
+                                    write_frame(&mut send, limit, callback(&id, invocation, reply))
                                         .await?;
                                     continue;
                                 }
                                 if matches!(
-                                    capability,
-                                    "stashd:plugin/io-host.staged-writer.write"
-                                        | "stashd:plugin/io-host.staged-writer.finish"
+                                    wire_method,
+                                    Method::IoHostStagedWriterWrite
+                                        | Method::IoHostStagedWriterFinish
                                 ) {
                                     session.require_live().await?;
                                 }
@@ -863,20 +1011,16 @@ async fn exchange(
                             _ => &mut io,
                         };
                         let result = staging
-                            .call(capability, params, bytes_limit, http.as_deref_mut())
+                            .call(wire_method, params, bytes_limit, http.as_deref_mut())
                             .await?;
                         match result {
-                            Response::Json(value) => {
+                            Response::Encoded(value) => {
                                 write_frame(&mut send, limit, callback(&id, invocation, value))
                                     .await?
                             }
-                            Response::Bytes(bytes) => {
-                                write_frame(
-                                    &mut send,
-                                    limit,
-                                    callback(&id, invocation, BTreeMap::from([("ok", bytes)])),
-                                )
-                                .await?
+                            Response::Stream(reply) => {
+                                write_frame(&mut send, limit, callback(&id, invocation, reply))
+                                    .await?
                             }
                         }
                         continue;
@@ -915,103 +1059,44 @@ fn validate_invocation(peer: &str, invocation: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_result(method: InputMethod, result: &Value) -> Result<()> {
-    if method == InputMethod::CanResolve {
-        return if result.is_boolean() {
-            Ok(())
-        } else {
-            Err(Error::msg("Invalid Input probe result"))
-        };
-    }
-    if result.get("error").is_some() {
-        let error = &record(result, &["error"])?["error"];
-        let variant = record(error, &["tag", "value"])?;
-        let detail = record(&variant["value"], &["message", "retryable"])?;
-        if !matches!(
-            variant["tag"].as_str(),
-            Some(
-                "unsupported"
-                    | "not-found"
-                    | "credential-denied"
-                    | "credential-unavailable"
-                    | "authentication"
-                    | "rate-limited"
-                    | "unavailable"
-                    | "invalid-data"
-                    | "failed"
-            )
-        ) || !detail["message"].is_string()
-            || !detail["retryable"].is_boolean()
-        {
-            return Err(Error::msg("Invalid Input lifecycle error"));
+fn decode_result(
+    method: InputMethod,
+    progressive: bool,
+    result: Payload<'_>,
+) -> Result<Outcome<InputSuccess, PluginError>> {
+    use InputSuccess::*;
+    Ok(match method {
+        InputMethod::CanResolve => Outcome::Ok(Probe(result.decode()?)),
+        InputMethod::Resolve => match result.decode::<ResolveReply>()? {
+            Outcome::Ok(input) => {
+                if input.size_bytes.is_none() && input.size_estimated {
+                    return Err(Error::msg("Invalid resolved Input"));
+                }
+                super::discovery::validate_metadata(&input.metadata)?;
+                Outcome::Ok(Resolved(input))
+            }
+            Outcome::Error(error) => Outcome::Error(error),
+        },
+        InputMethod::Discover => match result.decode::<DiscoverReply>()? {
+            Outcome::Ok(()) => Outcome::Ok(Discovered),
+            Outcome::Error(error) => Outcome::Error(error),
+        },
+        InputMethod::Acquire if progressive => match result.decode::<AcquireReply>()? {
+            Outcome::Ok(acquisition) => Outcome::Ok(Acquired(acquisition)),
+            Outcome::Error(error) => Outcome::Error(error),
+        },
+        InputMethod::Acquire => {
+            let mut legacy = strict_json::decode(result.as_bytes())?;
+            if legacy.get("error").is_some() {
+                Outcome::Error(super::discovery::decode(
+                    &record(&legacy, &["error"])?["error"],
+                )?)
+            } else {
+                record(&legacy, &["ok"])?;
+                Outcome::Ok(LegacyAcquired(legacy["ok"].take()))
+            }
         }
-        return Ok(());
-    }
-    if method == InputMethod::Acquire {
-        record(result, &["ok"])?;
-        return Ok(());
-    }
-    if method == InputMethod::Discover {
-        return if record(result, &["ok"])?["ok"].is_null() {
-            Ok(())
-        } else {
-            Err(Error::msg("Invalid discovery lifecycle success"))
-        };
-    }
-    let input = record(
-        &record(result, &["ok"])?["ok"],
-        &[
-            "id",
-            "canonical-reference",
-            "estimated-item-count",
-            "size-bytes",
-            "size-estimated",
-            "metadata",
-        ],
-    )?;
-    let count = &input["estimated-item-count"];
-    let size = &input["size-bytes"];
-    let estimated = &input["size-estimated"];
-    if !input["id"].is_string()
-        || !(input["canonical-reference"].is_null() || input["canonical-reference"].is_string())
-        || !(count.is_null()
-            || count
-                .as_u64()
-                .is_some_and(|value| u32::try_from(value).is_ok()))
-        || !estimated.is_boolean()
-        || !(size.as_str().is_some_and(canonical_u64)
-            || (size.is_null() && estimated.as_bool() == Some(false)))
-    {
-        return Err(Error::msg("Invalid resolved Input"));
-    }
-    let metadata = input["metadata"]
-        .as_array()
-        .ok_or_else(|| Error::msg("Invalid resolved Input metadata"))?;
-    for facet in metadata {
-        let facet = record(facet, &["schema", "json"])?;
-        if !facet["schema"]
-            .as_str()
-            .is_some_and(|schema| !schema.is_empty())
-        {
-            return Err(Error::msg("Invalid resolved Input metadata schema"));
-        }
-        let document = facet["json"]
-            .as_str()
-            .ok_or_else(|| Error::msg("Invalid resolved Input metadata document"))?;
-        if !strict_json::decode(document.as_bytes())?.is_object() {
-            return Err(Error::msg("Input metadata JSON must be an object"));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn canonical_u64(value: &str) -> bool {
-    (value == "0"
-        || value
-            .as_bytes()
-            .first()
-            .is_some_and(|byte| matches!(byte, b'1'..=b'9')))
-        && value.parse::<u64>().is_ok()
+    })
 }
 
 pub(super) fn record<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>> {
