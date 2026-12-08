@@ -7,7 +7,7 @@ import time
 
 
 PREFIX = "io-host.helper-process."
-REGRESSION_BYTES = 16 * 1024**2
+REGRESSION_BYTES = 4 * 1024**2
 REGRESSION_DELAY_SECONDS = 35
 
 

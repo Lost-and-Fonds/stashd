@@ -1,4 +1,5 @@
 name: Acquisition endurance qualification
+run-name: Acquisition endurance · ${{ inputs.candidate || github.ref_name }}
 
 on:
   schedule:
@@ -19,7 +20,10 @@ permissions:
 
 jobs:
   endurance:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'acquisition-endurance')
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'acquisition-endurance') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'acquisition-endurance'))
     uses: ./.github/workflows/acquisition.yml
     with:
       endurance: true

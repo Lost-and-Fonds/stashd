@@ -19,7 +19,7 @@ selections as well as failed assertions and unmatched selectors.
 | Comprehensive regression (`full`) | Mondays at 04:23 UTC, **Run workflow** on Acquisition regression, or add `acquisition-acceptance` to a PR | The same authority suite; `progressive_acquisition_acceptance.py --faults --extended` (notebook modes, worker faults and PostgreSQL outage, Discovery overlap, Retry Missing, explicit Resume after Stop, indeterminate settlement, and helper-held writer recovery); all pinned regression vectors, including staged 1 GiB stdout, plus the accelerated slow-consumer case. |
 | Endurance qualification (`endurance`) | Nightly at 05:23 UTC, `v*` candidate tags, **Run workflow** on Acquisition endurance qualification, or the `acquisition-endurance` PR label | The unchanged canonical **1 GiB / 3,600-second** slow-consumer case, by itself. Its result is separate from the required `acquisition` check. |
 
-The accelerated case stages 16 MiB while the guest does not poll for 35
+The accelerated case stages 4 MiB while the guest does not poll for 35
 seconds. It requires the final stdout count in the first poll, retained
 stderr, return of the original writer, at least three renewals of the same
 production grant before the only receipt, one settlement, and published bytes

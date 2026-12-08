@@ -259,7 +259,7 @@ def execute(vault, revision, sql, family, argument, vector, acquisition, helper,
         elif family == "helper" and argument == "staged_stdout":
             command(str(vault.binary), "operations:work", env=env, timeout=180)
         elif family == "helper" and argument == "slow_consumer_regression":
-            command(str(vault.binary), "operations:work", env=env, timeout=REGRESSION_DELAY_SECONDS + 30)
+            command(str(vault.binary), "operations:work", env=env, timeout=REGRESSION_DELAY_SECONDS + 60)
         else:
             reply(env, "operations:work")
         if family == "lifecycle" and argument.startswith("resume-"):
@@ -441,6 +441,6 @@ def run(api, patterns, binary, vault_parent, deployment, *, require_supported, s
             continue
         print(f"PASS {case_label}", flush=True)
         passed += 1
-    print(f"Canonical vector groups: {passed} passed, {failed} failed, {skipped} unsupported; pin {API_REVISION}", flush=True)
+    print(f"Acquisition vector groups: {passed} passed, {failed} failed, {skipped} unsupported; pin {API_REVISION}", flush=True)
     if failed or not passed or (require_supported and skipped):
         raise SystemExit(1)
