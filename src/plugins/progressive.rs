@@ -5,12 +5,12 @@ use tokio::sync::Mutex;
 use laravel::{Error, Result, task};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
-use stashd_protocol::input_world::{input_host as wire, io_host::PluginMetadata};
-use stashd_protocol::rpc::{DecimalU64, Outcome};
+use serde_json::value::RawValue;
+use stashd_protocol::Method;
+use stashd_protocol::input_world::{input_host as wire, input_plugin, io_host::PluginMetadata};
+use stashd_protocol::rpc::{DecimalU64, Outcome, Payload};
 use uuid::Uuid;
 
-use super::rpc::record;
 use super::staging::{self, Disk, Staging, WriterBinding};
 use crate::records_and_archives::custody::progressive::{
     AssetExpectation, AssetSeal, Change, Compatibility, ComponentExpectation, Coverage, Deficiency,
@@ -22,8 +22,6 @@ use crate::records_and_archives::custody::{
     PreparationId, Receipt, Request, ScopeId, StagingAllocation, progressive_asset_id,
 };
 
-const INPUT: &str = "stashd:plugin/input-host.";
-const RESERVATION: &str = "stashd:plugin/input-host.acquisition-reservation";
 // One entry is enough for a conforming paged reader. Short replies protect
 // peers with small receive frames and let the authority bound its replies.
 const MAX_ENTRIES: u32 = 1;
@@ -84,19 +82,18 @@ impl Session {
         })
     }
 
-    pub(crate) fn launch(intent: Intent, position: &Position) -> Result<Value> {
-        Ok(json!({
-            "intent":intent, "position": wire_position(position)?,
-            "maximum-changes-per-update":MAX_CHANGES, "maximum-entries-per-page":MAX_ENTRIES,
-        }))
-    }
-
-    pub(crate) fn terminal(value: &Value) -> Result<Terminal> {
-        let fields = record(value, &["scope-revision", "outcome"])?;
-        Ok(Terminal {
-            revision: staging::size(&fields["scope-revision"])?,
-            outcome: variant(&fields["outcome"])?,
-        })
+    pub(crate) fn launch(intent: Intent, position: Position) -> input_plugin::AcquisitionRequest {
+        input_plugin::AcquisitionRequest {
+            intent: match intent {
+                Intent::New => input_plugin::AcquisitionIntent::New,
+                Intent::Resume => input_plugin::AcquisitionIntent::Resume,
+                Intent::RetryMissing => input_plugin::AcquisitionIntent::RetryMissing,
+            },
+            position: position.into(),
+            maximum_changes_per_update: u32::try_from(MAX_CHANGES)
+                .expect("WIT acquisition change limit"),
+            maximum_entries_per_page: MAX_ENTRIES,
+        }
     }
 
     async fn request<T: DeserializeOwned + Send + 'static>(&self, request: Request) -> Result<T> {
@@ -133,155 +130,161 @@ impl Session {
         task::spawn_blocking(move || client.staging(scope, grant, bytes)).await?
     }
 
-    pub(super) fn handles(method: &str, params: &Value) -> bool {
+    pub(super) fn handles(method: Method) -> bool {
         matches!(
-            method.strip_prefix(INPUT),
-            Some(
-                "acquisition-state"
-                    | "confirm-resume"
-                    | "reserve"
-                    | "acquisition-reservation.extend"
-                    | "acquisition-reservation.open-writer"
-                    | "acquisition-reservation.checkpoint"
-            )
-        ) || method == "stashd:plugin/rpc.resource-drop"
-            && params["resource"]["$resource"]["type"] == RESERVATION
+            method,
+            Method::InputHostAcquisitionState
+                | Method::InputHostConfirmResume
+                | Method::InputHostUpdateExpectations
+                | Method::InputHostReserve
+                | Method::InputHostAcquisitionReservationExtend
+                | Method::InputHostAcquisitionReservationOpenWriter
+                | Method::InputHostAcquisitionReservationCheckpoint
+        )
     }
 
     pub(super) async fn call(
         &mut self,
-        method: &str,
-        params: Value,
+        method: Method,
+        params: Payload<'_>,
         response_bytes: usize,
-    ) -> Result<Value> {
-        let result = self.dispatch(method, params).await;
-        let mut value = match result {
-            Ok(result) => result,
-            Err(error) => refused(acquisition_error(error)?),
-        };
-        if serde_json::to_vec(&value)?.len() > response_bytes {
-            if method == "stashd:plugin/input-host.acquisition-state" {
-                value = refused(wire::AcquisitionError::LimitExceeded);
-            } else {
-                // A durable mutation may already have won. Closing the
-                // channel preserves uncertainty for the peer to reconcile.
-                return Err(Error::msg(
-                    "Acquisition response exceeds the negotiated frame",
-                ));
+    ) -> Result<Box<RawValue>> {
+        use Method::*;
+        let reply = match method {
+            InputHostAcquisitionState => encode_reply(self.state(params).await)?,
+            InputHostConfirmResume => encode_reply(self.confirm_resume(params.decode()?).await)?,
+            InputHostUpdateExpectations => {
+                encode_reply(self.update_expectations(params.decode()?).await)?
             }
+            InputHostReserve => {
+                let params: wire::ReserveParams = params.decode()?;
+                encode_reply(self.reserve(params.key.into()).await)?
+            }
+            InputHostAcquisitionReservationExtend => encode_reply(
+                async {
+                    self.require_mutation().await?;
+                    self.extend(params.decode()?).await
+                }
+                .await,
+            )?,
+            InputHostAcquisitionReservationOpenWriter => encode_reply(
+                async {
+                    self.require_mutation().await?;
+                    self.open_writer(params.decode()?).await
+                }
+                .await,
+            )?,
+            InputHostAcquisitionReservationCheckpoint => encode_reply(
+                async {
+                    self.require_mutation().await?;
+                    self.checkpoint(params.decode()?).await
+                }
+                .await,
+            )?,
+            _ => return Err(Error::msg("Unknown progressive acquisition callback")),
+        };
+        if reply.get().len() <= response_bytes {
+            return Ok(reply);
         }
-        Ok(value)
+        if method == InputHostAcquisitionState {
+            return encode_reply::<wire::AcquisitionPage>(Ok(Outcome::Error(
+                wire::AcquisitionError::LimitExceeded,
+            )));
+        }
+        // A durable mutation may already have won. Closing the channel
+        // preserves uncertainty for the peer to reconcile.
+        Err(Error::msg(
+            "Acquisition response exceeds the negotiated frame",
+        ))
     }
 
-    async fn dispatch(&mut self, method: &str, params: Value) -> Result<Value> {
-        let scope = self.scope;
-        let grant = self.grant;
-        if method == "stashd:plugin/rpc.resource-drop" {
-            let fields = record(&params, &["resource"])?;
-            let id = reservation_handle(&fields["resource"])?;
-            let reservation = self
-                .reservations
-                .remove(id)
-                .ok_or_else(invalid_reservation)?;
-            let remaining = reservation
-                .remaining
-                .lock()
-                .await
-                .take()
-                .expect("live reservation");
-            let used = reservation.authorised - remaining;
-            task::spawn_blocking(move || reservation.allocation.resize(used)).await??;
-            return Ok(Value::Null);
-        }
-        let mut method = method
-            .strip_prefix(INPUT)
-            .expect("registered progressive callback");
-        let response = match method {
-            "acquisition-state" => self.state(&params).await?,
-            "confirm-resume" => {
-                let fields = record(&params, &["capture-basis", "compatibility"])?;
-                let capture_basis = string(&fields["capture-basis"])?.to_owned();
-                let compatibility: Compatibility = variant(&fields["compatibility"])?;
-                crate::records_and_archives::publication_boundary(
-                    "acquisition-before-confirmation",
-                );
-                self.request::<()>(Request::ConfirmResume {
-                    scope,
-                    grant,
-                    capture_basis,
-                    compatibility,
-                })
-                .await?;
-                crate::records_and_archives::publication_boundary(
-                    "acquisition-before-confirmation-reply",
-                );
-                json!({"ok":null})
-            }
-            "reserve" => {
-                let key = component(&record(&params, &["key"])?["key"])?;
-                self.reserve(key).await?
-            }
-            _ => {
-                self.request::<()>(Request::CheckGrant {
-                    scope,
-                    grant,
-                    mutation: true,
-                })
-                .await?;
-                method = method
-                    .strip_prefix("acquisition-reservation.")
-                    .expect("registered reservation method");
-                self.reservation_call(method, &params).await?
-            }
-        };
-        Ok(response)
+    async fn require_mutation(&self) -> Result<()> {
+        self.request(Request::CheckGrant {
+            scope: self.scope,
+            grant: self.grant,
+            mutation: true,
+        })
+        .await
     }
 
-    pub(super) async fn update_expectations(
+    pub(super) async fn drop_reservation(&mut self, id: &str) -> Result<Box<RawValue>> {
+        let reservation = self
+            .reservations
+            .remove(id)
+            .ok_or_else(invalid_reservation)?;
+        let remaining = reservation
+            .remaining
+            .lock()
+            .await
+            .take()
+            .expect("live reservation");
+        let used = reservation.authorised - remaining;
+        match task::spawn_blocking(move || reservation.allocation.resize(used)).await? {
+            Ok(()) => Ok(serde_json::value::to_raw_value(&())?),
+            Err(error) => encode_reply::<()>(Err(error)),
+        }
+    }
+
+    async fn confirm_resume(
+        &self,
+        params: wire::ConfirmResumeParams,
+    ) -> Result<wire::ConfirmResumeReply> {
+        use wire::SourceCompatibility as Source;
+        let compatibility = match params.compatibility {
+            Source::Compatible(diagnostic) => Compatibility::Compatible(diagnostic.into()),
+            Source::Changed(diagnostic) => Compatibility::Changed(diagnostic.into()),
+            Source::Unverifiable(diagnostic) => Compatibility::Unverifiable(diagnostic.into()),
+        };
+        crate::records_and_archives::publication_boundary("acquisition-before-confirmation");
+        self.request::<()>(Request::ConfirmResume {
+            scope: self.scope,
+            grant: self.grant,
+            capture_basis: params.capture_basis,
+            compatibility,
+        })
+        .await?;
+        crate::records_and_archives::publication_boundary("acquisition-before-confirmation-reply");
+        Ok(Outcome::Ok(()))
+    }
+
+    async fn update_expectations(
         &mut self,
         params: wire::UpdateExpectationsParams,
     ) -> Result<wire::UpdateExpectationsReply> {
-        let changed = async {
-            self.discovery
-                .sync(&self.client, self.scope, self.grant)
-                .await?;
-            self.request::<Position>(Request::UpdateExpectations {
+        self.discovery
+            .sync(&self.client, self.scope, self.grant)
+            .await?;
+        let position = self
+            .request::<Position>(Request::UpdateExpectations {
                 scope: self.scope,
                 grant: self.grant,
                 update: params.update.into(),
             })
-            .await
-        }
-        .await;
-        match changed {
-            Ok(position) => {
-                self.discovery.basis.clone_from(&position.capture_basis);
-                Ok(Outcome::Ok(position.into()))
-            }
-            Err(error) => Ok(Outcome::Error(acquisition_error(error)?)),
-        }
+            .await?;
+        self.discovery.basis.clone_from(&position.capture_basis);
+        Ok(Outcome::Ok(position.into()))
     }
 
-    async fn state(&mut self, params: &Value) -> Result<Value> {
+    async fn state(&mut self, payload: Payload<'_>) -> Result<wire::AcquisitionStateReply> {
         self.require_live().await?;
-        let fields = record(params, &["cursor", "maximum"])?;
-        let maximum: u32 = serde_json::from_value(fields["maximum"].clone())?;
-        if maximum == 0 || maximum > MAX_ENTRIES {
-            return Ok(refused(wire::AcquisitionError::LimitExceeded));
+        let params: wire::AcquisitionStateParams = payload.decode()?;
+        if params.maximum == 0 || params.maximum > MAX_ENTRIES {
+            return Ok(Outcome::Error(wire::AcquisitionError::LimitExceeded));
         }
-        let (stamp, offset) = if fields["cursor"].is_null() {
+        let (stamp, offset) = if let Some(cursor) = params.cursor {
+            let Some((_, stamp, offset)) = self
+                .cursor
+                .as_ref()
+                .filter(|(token, _, _)| *token == cursor)
+            else {
+                return Ok(Outcome::Error(wire::AcquisitionError::Conflict));
+            };
+            (Some(*stamp), *offset)
+        } else {
             self.discovery
                 .sync(&self.client, self.scope, self.grant)
                 .await?;
             (None, 0)
-        } else {
-            let cursor = string(&fields["cursor"])?;
-            let Some((_, stamp, offset)) =
-                self.cursor.as_ref().filter(|(token, _, _)| token == cursor)
-            else {
-                return Ok(refused(wire::AcquisitionError::Conflict));
-            };
-            (Some(*stamp), *offset)
         };
         let page: Page = self
             .request(Request::AcquisitionState {
@@ -312,36 +315,56 @@ impl Session {
         if next.is_none() {
             self.cursor = None;
         }
-        Ok(
-            json!({"ok":{"position":wire_position(&page.position)?, "entries":entries, "next":next}}),
-        )
-    }
-
-    fn entry(&self, entry: Entry) -> Result<Value> {
-        Ok(match entry {
-            Entry::Asset { state } => json!({"tag":"asset","value":{
-                "expectation":{"asset-key":state.expectation.asset,"size":wire_size(&state.expectation.size)?},
-                "coverage":state.coverage.as_ref().map(wire_variant).transpose()?,
-            }}),
-            Entry::Component {
-                expectation,
-                receipt,
-            } => json!({"tag":"component","value":{
-                "expectation":{"key":wire_component(&expectation.key),"exact-bytes":expectation.exact_bytes.map(|size| size.to_string())},
-                "receipt":receipt.as_ref().map(|receipt| self.wire_receipt(receipt)).transpose()?,
-            }}),
-        })
-    }
-
-    fn wire_receipt(&self, receipt: &Receipt) -> Result<Value> {
-        Ok(json!({
-            "id":receipt.id, "asset-id":progressive_asset_id(&self.binding, &receipt.key.asset)?,
-            "key":wire_component(&receipt.key), "size-bytes":receipt.evidence.size.to_string(),
-            "sha512":receipt.evidence.digest,
+        Ok(Outcome::Ok(wire::AcquisitionPage {
+            position: page.position.into(),
+            entries,
+            next,
         }))
     }
 
-    async fn reserve(&mut self, key: Component) -> Result<Value> {
+    fn entry(&self, entry: Entry) -> Result<wire::AcquisitionEntry> {
+        Ok(match entry {
+            Entry::Asset { state } => wire::AcquisitionEntry::Asset(wire::AssetState {
+                expectation: wire::AssetExpectation {
+                    asset_key: state.expectation.asset,
+                    size: match state.expectation.size {
+                        ExpectedSize::Exact(bytes) => wire::ExpectedSize::Exact(DecimalU64(bytes)),
+                        ExpectedSize::Estimated(bytes) => {
+                            wire::ExpectedSize::Estimated(DecimalU64(bytes))
+                        }
+                        ExpectedSize::Unknown(diagnostic) => {
+                            wire::ExpectedSize::Unknown(diagnostic.into())
+                        }
+                    },
+                },
+                coverage: state.coverage.map(Into::into),
+            }),
+            Entry::Component {
+                expectation,
+                receipt,
+            } => wire::AcquisitionEntry::Component(wire::ComponentState {
+                expectation: wire::ComponentExpectation {
+                    key: expectation.key.into(),
+                    exact_bytes: expectation.exact_bytes.map(DecimalU64),
+                },
+                receipt: receipt
+                    .map(|receipt| self.wire_receipt(receipt))
+                    .transpose()?,
+            }),
+        })
+    }
+
+    fn wire_receipt(&self, receipt: Receipt) -> Result<wire::CustodyReceipt> {
+        Ok(wire::CustodyReceipt {
+            id: receipt.id.to_string(),
+            asset_id: progressive_asset_id(&self.binding, &receipt.key.asset)?.to_string(),
+            key: receipt.key.into(),
+            size_bytes: DecimalU64(receipt.evidence.size),
+            sha512: receipt.evidence.digest,
+        })
+    }
+
+    async fn reserve(&mut self, key: Component) -> Result<wire::ReserveReply> {
         crate::records_and_archives::publication_boundary("acquisition-before-reserve");
         let Entry::Component {
             expectation,
@@ -357,23 +380,23 @@ impl Session {
             return Err(Error::msg("Custody returned the wrong expectation"));
         };
         if let Some(receipt) = receipt {
-            return Ok(
-                json!({"ok":{"tag":"already-accepted","value":self.wire_receipt(&receipt)?}}),
-            );
+            return Ok(Outcome::Ok(wire::ReservationResult::AlreadyAccepted(
+                self.wire_receipt(receipt)?,
+            )));
         }
         if self
             .reservations
             .values()
             .any(|reservation| reservation.key == key)
         {
-            return Ok(refused(wire::AcquisitionError::Busy));
+            return Ok(Outcome::Error(wire::AcquisitionError::Busy));
         }
         if self.reservations.len() >= MAX_RESERVATIONS {
-            return Ok(refused(wire::AcquisitionError::LimitExceeded));
+            return Ok(Outcome::Error(wire::AcquisitionError::LimitExceeded));
         }
         let desired = expectation.exact_bytes.unwrap_or(INITIAL_BYTES);
         if desired > self.grant.maximum_bytes {
-            return Ok(refused(wire::AcquisitionError::Capacity));
+            return Ok(Outcome::Error(wire::AcquisitionError::Capacity));
         }
         let authorised = desired;
         let client = self.client.clone();
@@ -393,120 +416,136 @@ impl Session {
                 prepared: None,
             },
         );
-        Ok(json!({"ok":{"tag":"reserved","value":{
-            "reservation":{"$resource":{"type":RESERVATION,"id":id}},
-            "authorised-bytes":authorised.to_string(),
-        }}}))
+        Ok(Outcome::Ok(wire::ReservationResult::Reserved(
+            wire::ReservedComponent {
+                reservation: wire::AcquisitionReservation::new(id)
+                    .expect("generated reservation ID"),
+                authorised_bytes: DecimalU64(authorised),
+            },
+        )))
     }
 
-    async fn reservation_call(&mut self, method: &str, params: &Value) -> Result<Value> {
-        let fields = record(
-            params,
-            match method {
-                "extend" => &["self", "additional-bytes"],
-                "open-writer" => &["self", "media-type", "metadata"],
-                "checkpoint" => &["self", "artifact", "continuation"],
-                _ => unreachable!(),
-            },
-        )?;
-        let id = reservation_handle(&fields["self"])?;
+    async fn extend(
+        &mut self,
+        params: wire::AcquisitionReservationExtendParams,
+    ) -> Result<wire::AcquisitionReservationExtendReply> {
+        let reservation = self
+            .reservations
+            .get_mut(params.receiver.0.id())
+            .ok_or_else(invalid_reservation)?;
+        let additional = params.additional_bytes.0;
+        if additional == 0 {
+            return Err(Error::msg("Reservation extension must be positive"));
+        }
+        if reservation.prepared.is_some() {
+            return Ok(Outcome::Error(wire::AcquisitionError::Closed));
+        }
+        let Some(total) = reservation
+            .authorised
+            .checked_add(additional)
+            .filter(|total| *total <= self.grant.maximum_bytes)
+        else {
+            return Ok(Outcome::Error(wire::AcquisitionError::Capacity));
+        };
+        let allocation = reservation.allocation.clone();
+        task::spawn_blocking(move || allocation.resize(total)).await??;
+        reservation.authorised = total;
+        let mut remaining = reservation.remaining.lock().await;
+        *remaining.as_mut().expect("live reservation") += additional;
+        Ok(Outcome::Ok(DecimalU64(total)))
+    }
+
+    async fn open_writer(
+        &mut self,
+        params: wire::AcquisitionReservationOpenWriterParams,
+    ) -> Result<wire::AcquisitionReservationOpenWriterReply> {
+        let id = params.receiver.0.id();
         let reservation = self
             .reservations
             .get_mut(id)
             .ok_or_else(invalid_reservation)?;
-        match method {
-            "extend" => {
-                let additional = staging::size(&fields["additional-bytes"])?;
-                if additional == 0 {
-                    return Err(Error::msg("Reservation extension must be positive"));
-                }
-                if reservation.prepared.is_some() {
-                    return Ok(refused(wire::AcquisitionError::Closed));
-                }
-                let Some(total) = reservation
-                    .authorised
-                    .checked_add(additional)
-                    .filter(|total| *total <= self.grant.maximum_bytes)
-                else {
-                    return Ok(refused(wire::AcquisitionError::Capacity));
-                };
-                let allocation = reservation.allocation.clone();
-                task::spawn_blocking(move || allocation.resize(total)).await??;
-                reservation.authorised = total;
-                let mut remaining = reservation.remaining.lock().await;
-                *remaining.as_mut().expect("live reservation") += additional;
-                Ok(json!({"ok":total.to_string()}))
-            }
-            "open-writer" => {
-                if reservation.opened {
-                    return Ok(refused(wire::AcquisitionError::Busy));
-                }
-                let binding = WriterBinding {
-                    id: id.to_owned(),
-                    exact: reservation.exact,
-                    remaining: Arc::downgrade(&reservation.remaining),
-                    allocation: reservation.allocation.clone(),
-                };
-                let Some(writer) = self
-                    .staging
-                    .create_writer(&fields["media-type"], &fields["metadata"], Some(binding))
-                    .await?
-                else {
-                    return Ok(refused(wire::AcquisitionError::LimitExceeded));
-                };
-                reservation.opened = true;
-                Ok(json!({"ok":writer}))
-            }
-            "checkpoint" => {
-                let (file, charged) = self.staging.checkpoint_file(&fields["artifact"], id)?;
-                let descriptor = staged_descriptor(&fields["artifact"])?;
-                let continuation: Continuation = variant(&fields["continuation"])?;
-                if reservation
-                    .exact
-                    .is_some_and(|exact| exact != descriptor.size_bytes)
-                {
-                    return Ok(refused(wire::AcquisitionError::Conflict));
-                }
-                let prepared = match reservation.prepared {
-                    Some(prepared) => prepared,
-                    None => {
-                        let binding = Preparation {
-                            scope: self.scope,
-                            grant: self.grant,
-                            key: reservation.key.clone(),
-                        };
-                        let client = self.client.clone();
-                        let prepared = task::spawn_blocking(move || {
-                            let result = client.prepare_bundle(binding, file);
-                            drop(charged);
-                            result
-                        })
-                        .await??;
-                        use crate::operations::telemetry::{self, AcquisitionPhase};
-                        telemetry::acquisition_bytes(
-                            AcquisitionPhase::ExternalPreparation,
-                            prepared.evidence.size,
-                        );
-                        reservation.prepared = Some(prepared.id);
-                        prepared.id
-                    }
-                };
-                let receipt: Receipt = self
-                    .request(Request::Checkpoint {
-                        scope: self.scope,
-                        grant: self.grant,
-                        prepared,
-                        continuation,
-                        descriptor,
-                    })
-                    .await?;
-                crate::records_and_archives::publication_boundary(
-                    "acquisition-before-checkpoint-reply",
-                );
-                Ok(json!({"ok":self.wire_receipt(&receipt)?}))
-            }
-            _ => unreachable!(),
+        if reservation.opened {
+            return Ok(Outcome::Error(wire::AcquisitionError::Busy));
         }
+        let binding = WriterBinding {
+            id: id.to_owned(),
+            exact: reservation.exact,
+            remaining: Arc::downgrade(&reservation.remaining),
+            allocation: reservation.allocation.clone(),
+        };
+        let Some(writer) = self
+            .staging
+            .create_writer(params.media_type, params.metadata, None, Some(binding))
+            .await?
+        else {
+            return Ok(Outcome::Error(wire::AcquisitionError::LimitExceeded));
+        };
+        reservation.opened = true;
+        Ok(Outcome::Ok(writer))
+    }
+
+    async fn checkpoint(
+        &mut self,
+        params: wire::AcquisitionReservationCheckpointParams,
+    ) -> Result<wire::AcquisitionReservationCheckpointReply> {
+        let id = params.receiver.0.id();
+        let reservation = self
+            .reservations
+            .get_mut(id)
+            .ok_or_else(invalid_reservation)?;
+        let (file, charged) = self.staging.checkpoint_file(&params.artifact, id)?;
+        let descriptor = Descriptor {
+            reference: params.artifact.reference,
+            media_type: params.artifact.media_type,
+            size_bytes: params.artifact.size_bytes.0,
+            metadata: params
+                .artifact
+                .metadata
+                .into_iter()
+                .map(Facet::from)
+                .collect(),
+        };
+        if reservation
+            .exact
+            .is_some_and(|exact| exact != descriptor.size_bytes)
+        {
+            return Ok(Outcome::Error(wire::AcquisitionError::Conflict));
+        }
+        let prepared = match reservation.prepared {
+            Some(prepared) => prepared,
+            None => {
+                let binding = Preparation {
+                    scope: self.scope,
+                    grant: self.grant,
+                    key: reservation.key.clone(),
+                };
+                let client = self.client.clone();
+                let prepared = task::spawn_blocking(move || {
+                    let result = client.prepare_bundle(binding, file);
+                    drop(charged);
+                    result
+                })
+                .await??;
+                use crate::operations::telemetry::{self, AcquisitionPhase};
+                telemetry::acquisition_bytes(
+                    AcquisitionPhase::ExternalPreparation,
+                    prepared.evidence.size,
+                );
+                reservation.prepared = Some(prepared.id);
+                prepared.id
+            }
+        };
+        let receipt: Receipt = self
+            .request(Request::Checkpoint {
+                scope: self.scope,
+                grant: self.grant,
+                prepared,
+                continuation: params.continuation.into(),
+                descriptor,
+            })
+            .await?;
+        crate::records_and_archives::publication_boundary("acquisition-before-checkpoint-reply");
+        Ok(Outcome::Ok(self.wire_receipt(receipt)?))
     }
 }
 
@@ -530,33 +569,18 @@ fn acquisition_error(error: Error) -> Result<wire::AcquisitionError> {
     })
 }
 
-fn refused(tag: wire::AcquisitionError) -> Value {
-    json!({"error":tag})
-}
-
-fn reservation_handle(value: &Value) -> Result<&str> {
-    let (kind, id) = staging::handle(value)?;
-    if kind != RESERVATION {
-        return Err(invalid_reservation());
-    }
-    Ok(id)
+fn encode_reply<T: Serialize>(
+    reply: Result<Outcome<T, wire::AcquisitionError>>,
+) -> Result<Box<RawValue>> {
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) => Outcome::Error(acquisition_error(error)?),
+    };
+    Ok(serde_json::value::to_raw_value(&reply)?)
 }
 
 fn invalid_reservation() -> Error {
     Error::msg("Unknown acquisition reservation")
-}
-
-fn staged_descriptor(value: &Value) -> Result<Descriptor> {
-    let fields = record(
-        value,
-        &["reference", "media-type", "size-bytes", "metadata"],
-    )?;
-    Ok(Descriptor {
-        reference: string(&fields["reference"])?.to_owned(),
-        media_type: serde_json::from_value(fields["media-type"].clone())?,
-        size_bytes: staging::size(&fields["size-bytes"])?,
-        metadata: serde_json::from_value(fields["metadata"].clone())?,
-    })
 }
 
 impl From<wire::ExpectationUpdate> for Update {
@@ -565,11 +589,44 @@ impl From<wire::ExpectationUpdate> for Update {
             base_revision: update.base_revision.0,
             capture_basis: update.capture_basis,
             changes: update.changes.into_iter().map(Change::from).collect(),
-            continuation: match update.continuation {
-                wire::ContinuationUpdate::Keep => Continuation::Keep,
-                wire::ContinuationUpdate::Set(value) => Continuation::Set(value),
-                wire::ContinuationUpdate::Clear => Continuation::Clear,
-            },
+            continuation: update.continuation.into(),
+        }
+    }
+}
+
+impl From<wire::ContinuationUpdate> for Continuation {
+    fn from(value: wire::ContinuationUpdate) -> Self {
+        match value {
+            wire::ContinuationUpdate::Keep => Self::Keep,
+            wire::ContinuationUpdate::Set(value) => Self::Set(value),
+            wire::ContinuationUpdate::Clear => Self::Clear,
+        }
+    }
+}
+
+impl From<wire::ComponentKey> for Component {
+    fn from(key: wire::ComponentKey) -> Self {
+        Self {
+            asset: key.asset_key,
+            component: key.component_key,
+        }
+    }
+}
+
+impl From<Component> for wire::ComponentKey {
+    fn from(key: Component) -> Self {
+        Self {
+            asset_key: key.asset,
+            component_key: key.component,
+        }
+    }
+}
+
+impl From<PluginMetadata> for Facet {
+    fn from(facet: PluginMetadata) -> Self {
+        Self {
+            schema: facet.schema,
+            json: facet.json,
         }
     }
 }
@@ -580,10 +637,7 @@ impl From<wire::ExpectationChange> for Change {
         match change {
             E::DeclareAsset(expectation) => Self::DeclareAsset(expectation.into()),
             E::DeclareComponent(expectation) => Self::DeclareComponent(ComponentExpectation {
-                key: Component {
-                    asset: expectation.key.asset_key,
-                    component: expectation.key.component_key,
-                },
+                key: expectation.key.into(),
                 exact_bytes: expectation.exact_bytes.map(|bytes| bytes.0),
             }),
             E::ReviseSize(expectation) => Self::ReviseSize(expectation.into()),
@@ -636,14 +690,7 @@ impl From<wire::OutcomeDiagnostic> for Diagnostic {
     fn from(diagnostic: wire::OutcomeDiagnostic) -> Self {
         Self {
             message: diagnostic.message,
-            evidence: diagnostic
-                .evidence
-                .into_iter()
-                .map(|facet| Facet {
-                    schema: facet.schema,
-                    json: facet.json,
-                })
-                .collect(),
+            evidence: diagnostic.evidence.into_iter().map(Facet::from).collect(),
         }
     }
 }
@@ -696,69 +743,20 @@ impl From<Diagnostic> for wire::OutcomeDiagnostic {
     }
 }
 
-fn component(value: &Value) -> Result<Component> {
-    let fields = record(value, &["asset-key", "component-key"])?;
-    Ok(Component {
-        asset: string(&fields["asset-key"])?.to_owned(),
-        component: string(&fields["component-key"])?.to_owned(),
-    })
-}
-
-fn wire_component(key: &Component) -> Value {
-    json!({"asset-key":key.asset,"component-key":key.component})
-}
-
-fn wire_position(position: &Position) -> Result<Value> {
-    Ok(json!({
-        "scope-revision":position.revision.to_string(),"capture-basis":position.capture_basis,
-        "coverage":position.coverage.as_ref().map(wire_variant).transpose()?,
-        "continuation":position.continuation,
-    }))
-}
-
-fn wire_size(value: &impl Serialize) -> Result<Value> {
-    let mut value = wire_variant(value)?;
-    if matches!(value["tag"].as_str(), Some("exact" | "estimated")) {
-        value["value"] = json!(
-            value["value"]
-                .as_u64()
-                .expect("typed byte count")
-                .to_string()
-        );
+impl From<input_plugin::AcquisitionResult> for Terminal {
+    fn from(result: input_plugin::AcquisitionResult) -> Self {
+        Self {
+            revision: result.scope_revision.0,
+            outcome: result.outcome.into(),
+        }
     }
-    Ok(value)
-}
-
-fn variant<T: DeserializeOwned>(value: &Value) -> Result<T> {
-    if value.is_string() {
-        return Ok(serde_json::from_value(value.clone())?);
-    }
-    let fields = record(value, &["tag", "value"])?;
-    // Acquisition variants have no nullable payloads. Serde accepts a tagged null for unit cases.
-    if fields["value"].is_null() {
-        return Err(Error::msg("Invalid null acquisition variant payload"));
-    }
-    let tag = string(&fields["tag"])?;
-    Ok(serde_json::from_value(json!({tag:fields["value"]}))?)
-}
-
-fn wire_variant(value: &impl Serialize) -> Result<Value> {
-    let value = serde_json::to_value(value)?;
-    match value.as_object().and_then(|object| object.iter().next()) {
-        Some((tag, payload)) => Ok(json!({"tag":tag,"value":payload})),
-        None => Ok(value),
-    }
-}
-
-fn string(value: &Value) -> Result<&str> {
-    value
-        .as_str()
-        .ok_or_else(|| Error::msg("Expected WIT string"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::discovery::decode;
+    use serde_json::json;
 
     #[test]
     fn canonical_wire_integer_and_terminal_shapes() -> Result<()> {
@@ -791,13 +789,19 @@ mod tests {
         );
 
         let mut wire = json!({"scope-revision":"3", "outcome":"complete"});
-        assert_eq!(Session::terminal(&wire)?.outcome, Coverage::Complete);
+        let terminal = decode::<input_plugin::AcquisitionResult>(&wire)?;
+        assert_eq!(Terminal::from(terminal).outcome, Coverage::Complete);
         wire["outcome"] = json!({"tag":"complete","value":null});
-        assert!(Session::terminal(&wire).is_err());
+        assert!(decode::<input_plugin::AcquisitionResult>(&wire).is_err());
         wire["outcome"] = json!("complete");
         wire["artifacts"] = json!([]);
-        assert!(Session::terminal(&wire).is_err());
-        assert!(Session::terminal(&json!({"scope-revision":"3","outcome":"interrupted"})).is_err());
+        assert!(decode::<input_plugin::AcquisitionResult>(&wire).is_err());
+        assert!(
+            decode::<input_plugin::AcquisitionResult>(
+                &json!({"scope-revision":"3","outcome":"interrupted"})
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

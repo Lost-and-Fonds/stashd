@@ -8,16 +8,24 @@ use laravel_postgres::{self as pg, Insert, ProjectExt, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use stashd_protocol::input_world::{
+    input_host::{
+        CommitDiscoveryBatchReply, DiscoveryCommitError, DiscoveryContinuation,
+        DiscoveryRefreshState,
+    },
+    input_plugin::{DiscoverParams, DiscoveryIntent, DiscoveryRequest, PluginError},
+};
+use stashd_protocol::rpc::Outcome as WireOutcome;
 
 use crate::operations::{self, Attempt, Outcome};
 use crate::plugins::{
-    CommitDiscovery, DiscoveryBatch, DiscoveryProgress, InputMethod, MAX_DISCOVERIES, Packages,
-    invoke_discovery, run_input,
+    CommitDiscovery, DiscoveryBatch, DiscoveryProgress, InputMethod, InputSuccess, MAX_DISCOVERIES,
+    Packages, invoke_discovery, run_input,
 };
 
 use super::models::{Component, DiscoveryItem, DiscoveryRun, Input, InputId, RunId, SourceId};
 use super::{Batch, Intent, Observation, current_run, save_batch};
-use crate::records_and_archives::custody::progressive::DiscoveryObservation;
+use crate::records_and_archives::custody::progressive::{DiscoveryObservation, MAX_CHANGES};
 use crate::records_and_archives::custody::{Client, Grant, Request, ScopeId};
 
 pub const EXTERNAL_DISCOVERY: &str = "integration.external-discovery.v1";
@@ -99,7 +107,7 @@ pub async fn configure_external(
         DEADLINE,
     )
     .await?;
-    if probe["result"] != true {
+    if !matches!(probe.result, WireOutcome::Ok(InputSuccess::Probe(true))) {
         return Err(Error::msg("Selected Input cannot resolve this source"));
     }
     let resolved = run_input(
@@ -112,10 +120,13 @@ pub async fn configure_external(
         DEADLINE,
     )
     .await?;
-    let id = resolved["result"]["ok"]["id"]
-        .as_str()
-        .ok_or_else(|| Error::msg("Selected Input returned a typed resolution failure"))?;
-    let identity = EncodedToken::encode(id)?;
+    let WireOutcome::Ok(InputSuccess::Resolved(resolved)) = resolved.result else {
+        return Err(Error::msg(
+            "Selected Input returned a typed resolution failure",
+        ));
+    };
+    let id = resolved.id;
+    let identity = EncodedToken::encode(&id)?;
     let key = Sha256::digest(identity.0.as_bytes()).to_vec();
     db::transaction(async |tx| {
         pg::share_row_exclusive(&[ExternalInputPin::META.table])?.on(tx)?.statement().await?;
@@ -221,11 +232,25 @@ pub async fn discover_external(
     }
     let expected = saved.continuation;
     let progressive = job.producer_namespace.is_some();
-    let request = json!({"request":{
-        "input-id":job.resolved,"intent":job.intent,"options":[],
-        "continuation":state(expected.as_deref())?,"refresh-state":job.refresh.map(|value| json!({"value":value})),
-        "maximum-items-per-batch":MAX_DISCOVERIES,
-    }, "credentials":[]});
+    let request = DiscoverParams {
+        request: DiscoveryRequest {
+            input_id: job.resolved,
+            intent: match job.intent {
+                Intent::Refresh => DiscoveryIntent::Refresh,
+                Intent::Complete => DiscoveryIntent::Complete,
+            },
+            options: Vec::new(),
+            continuation: expected
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .map(|value| DiscoveryContinuation { value }),
+            refresh_state: job.refresh.map(|value| DiscoveryRefreshState { value }),
+            maximum_items_per_batch: MAX_DISCOVERIES,
+            maximum_expectation_changes_per_batch: u32::try_from(MAX_CHANGES)?,
+        },
+        credentials: Vec::new(),
+    };
     let result = invoke_discovery(
         Packages::open(&store()?)?,
         (job.plugin, job.revision, job.component),
@@ -242,13 +267,16 @@ pub async fn discover_external(
         operations::wait_for_revocation(attempt),
     )
     .await;
-    if result.as_ref().is_err_and(|error| {
-        error
-            .downcast_ref::<crate::plugins::TeardownFailed>()
-            .is_some()
-    }) {
-        return result.map(Outcome::Succeeded);
-    }
+    let result = match result {
+        Err(error)
+            if error
+                .downcast_ref::<crate::plugins::TeardownFailed>()
+                .is_some() =>
+        {
+            return Err(error);
+        }
+        result => result,
+    };
     // A terminal commit is authoritative even if the peer or its acknowledgement
     // failed. Re-read PostgreSQL because cancellation can land at COMMIT.
     let terminal = DiscoveryRun::query()
@@ -258,7 +286,7 @@ pub async fn discover_external(
     if let Some(terminal) = terminal {
         if !result
             .as_ref()
-            .is_ok_and(|reply| reply["result"].get("ok").is_some())
+            .is_ok_and(|reply| matches!(reply, WireOutcome::Ok(())))
         {
             tracing::warn!(
                 %run,
@@ -269,24 +297,34 @@ pub async fn discover_external(
             json!({"run_id":run,"coverage":serde_json::from_str::<Value>(terminal.0.get())?}),
         ));
     }
-    let result = result?;
-    if let Some(failure) = invocation_failure(&result, "discovery") {
-        return Ok(failure);
+    if let WireOutcome::Error(error) = result? {
+        return Ok(invocation_failure(error, "discovery"));
     }
     Err(Error::msg(
         "External discovery ended without accepted terminal coverage",
     ))
 }
 
-pub(super) fn invocation_failure(result: &Value, lifecycle: &str) -> Option<Outcome<Value>> {
-    let error = &result["result"]["error"];
-    let tag = error["tag"].as_str()?;
+pub(super) fn invocation_failure(error: PluginError, lifecycle: &str) -> Outcome<Value> {
+    use PluginError::*;
+    // These reason codes are persisted as part of the Operations outcome.
+    let (tag, detail) = match error {
+        Unsupported(detail) => ("unsupported", detail),
+        NotFound(detail) => ("not-found", detail),
+        CredentialDenied(detail) => ("credential-denied", detail),
+        CredentialUnavailable(detail) => ("credential-unavailable", detail),
+        Authentication(detail) => ("authentication", detail),
+        RateLimited(detail) => ("rate-limited", detail),
+        Unavailable(detail) => ("unavailable", detail),
+        InvalidData(detail) => ("invalid-data", detail),
+        Failed(detail) => ("failed", detail),
+    };
     let reason = format!("External {lifecycle} returned {tag}");
-    Some(if error["value"]["retryable"].as_bool() == Some(true) {
+    if detail.retryable {
         Outcome::Retryable(reason)
     } else {
         Outcome::Failed(reason)
-    })
+    }
 }
 
 struct Session<'a> {
@@ -303,24 +341,17 @@ impl CommitDiscovery for Session<'_> {
         &mut self,
         wire: Value,
         payload: stashd_protocol::rpc::Payload<'_>,
-    ) -> Result<Value> {
-        use stashd_protocol::input_world::input_host::CommitDiscoveryBatchParams;
-
+    ) -> Result<CommitDiscoveryBatchReply> {
         if self.terminal
             || wire["items"]
                 .as_array()
-                .is_some_and(|items| items.len() > MAX_DISCOVERIES)
+                .is_some_and(|items| items.len() > MAX_DISCOVERIES as usize)
         {
-            return Ok(json!({"error":"rejected"}));
+            return Ok(WireOutcome::Error(DiscoveryCommitError::Rejected));
         }
-        let expectations = self
-            .progressive
-            .then(|| payload.decode::<CommitDiscoveryBatchParams>())
-            .transpose()?
-            .map(|params| params.batch.expectations);
-        let batch = match DiscoveryBatch::from_wire(wire, expectations) {
+        let batch = match DiscoveryBatch::from_wire(wire, payload, self.progressive) {
             Err(error) if error.downcast_ref::<super::DiscoveryRejected>().is_some() => {
-                return Ok(json!({"error":"rejected"}));
+                return Ok(WireOutcome::Error(DiscoveryCommitError::Rejected));
             }
             result => result?,
         };
@@ -333,15 +364,14 @@ impl CommitDiscovery for Session<'_> {
                 )?),
                 Some(refresh.as_deref().map(EncodedToken::encode).transpose()?),
             ),
-            DiscoveryProgress::Partial(value) | DiscoveryProgress::Indeterminate(value) => {
+            DiscoveryProgress::Incomplete(value) => {
                 (None, Some(serde_json::value::to_raw_value(&value)?), None)
             }
         };
         let observations = batch
             .items
             .iter()
-            .map(|item| {
-                let id = item["id"].as_str().expect("validated discovery identity");
+            .map(|(id, item)| {
                 Observation::new(
                     SourceId(format!("{:x}", Sha256::digest(id.as_bytes()))),
                     item,
@@ -368,13 +398,13 @@ impl CommitDiscovery for Session<'_> {
             .as_ref()
             .is_err_and(|error| error.downcast_ref::<super::DiscoveryRejected>().is_some())
         {
-            return Ok(json!({"error":"rejected"}));
+            return Ok(WireOutcome::Error(DiscoveryCommitError::Rejected));
         }
         result?;
         crate::records_and_archives::publication_boundary("external-discovery-before-batch-ack");
         self.expected = continuation;
         self.terminal = terminal.is_some();
-        Ok(json!({"ok":null}))
+        Ok(WireOutcome::Ok(()))
     }
 }
 
@@ -534,10 +564,4 @@ impl DiscoveryImport {
         self.closed = closed || item_closed;
         Ok(())
     }
-}
-
-fn state(value: Option<&str>) -> Result<Option<Value>> {
-    value
-        .map(|encoded| Ok(json!({"value":serde_json::from_str::<String>(encoded)?})))
-        .transpose()
 }

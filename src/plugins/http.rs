@@ -15,12 +15,15 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_A
 use reqwest::{Method, Url};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use stashd_protocol::input_world::{
+    http_host::{HttpError, HttpHeader, HttpRequest},
+    io_host::{CredentialBinding, CredentialReference},
+};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use super::packages::Input;
-use super::rpc::{RUNTIME_MOUNTS, record};
+use super::rpc::RUNTIME_MOUNTS;
 use crate::records_and_archives::custody::{MAXIMUM_CAPTURE_BYTES, StagingAllocation};
 
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
@@ -86,24 +89,14 @@ pub(super) struct Request {
 }
 
 impl Request {
-    pub fn parse(request: &serde_json::Map<String, Value>) -> Result<Self> {
-        let method = Method::from_bytes(text(&request["method"])?.as_bytes())
+    pub fn parse(request: HttpRequest) -> Result<Self> {
+        let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| Error::msg("Invalid HTTP method token"))?;
-        let url = text(&request["url"])?.to_owned();
-        let credential = if request["credential"].is_null() {
-            None
-        } else {
-            Some(text(&record(&request["credential"], &["id"])?["id"])?.to_owned())
-        };
         let mut headers = HeaderMap::new();
         let mut forbidden = method.as_str().eq_ignore_ascii_case("CONNECT");
-        for value in request["headers"]
-            .as_array()
-            .ok_or_else(|| Error::msg("Expected HTTP header list"))?
-        {
-            let entry = record(value, &["name", "value"])?;
-            let name = HeaderName::from_bytes(text(&entry["name"])?.as_bytes())?;
-            let value = HeaderValue::from_str(text(&entry["value"])?)?;
+        for header in request.headers {
+            let name = HeaderName::from_bytes(header.name.as_bytes())?;
+            let value = HeaderValue::from_str(&header.value)?;
             forbidden |= matches!(
                 name.as_str(),
                 "host"
@@ -122,9 +115,9 @@ impl Request {
         }
         Ok(Self {
             method,
-            url,
+            url: request.url,
             headers,
-            credential,
+            credential: request.credential.map(|reference| reference.id),
             forbidden,
         })
     }
@@ -132,7 +125,7 @@ impl Request {
 
 pub(super) struct Received {
     pub status: u16,
-    pub headers: Vec<Value>,
+    pub headers: Vec<HttpHeader>,
     pub file: File,
     pub size: u64,
     pub allocation: Option<Arc<StagingAllocation>>,
@@ -234,11 +227,17 @@ impl HttpConfig {
 }
 
 impl Http {
-    pub fn credentials(&self) -> Value {
-        self.policy.credential.as_ref().map_or_else(
-            || json!([]),
-            |binding| json!([{"name":binding.slot,"reference":{"id":binding.id}}]),
-        )
+    pub fn credentials(&self) -> Vec<CredentialBinding> {
+        self.policy
+            .credential
+            .iter()
+            .map(|binding| CredentialBinding {
+                name: binding.slot.clone(),
+                reference: CredentialReference {
+                    id: binding.id.clone(),
+                },
+            })
+            .collect()
     }
 
     pub fn charge(&mut self, size: u64) -> bool {
@@ -292,12 +291,12 @@ impl Http {
         request: Request,
         body: Option<Vec<u8>>,
         allocate: Option<super::staging::Disk>,
-    ) -> Result<Received, Value> {
+    ) -> Result<Received, HttpError> {
+        use HttpError::*;
         if allocate.is_none() {
             self.remaining = self.remaining.min(TRANSFER_BUDGET);
         }
-        let denied = || json!({"error":"denied"});
-        let unavailable = || failure("unavailable", "HTTP transport unavailable");
+        let unavailable = || Unavailable("HTTP transport unavailable".into());
         let credential = match request.credential.as_deref() {
             None => None,
             Some(id) => Some(
@@ -305,10 +304,10 @@ impl Http {
                     .credential
                     .as_ref()
                     .filter(|binding| id == binding.id)
-                    .ok_or_else(denied)?,
+                    .ok_or(Denied)?,
             ),
         };
-        let url = Url::parse(&request.url).map_err(|_| denied())?;
+        let url = Url::parse(&request.url).map_err(|_| Denied)?;
         if request.forbidden
             || url.scheme() != self.origin.scheme()
             || url.origin() != self.origin.origin()
@@ -316,7 +315,7 @@ impl Http {
             || url.password().is_some()
             || url.fragment().is_some()
         {
-            return Err(denied());
+            return Err(Denied);
         }
         let directory = self.directory.clone();
         let slot = credential.map(|binding| binding.slot.clone());
@@ -330,11 +329,11 @@ impl Http {
         .await;
         let (current, token) = match check {
             Ok(Ok(result)) => result,
-            _ if credential.is_some() => return Err(json!({"error":"credential-unavailable"})),
-            _ => return Err(denied()),
+            _ if credential.is_some() => return Err(CredentialUnavailable),
+            _ => return Err(Denied),
         };
         if current.as_ref() != Some(&self.policy) {
-            return Err(denied());
+            return Err(Denied);
         }
         let mut headers = request.headers;
         if let Some(token) = token {
@@ -345,16 +344,16 @@ impl Http {
                 .filter(|token| {
                     !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())
                 })
-                .ok_or_else(|| json!({"error":"credential-unavailable"}))?;
+                .ok_or(CredentialUnavailable)?;
             let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| json!({"error":"credential-unavailable"}))?;
+                .map_err(|_| CredentialUnavailable)?;
             header.set_sensitive(true);
             headers.insert(AUTHORIZATION, header);
         }
         if self.managed {
             self.blocked_until = self.check_cooldown().await.map_err(|_| unavailable())?;
             if self.blocked_until.is_some() {
-                return Err(json!({"error":"rate-limited"}));
+                return Err(RateLimited);
             }
         }
         let host = self.origin.domain().expect("grant has DNS authority");
@@ -394,7 +393,7 @@ impl Http {
         let status = response.status().as_u16();
         match status {
             401 | 403 if credential.is_some() => {
-                return Err(json!({"error":"authentication-rejected"}));
+                return Err(AuthenticationRejected);
             }
             429 => {
                 if self.managed {
@@ -403,7 +402,7 @@ impl Http {
                         .await
                         .map_err(|_| unavailable())?;
                 }
-                return Err(json!({"error":"rate-limited"}));
+                return Err(RateLimited);
             }
             _ => {}
         }
@@ -412,11 +411,15 @@ impl Http {
             .iter()
             .map(|(name, value)| {
                 let value = std::str::from_utf8(value.as_bytes())
-                    .map_err(|_| failure("failed", "Response header is not UTF-8"))?;
-                Ok(json!({"name":name.as_str(),"value":value}))
+                    .map_err(|_| Failed("Response header is not UTF-8".into()))?;
+                Ok(HttpHeader {
+                    name: name.as_str().into(),
+                    value: value.into(),
+                })
             })
-            .collect::<Result<Vec<_>, Value>>()?;
-        let quota = || failure("body-failed", "HTTP transfer budget exhausted");
+            .collect::<Result<Vec<_>, HttpError>>()?;
+        let quota = || BodyFailed("HTTP transfer budget exhausted".into());
+        let storage = || BodyFailed("HTTP response storage unavailable".into());
         if response
             .content_length()
             .is_some_and(|size| size > self.remaining)
@@ -438,12 +441,12 @@ impl Http {
         })
         .await
         .map_err(|_| unavailable())?
-        .map_err(|_| failure("body-failed", "HTTP response storage unavailable"))?;
+        .map_err(|_| storage())?;
         let mut size = 0;
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| failure("body-failed", "Response body interrupted"))?
+            .map_err(|_| BodyFailed("Response body interrupted".into()))?
         {
             let count = chunk.len() as u64;
             let remaining = self.remaining;
@@ -469,7 +472,7 @@ impl Http {
             })
             .await
             .map_err(|_| unavailable())?
-            .map_err(|_| failure("body-failed", "HTTP response storage unavailable"))?;
+            .map_err(|_| storage())?;
             size += count;
         }
         if let Some(disk) = allocation.clone() {
@@ -546,14 +549,4 @@ fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
         return Err(Error::msg("Plugin HTTP policy file exceeds its size limit"));
     }
     Ok(Some(bytes))
-}
-
-pub(super) fn text(value: &Value) -> Result<&str> {
-    value
-        .as_str()
-        .ok_or_else(|| Error::msg("Expected WIT string"))
-}
-
-pub(super) fn failure(tag: &str, message: &str) -> Value {
-    json!({"error":{"tag":tag,"value":message}})
 }

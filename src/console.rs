@@ -1066,6 +1066,6 @@ async fn external_input(
         Duration::from_secs(timeout),
     )
     .await?;
-    console.line(reply.to_string());
+    console.line(reply.into_json().to_string());
     Ok(())
 }
