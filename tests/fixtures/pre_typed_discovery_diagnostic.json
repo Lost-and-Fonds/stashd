@@ -1,0 +1,7 @@
+{
+  "core_revision": "fdfd985760c08c91c7221714f9c9cab915b8a547",
+  "observation": "{\"id\":\"0\",\"reference\":\"diagnostic-discovery/array/1/0\",\"source\":null,\"size-bytes\":null,\"size-estimated\":false,\"metadata\":[]}",
+  "observation_sha256": "3f8c99b38a5193ef7213d7817967ddb825762086305939fbaabd2e315893f7c3",
+  "expectation_observations": "[{\"basis\":\"diagnostic-fixture\",\"changes\":[{\"seal-scope\":{\"indeterminate\":{\"message\":\"Notebook catalogue boundary is unknown\",\"evidence\":[{\"schema\":\"fixture:coverage\",\"json\":\"{ \\\"catalogue\\\": \\\"unbounded\\\" }\"}]}}}]}]",
+  "expectation_observations_sha256": "7806e1c4264b6d295ee1ac6a7b1db33b4ba36a07978a14ac74499425aa82aefb"
+}

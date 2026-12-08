@@ -166,6 +166,15 @@ python3 -B tests/claim_performance.py 19.0 CURRENT_BINARY
   The bounded peer also exercised a greater-than-3-KiB opaque Item ID, embedded
   NULs, `u64::MAX` and partial refresh retaining the complete baseline.
   Reproduce with `python3 -B tests/external_discovery_acceptance.py .local/sdk-proof/fixture`.
+- The typed v0.20 expectation decoder intentionally corrects validation:
+  live Discovery expectations and `update-expectations` require an
+  `indeterminate` diagnostic to be a named record. The old decoder also
+  accepted positional arrays. An actual pre-change run persisted the
+  resulting diagnostic in the existing domain object format, so replay
+  needs no array decoder. The regression test replays those exact
+  PostgreSQL bytes, checks the SHA-256 observation binding and the Vault
+  journal before and after authority restart, and verifies that both live
+  callbacks reject arrays without committing state.
 - 2026-12-02: Filesystem restoration was verified in a replacement PostgreSQL
   server with no copied operational records. A sealed candidate completed after
   SIGKILL and source-file removal. The unrelated sealed transaction remained

@@ -25,6 +25,13 @@ def variant(tag, value):
     return {"tag": tag, "value": value}
 
 
+def diagnostic_coverage(shape):
+    message = "Notebook catalogue boundary is unknown"
+    evidence = [{"schema": "fixture:coverage", "json": '{ "catalogue": "unbounded" }'}]
+    value = [message, evidence] if shape == "array" else {"message": message, "evidence": evidence}
+    return variant("indeterminate", value)
+
+
 def read():
     size = int.from_bytes(sys.stdin.buffer.read(4), "big")
     assert 0 < size <= receive_limit, size
@@ -355,6 +362,14 @@ def helper_events():
 
 def acquire(item, request):
     mode, argument, _, item_number = item["reference"].split("/")
+    if mode in ("diagnostic-discovery", "diagnostic-update"):
+        position = request["position"]
+        if mode == "diagnostic-update":
+            position = update(position, [variant("seal-scope", diagnostic_coverage(argument))],
+                              continuation=variant("set", "diagnostic-checkpoint"))
+            assert position["continuation"] == "diagnostic-checkpoint"
+        assert position["coverage"] == diagnostic_coverage("object")
+        return {"ok": {"scope-revision": position["scope-revision"], "outcome": position["coverage"]}}
     if mode == "vector-legacy":
         vectors = vector_data("input-acquisition")
         sample = {
@@ -558,6 +573,13 @@ elif operation == "discover":
         }
         if not legacy:
             batch["expectations"] = []
+        if source.startswith("diagnostic-discovery/"):
+            assert start == 0 and end == 1
+            batch["expectations"] = [{
+                "item-id": "0",
+                "capture-basis": "diagnostic-fixture",
+                "changes": [variant("seal-scope", diagnostic_coverage(source.split("/")[1]))],
+            }]
         assert callback(INPUT + "commit-discovery-batch", batch=batch) == {"ok": None}
     result = overlap_discovery(request) if source.startswith("overlap/") else (result or {"ok": None})
 elif operation == "acquire":
