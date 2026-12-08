@@ -2,12 +2,17 @@
 
 ## Reproduce the foundation checks
 
+The Rust build and hosted CI require no PHP checkout. For the optional
+cross-implementation commands below, set `PHP_REFERENCE` to an independently
+cloned and appropriately pinned
+[PHP reference](https://github.com/Lost-and-Fonds/stashd-core-php).
+
 ```sh
 cargo build --locked
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 python3 -B tests/acceptance.py \
-  ../core/docs/preservation/verification/integration-59ccd8d/fresh-physical-evidence.tar.gz
+  "$PHP_REFERENCE/docs/preservation/verification/integration-59ccd8d/fresh-physical-evidence.tar.gz"
 ```
 
 Uses the pinned PHP producer's bytes (SHA-256
@@ -276,17 +281,17 @@ reference checkout or connects to a configured working database.
 
 ```sh
 mkdir -p .local/php-reference
-git -C ../core archive 4f8c835 app config composer.json composer.lock tempest \
+git -C "$PHP_REFERENCE" archive 4f8c835 app config composer.json composer.lock tempest \
   | tar -x -C .local/php-reference
 COMPOSER_HOME="$PWD/.local/php-composer" /usr/bin/php -d extension=iconv /usr/bin/composer \
   --working-dir="$PWD/.local/php-reference" install --no-dev --no-scripts --no-plugins --no-interaction
 cargo build --locked --features publication-fault-injection
 cp target/debug/stashd-core .local/stashd-core-fault
 cargo build --locked
-fixture=../core/docs/preservation/verification/integration-59ccd8d/fresh-physical-evidence.tar.gz
+fixture="$PHP_REFERENCE/docs/preservation/verification/integration-59ccd8d/fresh-physical-evidence.tar.gz"
 python3 -B tests/publication_acceptance.py "$fixture" .local/php-reference .local/stashd-core-fault
 python3 -B tests/projection_acceptance.py "$fixture"
-git -C ../core show 4f8c835:tests/Support/RecordsAndArchives/transaction-adapter.php \
+git -C "$PHP_REFERENCE" show 4f8c835:tests/Support/RecordsAndArchives/transaction-adapter.php \
   > .local/php-reference/transaction-adapter.php
 python3 -B tests/transaction_acceptance.py "$fixture" .local/php-reference \
   .local/php-reference/transaction-adapter.php .local/stashd-core-fault
@@ -346,7 +351,7 @@ env -u COMPOSER_AUTH -u COMPOSER_VENDOR_DIR \
   GIT_CONFIG_GLOBAL=/dev/null /usr/bin/php /usr/bin/composer \
   --working-dir="$PWD/.local/sdk-proof/fixture" install \
   --no-dev --no-scripts --no-plugins --no-interaction --no-progress
-git -C ../core show 4f8c835:tests/fixtures/external-input-peer.php \
+git -C "$PHP_REFERENCE" show 4f8c835:tests/fixtures/external-input-peer.php \
   > .local/sdk-proof/external-input-peer.php
 cargo build --locked
 python3 -B tests/plugin_acceptance.py \
@@ -524,8 +529,8 @@ Raw JSON reports are under `.local/microtext/`:
 
 ```sh
 mkdir -p .local/microtext
-git -C ../core show 4f8c835:tools/fixtures/microtext.py > .local/microtext/microtext.py
-git -C ../core show 4f8c835:tests/fixtures/microtext/reference-v1.json > .local/microtext/reference-v1.json
+git -C "$PHP_REFERENCE" show 4f8c835:tools/fixtures/microtext.py > .local/microtext/microtext.py
+git -C "$PHP_REFERENCE" show 4f8c835:tests/fixtures/microtext/reference-v1.json > .local/microtext/reference-v1.json
 cargo build --locked
 cp target/debug/stashd-core .local/microtext/stashd-core
 for count in 100 1000 10000; do
