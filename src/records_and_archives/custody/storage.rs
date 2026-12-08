@@ -647,6 +647,20 @@ fn local_block_stack(source: &str, filesystem: &str) -> Result<String> {
     let mut node = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"))
         .canonicalize()
         .map_err(|_| unsupported())?;
+    // Hosted process-crash tests use a disposable ext4 loop mount. The
+    // fault build cannot serve qualified custody, and normal builds never
+    // admit a loop device, even with this environment variable set.
+    #[cfg(feature = "custody-fault-injection")]
+    if filesystem == "ext4" && std::env::var("STASHD_TEST_CUSTODY_LOOP").as_deref() == Ok("1") {
+        let backing = node.join("loop/backing_file");
+        if backing.is_file() {
+            return Ok(format!(
+                "process-crash-loop:{}:{}",
+                node.display(),
+                std::fs::read_to_string(backing)?.trim_end()
+            ));
+        }
+    }
     let selected = node.file_name().ok_or_else(unsupported)?;
     let mut identity = String::new();
     if filesystem == "btrfs" {

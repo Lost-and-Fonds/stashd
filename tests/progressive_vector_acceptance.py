@@ -360,7 +360,7 @@ def label(family, argument):
     return f"{name}:{argument}"
 
 
-def run(api, patterns, binary, vault_parent, deployment):
+def run(api, patterns, binary, vault_parent, deployment, *, require_supported):
     raw, acquisition, helper = fixtures(api)
     cases = [("trace", str(i), case, trace.unsupported(case)) for i, case in enumerate(acquisition["traces"])]
     cases += [("wire", name, indices, None) for name, indices in WIRE_CASES.items()]
@@ -427,5 +427,5 @@ def run(api, patterns, binary, vault_parent, deployment):
         print(f"PASS {case_label}", flush=True)
         passed += 1
     print(f"Canonical vector groups: {passed} passed, {failed} failed, {skipped} unsupported; pin {API_REVISION}", flush=True)
-    if failed or not passed:
+    if failed or not passed or (require_supported and skipped):
         raise SystemExit(1)
