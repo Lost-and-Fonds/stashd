@@ -1,7 +1,8 @@
 # Copyright and third-party notices
 
-First-party Stashd Core material: copyright © 2026 Stashd contributors.
-See [LICENSE](LICENSE) for the GNU Affero General Public License version 3.
+First-party Stashd Core material: copyright © 2026 Hazel Fidecaro.
+Licensed under the [GNU Affero General Public License version 3](LICENSE)
+(`AGPL-3.0-only`).
 
 - Laravel Rust application skeleton portions (including bootstrap code) are
   adapted from [Laravel Rust v0.1.2](https://github.com/laravel/rust/tree/d72b9cec3a1ee5917950983e35148fff3f471321).
@@ -9,4 +10,4 @@ See [LICENSE](LICENSE) for the GNU Affero General Public License version 3.
   applies to those portions.
 - [`contracts/plugin-package.schema.json`](contracts/plugin-package.schema.json)
   is the generated package schema from [Plugin API v0.20.0](https://github.com/Lost-and-Fonds/plugin-api/blob/b33c7d9cc9ec0c7cd609aff2900c3652f379d323/schema/plugin-package.schema.json).
-  The Plugin API is the contract authority; the schema retains its upstream terms.
+  The schema retains the Plugin API's [copyright and MIT permission notice](licenses/Plugin-API-MIT.txt).
