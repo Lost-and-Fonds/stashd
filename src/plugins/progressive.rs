@@ -6,13 +6,16 @@ use laravel::{Error, Result, task};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use stashd_protocol::input_world::{input_host as wire, io_host::PluginMetadata};
+use stashd_protocol::rpc::{DecimalU64, Outcome};
 use uuid::Uuid;
 
 use super::rpc::record;
 use super::staging::{self, Disk, Staging, WriterBinding};
 use crate::records_and_archives::custody::progressive::{
-    Change, Compatibility, Coverage, Descriptor, Entry, Intent, MAX_CHANGES, Page, Position, Stamp,
-    Terminal, Update,
+    AssetExpectation, AssetSeal, Change, Compatibility, ComponentExpectation, Coverage, Deficiency,
+    Descriptor, Diagnostic, Disposition, Entry, ExpectedSize, Facet, Intent, MAX_CHANGES, Page,
+    Position, Stamp, Terminal, Update,
 };
 use crate::records_and_archives::custody::{
     Binding, Client, Component, Continuation, Failure, FailureKind, Grant, Preparation,
@@ -136,7 +139,6 @@ impl Session {
             Some(
                 "acquisition-state"
                     | "confirm-resume"
-                    | "update-expectations"
                     | "reserve"
                     | "acquisition-reservation.extend"
                     | "acquisition-reservation.open-writer"
@@ -155,11 +157,11 @@ impl Session {
         let result = self.dispatch(method, params).await;
         let mut value = match result {
             Ok(result) => result,
-            Err(error) => acquisition_error(error)?,
+            Err(error) => refused(acquisition_error(error)?),
         };
         if serde_json::to_vec(&value)?.len() > response_bytes {
             if method == "stashd:plugin/input-host.acquisition-state" {
-                value = refused("limit-exceeded");
+                value = refused(wire::AcquisitionError::LimitExceeded);
             } else {
                 // A durable mutation may already have won. Closing the
                 // channel preserves uncertainty for the peer to reconcile.
@@ -215,22 +217,6 @@ impl Session {
                 );
                 json!({"ok":null})
             }
-            "update-expectations" => {
-                let fields = record(&params, &["update"])?;
-                let update = expectation_update(&fields["update"])?;
-                self.discovery
-                    .sync(&self.client, self.scope, self.grant)
-                    .await?;
-                let position: Position = self
-                    .request(Request::UpdateExpectations {
-                        scope,
-                        grant,
-                        update,
-                    })
-                    .await?;
-                self.discovery.basis.clone_from(&position.capture_basis);
-                json!({"ok":wire_position(&position)?})
-            }
             "reserve" => {
                 let key = component(&record(&params, &["key"])?["key"])?;
                 self.reserve(key).await?
@@ -251,12 +237,37 @@ impl Session {
         Ok(response)
     }
 
+    pub(super) async fn update_expectations(
+        &mut self,
+        params: wire::UpdateExpectationsParams,
+    ) -> Result<wire::UpdateExpectationsReply> {
+        let changed = async {
+            self.discovery
+                .sync(&self.client, self.scope, self.grant)
+                .await?;
+            self.request::<Position>(Request::UpdateExpectations {
+                scope: self.scope,
+                grant: self.grant,
+                update: params.update.into(),
+            })
+            .await
+        }
+        .await;
+        match changed {
+            Ok(position) => {
+                self.discovery.basis.clone_from(&position.capture_basis);
+                Ok(Outcome::Ok(position.into()))
+            }
+            Err(error) => Ok(Outcome::Error(acquisition_error(error)?)),
+        }
+    }
+
     async fn state(&mut self, params: &Value) -> Result<Value> {
         self.require_live().await?;
         let fields = record(params, &["cursor", "maximum"])?;
         let maximum: u32 = serde_json::from_value(fields["maximum"].clone())?;
         if maximum == 0 || maximum > MAX_ENTRIES {
-            return Ok(refused("limit-exceeded"));
+            return Ok(refused(wire::AcquisitionError::LimitExceeded));
         }
         let (stamp, offset) = if fields["cursor"].is_null() {
             self.discovery
@@ -268,7 +279,7 @@ impl Session {
             let Some((_, stamp, offset)) =
                 self.cursor.as_ref().filter(|(token, _, _)| token == cursor)
             else {
-                return Ok(refused("conflict"));
+                return Ok(refused(wire::AcquisitionError::Conflict));
             };
             (Some(*stamp), *offset)
         };
@@ -355,14 +366,14 @@ impl Session {
             .values()
             .any(|reservation| reservation.key == key)
         {
-            return Ok(refused("busy"));
+            return Ok(refused(wire::AcquisitionError::Busy));
         }
         if self.reservations.len() >= MAX_RESERVATIONS {
-            return Ok(refused("limit-exceeded"));
+            return Ok(refused(wire::AcquisitionError::LimitExceeded));
         }
         let desired = expectation.exact_bytes.unwrap_or(INITIAL_BYTES);
         if desired > self.grant.maximum_bytes {
-            return Ok(refused("capacity"));
+            return Ok(refused(wire::AcquisitionError::Capacity));
         }
         let authorised = desired;
         let client = self.client.clone();
@@ -410,14 +421,14 @@ impl Session {
                     return Err(Error::msg("Reservation extension must be positive"));
                 }
                 if reservation.prepared.is_some() {
-                    return Ok(refused("closed"));
+                    return Ok(refused(wire::AcquisitionError::Closed));
                 }
                 let Some(total) = reservation
                     .authorised
                     .checked_add(additional)
                     .filter(|total| *total <= self.grant.maximum_bytes)
                 else {
-                    return Ok(refused("capacity"));
+                    return Ok(refused(wire::AcquisitionError::Capacity));
                 };
                 let allocation = reservation.allocation.clone();
                 task::spawn_blocking(move || allocation.resize(total)).await??;
@@ -428,7 +439,7 @@ impl Session {
             }
             "open-writer" => {
                 if reservation.opened {
-                    return Ok(refused("busy"));
+                    return Ok(refused(wire::AcquisitionError::Busy));
                 }
                 let binding = WriterBinding {
                     id: id.to_owned(),
@@ -441,7 +452,7 @@ impl Session {
                     .create_writer(&fields["media-type"], &fields["metadata"], Some(binding))
                     .await?
                 else {
-                    return Ok(refused("limit-exceeded"));
+                    return Ok(refused(wire::AcquisitionError::LimitExceeded));
                 };
                 reservation.opened = true;
                 Ok(json!({"ok":writer}))
@@ -454,7 +465,7 @@ impl Session {
                     .exact
                     .is_some_and(|exact| exact != descriptor.size_bytes)
                 {
-                    return Ok(refused("conflict"));
+                    return Ok(refused(wire::AcquisitionError::Conflict));
                 }
                 let prepared = match reservation.prepared {
                     Some(prepared) => prepared,
@@ -499,26 +510,27 @@ impl Session {
     }
 }
 
-fn acquisition_error(error: Error) -> Result<Value> {
+fn acquisition_error(error: Error) -> Result<wire::AcquisitionError> {
+    use wire::AcquisitionError as Refusal;
     let Some(failure) = error.downcast_ref::<Failure>() else {
         return Err(error);
     };
-    Ok(refused(match failure.kind {
-        FailureKind::StaleAuthority => "stale-authority",
-        FailureKind::Cancelled => "cancelled",
-        FailureKind::Settled => "closed",
-        FailureKind::Conflict => "conflict",
-        FailureKind::LimitExceeded => "limit-exceeded",
-        FailureKind::Capacity => "capacity",
-        FailureKind::Busy => "busy",
-        FailureKind::NotDeclared => "not-declared",
-        FailureKind::ResumeRequired => "resume-required",
-        FailureKind::SourceIncompatible => "source-incompatible",
+    Ok(match failure.kind {
+        FailureKind::StaleAuthority => Refusal::StaleAuthority,
+        FailureKind::Cancelled => Refusal::Cancelled,
+        FailureKind::Settled => Refusal::Closed,
+        FailureKind::Conflict => Refusal::Conflict,
+        FailureKind::LimitExceeded => Refusal::LimitExceeded,
+        FailureKind::Capacity => Refusal::Capacity,
+        FailureKind::Busy => Refusal::Busy,
+        FailureKind::NotDeclared => Refusal::NotDeclared,
+        FailureKind::ResumeRequired => Refusal::ResumeRequired,
+        FailureKind::SourceIncompatible => Refusal::SourceIncompatible,
         _ => return Err(error),
-    }))
+    })
 }
 
-fn refused(tag: &str) -> Value {
+fn refused(tag: wire::AcquisitionError) -> Value {
     json!({"error":tag})
 }
 
@@ -547,56 +559,141 @@ fn staged_descriptor(value: &Value) -> Result<Descriptor> {
     })
 }
 
-fn expectation_update(value: &Value) -> Result<Update> {
-    let fields = record(
-        value,
-        &["base-revision", "capture-basis", "changes", "continuation"],
-    )?;
-    let changes = fields["changes"]
-        .as_array()
-        .ok_or_else(|| Error::msg("Expected an expectation change list"))?;
-    Ok(Update {
-        base_revision: staging::size(&fields["base-revision"])?,
-        capture_basis: serde_json::from_value(fields["capture-basis"].clone())?,
-        changes: changes
-            .iter()
-            .map(expectation_change)
-            .collect::<Result<_>>()?,
-        continuation: variant(&fields["continuation"])?,
-    })
+impl From<wire::ExpectationUpdate> for Update {
+    fn from(update: wire::ExpectationUpdate) -> Self {
+        Self {
+            base_revision: update.base_revision.0,
+            capture_basis: update.capture_basis,
+            changes: update.changes.into_iter().map(Change::from).collect(),
+            continuation: match update.continuation {
+                wire::ContinuationUpdate::Keep => Continuation::Keep,
+                wire::ContinuationUpdate::Set(value) => Continuation::Set(value),
+                wire::ContinuationUpdate::Clear => Continuation::Clear,
+            },
+        }
+    }
 }
 
-pub(super) fn expectation_change(value: &Value) -> Result<Change> {
-    let fields = record(value, &["tag", "value"])?;
-    let tag = string(&fields["tag"])?;
-    let payload = &fields["value"];
-    let translated = match tag {
-        "declare-asset" | "revise-size" => {
-            let fields = record(payload, &["asset-key", "size"])?;
-            let size = record(&fields["size"], &["tag", "value"])?;
-            let measure = string(&size["tag"])?;
-            let amount = match measure {
-                "exact" | "estimated" => json!(staging::size(&size["value"])?),
-                "unknown" => size["value"].clone(),
-                _ => return Err(Error::msg("Unknown expected size classification")),
-            };
-            json!({"asset":fields["asset-key"],"size":{measure:amount}})
+impl From<wire::ExpectationChange> for Change {
+    fn from(change: wire::ExpectationChange) -> Self {
+        use wire::ExpectationChange as E;
+        match change {
+            E::DeclareAsset(expectation) => Self::DeclareAsset(expectation.into()),
+            E::DeclareComponent(expectation) => Self::DeclareComponent(ComponentExpectation {
+                key: Component {
+                    asset: expectation.key.asset_key,
+                    component: expectation.key.component_key,
+                },
+                exact_bytes: expectation.exact_bytes.map(|bytes| bytes.0),
+            }),
+            E::ReviseSize(expectation) => Self::ReviseSize(expectation.into()),
+            E::SealAsset(seal) => Self::SealAsset(AssetSeal {
+                asset: seal.asset_key,
+                coverage: seal.coverage.into(),
+            }),
+            E::SealScope(coverage) => Self::SealScope(coverage.into()),
         }
-        "declare-component" => {
-            let fields = record(payload, &["key", "exact-bytes"])?;
-            let length = (!fields["exact-bytes"].is_null())
-                .then(|| staging::size(&fields["exact-bytes"]))
-                .transpose()?;
-            json!({"key":component(&fields["key"])?,"exact_bytes":length})
+    }
+}
+
+impl From<wire::AssetExpectation> for AssetExpectation {
+    fn from(expectation: wire::AssetExpectation) -> Self {
+        Self {
+            asset: expectation.asset_key,
+            size: match expectation.size {
+                wire::ExpectedSize::Exact(bytes) => ExpectedSize::Exact(bytes.0),
+                wire::ExpectedSize::Estimated(bytes) => ExpectedSize::Estimated(bytes.0),
+                wire::ExpectedSize::Unknown(diagnostic) => ExpectedSize::Unknown(diagnostic.into()),
+            },
         }
-        "seal-asset" => {
-            let fields = record(payload, &["asset-key", "coverage"])?;
-            json!({"asset":fields["asset-key"],"coverage":variant::<Coverage>(&fields["coverage"])?})
+    }
+}
+
+impl From<wire::ScopeCoverage> for Coverage {
+    fn from(coverage: wire::ScopeCoverage) -> Self {
+        match coverage {
+            wire::ScopeCoverage::Complete => Self::Complete,
+            wire::ScopeCoverage::Partial(gaps) => Self::Partial(
+                gaps.into_iter()
+                    .map(|gap| Deficiency {
+                        disposition: match gap.disposition {
+                            wire::DeficiencyDisposition::Retryable => Disposition::Retryable,
+                            wire::DeficiencyDisposition::Terminal => Disposition::Terminal,
+                            wire::DeficiencyDisposition::Unknown => Disposition::Unknown,
+                        },
+                        diagnostic: gap.diagnostic.into(),
+                    })
+                    .collect(),
+            ),
+            wire::ScopeCoverage::Indeterminate(diagnostic) => {
+                Self::Indeterminate(diagnostic.into())
+            }
         }
-        "seal-scope" => json!(variant::<Coverage>(payload)?),
-        _ => return Err(Error::msg("Unknown expectation change")),
-    };
-    Ok(serde_json::from_value(json!({tag:translated}))?)
+    }
+}
+
+impl From<wire::OutcomeDiagnostic> for Diagnostic {
+    fn from(diagnostic: wire::OutcomeDiagnostic) -> Self {
+        Self {
+            message: diagnostic.message,
+            evidence: diagnostic
+                .evidence
+                .into_iter()
+                .map(|facet| Facet {
+                    schema: facet.schema,
+                    json: facet.json,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<Position> for wire::AcquisitionPosition {
+    fn from(position: Position) -> Self {
+        Self {
+            scope_revision: DecimalU64(position.revision),
+            capture_basis: position.capture_basis,
+            continuation: position.continuation,
+            coverage: position.coverage.map(wire::ScopeCoverage::from),
+        }
+    }
+}
+
+impl From<Coverage> for wire::ScopeCoverage {
+    fn from(coverage: Coverage) -> Self {
+        match coverage {
+            Coverage::Complete => Self::Complete,
+            Coverage::Partial(gaps) => Self::Partial(
+                gaps.into_iter()
+                    .map(|gap| wire::Deficiency {
+                        disposition: match gap.disposition {
+                            Disposition::Retryable => wire::DeficiencyDisposition::Retryable,
+                            Disposition::Terminal => wire::DeficiencyDisposition::Terminal,
+                            Disposition::Unknown => wire::DeficiencyDisposition::Unknown,
+                        },
+                        diagnostic: gap.diagnostic.into(),
+                    })
+                    .collect(),
+            ),
+            Coverage::Indeterminate(diagnostic) => Self::Indeterminate(diagnostic.into()),
+        }
+    }
+}
+
+impl From<Diagnostic> for wire::OutcomeDiagnostic {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Self {
+            message: diagnostic.message,
+            evidence: diagnostic
+                .evidence
+                .into_iter()
+                .map(|facet| PluginMetadata {
+                    schema: facet.schema,
+                    json: facet.json,
+                })
+                .collect(),
+        }
+    }
 }
 
 fn component(value: &Value) -> Result<Component> {
@@ -675,15 +772,23 @@ mod tests {
             ],
             "continuation":"clear"
         });
-        let decoded = expectation_update(&wire)?;
+        let decoded = Update::from(stashd_protocol::rpc::decode::<wire::ExpectationUpdate>(
+            &serde_json::to_vec(&wire)?,
+        )?);
         assert_eq!(decoded.base_revision, 2);
         assert_eq!(decoded.changes.len(), 3);
         assert_eq!(decoded.continuation, Continuation::Clear);
         wire["changes"][0]["value"]["size"]["value"] = json!(3);
-        assert!(expectation_update(&wire).is_err());
+        assert!(
+            stashd_protocol::rpc::decode::<wire::ExpectationUpdate>(&serde_json::to_vec(&wire)?)
+                .is_err()
+        );
         wire["changes"][0]["value"]["size"]["value"] = json!("3");
         wire["continuation"] = json!({"tag":"clear","value":null});
-        assert!(expectation_update(&wire).is_err());
+        assert!(
+            stashd_protocol::rpc::decode::<wire::ExpectationUpdate>(&serde_json::to_vec(&wire)?)
+                .is_err()
+        );
 
         let mut wire = json!({"scope-revision":"3", "outcome":"complete"});
         assert_eq!(Session::terminal(&wire)?.outcome, Coverage::Complete);

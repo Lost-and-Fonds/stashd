@@ -3766,12 +3766,23 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "stashd-protocol",
  "tempfile",
  "tokio",
  "tracing",
  "uriparse",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "stashd-protocol"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4995b7e27dc587226e76799324237c02267161bd805bc474148649e3efa1d71a"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

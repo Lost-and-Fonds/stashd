@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use laravel::{Error, Result};
 use serde_json::{Value, json};
+use stashd_protocol::input_world::input_host::DiscoveredExpectations;
 
 use super::rpc::{canonical_u64, record};
 use crate::records_and_archives::custody::progressive::{DiscoveryObservation, MAX_CHANGES};
@@ -22,8 +23,11 @@ pub enum DiscoveryProgress {
 }
 
 impl DiscoveryBatch {
-    pub fn from_wire(value: Value, progressive: bool) -> Result<Self> {
-        let fields = if progressive {
+    pub fn from_wire(
+        mut value: Value,
+        supplied_expectations: Option<Vec<DiscoveredExpectations>>,
+    ) -> Result<Self> {
+        let fields = if supplied_expectations.is_some() {
             &["items", "progress", "expectations"][..]
         } else {
             &["items", "progress"]
@@ -84,37 +88,30 @@ impl DiscoveryBatch {
             _ => return Err(Error::msg("Invalid discovery progress variant")),
         };
         let mut expectations = Vec::new();
-        if progressive {
-            let supplied = batch["expectations"]
-                .as_array()
-                .ok_or_else(|| Error::msg("Expected discovery expectations"))?;
+        if let Some(supplied) = supplied_expectations {
             let mut count = 0;
             for entry in supplied {
-                let fields = record(entry, &["item-id", "capture-basis", "changes"])?;
-                let changes = fields["changes"]
-                    .as_array()
-                    .ok_or_else(|| Error::msg("Expected discovery expectation changes"))?;
-                count += changes.len();
-                if changes.is_empty() || count > MAX_CHANGES {
+                count += entry.changes.len();
+                if entry.changes.is_empty() || count > MAX_CHANGES {
                     return Err(crate::integration::DiscoveryRejected(
                         "Discovery change count is outside its bound".into(),
                     )
                     .into());
                 }
                 expectations.push((
-                    text(&fields["item-id"])?.into(),
+                    entry.item_id,
                     DiscoveryObservation {
-                        basis: text(&fields["capture-basis"])?.into(),
-                        changes: changes
-                            .iter()
-                            .map(super::progressive::expectation_change)
-                            .collect::<Result<_>>()?,
+                        basis: entry.capture_basis,
+                        changes: entry.changes.into_iter().map(Into::into).collect(),
                     },
                 ));
             }
         }
+        let Value::Array(items) = value["items"].take() else {
+            unreachable!("Item list was validated")
+        };
         Ok(Self {
-            items: items.clone(),
+            items,
             progress,
             expectations,
         })

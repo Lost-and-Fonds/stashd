@@ -299,7 +299,13 @@ struct Session<'a> {
 }
 
 impl CommitDiscovery for Session<'_> {
-    async fn commit(&mut self, wire: Value) -> Result<Value> {
+    async fn commit(
+        &mut self,
+        wire: Value,
+        payload: stashd_protocol::rpc::Payload<'_>,
+    ) -> Result<Value> {
+        use stashd_protocol::input_world::input_host::CommitDiscoveryBatchParams;
+
         if self.terminal
             || wire["items"]
                 .as_array()
@@ -307,7 +313,12 @@ impl CommitDiscovery for Session<'_> {
         {
             return Ok(json!({"error":"rejected"}));
         }
-        let batch = match DiscoveryBatch::from_wire(wire, self.progressive) {
+        let expectations = self
+            .progressive
+            .then(|| payload.decode::<CommitDiscoveryBatchParams>())
+            .transpose()?
+            .map(|params| params.batch.expectations);
+        let batch = match DiscoveryBatch::from_wire(wire, expectations) {
             Err(error) if error.downcast_ref::<super::DiscoveryRejected>().is_some() => {
                 return Ok(json!({"error":"rejected"}));
             }

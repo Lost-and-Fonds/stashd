@@ -13,6 +13,8 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use stashd_protocol::Method;
+use stashd_protocol::rpc::{Frame, Payload};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, unix::AsyncFd};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
@@ -56,11 +58,15 @@ impl std::fmt::Display for ProviderWait {
 impl std::error::Error for ProviderWait {}
 
 pub(crate) trait CommitDiscovery {
-    fn commit(&mut self, batch: Value) -> impl Future<Output = Result<Value>> + Send;
+    fn commit(
+        &mut self,
+        batch: Value,
+        payload: Payload<'_>,
+    ) -> impl Future<Output = Result<Value>> + Send;
 }
 
 impl CommitDiscovery for () {
-    async fn commit(&mut self, _: Value) -> Result<Value> {
+    async fn commit(&mut self, _: Value, _: Payload<'_>) -> Result<Value> {
         Err(Error::msg("Discovery requires an active Run"))
     }
 }
@@ -636,24 +642,6 @@ struct HelloParams {
     max_frame_bytes: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-enum Incoming {
-    Response {
-        protocol: u32,
-        id: String,
-        invocation: String,
-        result: Value,
-    },
-    Request {
-        protocol: u32,
-        id: String,
-        invocation: String,
-        method: String,
-        params: Value,
-    },
-}
-
 async fn exchange(
     child: &mut Child,
     method: InputMethod,
@@ -671,7 +659,11 @@ async fn exchange(
         .stdout
         .take()
         .ok_or_else(|| Error::msg("Plugin stdout is unavailable"))?;
-    let hello: Hello = serde_json::from_value(read_frame(&mut recv, HELLO_LIMIT).await?)?;
+    let hello = strict_json::decode(&read_frame(&mut recv, HELLO_LIMIT).await?)?;
+    if !hello.is_object() {
+        return Err(Error::msg("RPC frame must be a JSON object"));
+    }
+    let hello: Hello = serde_json::from_value(hello)?;
     if hello.protocol != 1
         || hello.kind != "request"
         || hello.method != "hello"
@@ -712,28 +704,28 @@ async fn exchange(
     let mut diagnostics = 0;
     let mut io = Staging::default();
     loop {
-        match serde_json::from_value(read_frame(&mut recv, RECEIVE_LIMIT).await?)? {
-            Incoming::Response {
-                protocol,
+        let frame = read_frame(&mut recv, RECEIVE_LIMIT).await?;
+        match stashd_protocol::rpc::decode_frame(&frame)? {
+            Frame::Response {
                 id,
                 invocation: peer,
                 result,
             } => {
-                validate_invocation(protocol, &peer, invocation)?;
+                validate_invocation(&peer, invocation)?;
                 if id != request_id {
                     return Err(Error::msg("Unmatched RPC response"));
                 }
+                let result = strict_json::decode(result.as_bytes())?;
                 validate_result(method, &result)?;
                 return Ok(result);
             }
-            Incoming::Request {
-                protocol,
+            Frame::Request {
                 id,
                 invocation: peer,
                 method: capability,
                 params,
             } => {
-                validate_invocation(protocol, &peer, invocation)?;
+                validate_invocation(&peer, invocation)?;
                 // These sequential calls can stream gigabytes. Their IDs only
                 // correlate the current reply; resource handles carry authority.
                 let streaming = matches!(&services, Services::Progressive(_))
@@ -751,6 +743,33 @@ async fn exchange(
                 {
                     return Err(Error::msg("Unexpected or excessive RPC capability call"));
                 }
+                if method == InputMethod::Discover
+                    && capability == Method::InputHostCommitDiscoveryBatch.as_str()
+                {
+                    let Services::Discovery(commit) = &mut services else {
+                        return Err(Error::msg("Discovery requires an active Run"));
+                    };
+                    // Retain the observation writer's member ordering.
+                    let mut args = strict_json::decode(params.as_bytes())?;
+                    record(&args, &["batch"])?;
+                    let result = commit.commit(args["batch"].take(), params).await?;
+                    write_frame(&mut send, limit, callback(&id, invocation, result)).await?;
+                    continue;
+                }
+                if capability == Method::InputHostUpdateExpectations.as_str()
+                    && let Services::Progressive(session) = &mut services
+                {
+                    let result = session.update_expectations(params.decode()?).await?;
+                    let reply = serde_json::to_vec(&callback(&id, invocation, result))?;
+                    if reply.len() > limit as usize {
+                        return Err(Error::msg(
+                            "Acquisition response exceeds the negotiated frame",
+                        ));
+                    }
+                    write_frame_bytes(&mut send, limit, &reply).await?;
+                    continue;
+                }
+                let params = strict_json::decode(params.as_bytes())?;
                 let result = match (method, capability.as_str()) {
                     (
                         InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,
@@ -781,14 +800,6 @@ async fn exchange(
                         }
                         diagnostics += 1;
                         Value::Null
-                    }
-                    (InputMethod::Discover, "stashd:plugin/input-host.commit-discovery-batch") => {
-                        let Services::Discovery(commit) = &mut services else {
-                            return Err(Error::msg("Discovery requires an active Run"));
-                        };
-                        commit
-                            .commit(record(&params, &["batch"])?["batch"].clone())
-                            .await?
                     }
                     (
                         InputMethod::Resolve | InputMethod::Discover | InputMethod::Acquire,
@@ -897,8 +908,8 @@ fn callback<'a, T>(id: &'a str, invocation: &'a str, result: T) -> Callback<'a, 
     }
 }
 
-fn validate_invocation(protocol: u32, peer: &str, invocation: &str) -> Result<()> {
-    if protocol != 1 || peer != invocation {
+fn validate_invocation(peer: &str, invocation: &str) -> Result<()> {
+    if peer != invocation {
         return Err(Error::msg("Unexpected RPC invocation"));
     }
     Ok(())
@@ -1012,18 +1023,14 @@ pub(super) fn record<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<St
         .ok_or_else(|| Error::msg("Unexpected RPC record fields"))
 }
 
-async fn read_frame(stream: &mut (impl AsyncRead + Unpin), limit: u32) -> Result<Value> {
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin), limit: u32) -> Result<Vec<u8>> {
     let size = stream.read_u32().await?;
     if size == 0 || size > limit {
         return Err(Error::msg("RPC frame exceeds its limit or is empty"));
     }
     let mut bytes = vec![0; size as usize];
     stream.read_exact(&mut bytes).await?;
-    let value = strict_json::decode(&bytes)?;
-    if !value.is_object() {
-        return Err(Error::msg("RPC frame must be a JSON object"));
-    }
-    Ok(value)
+    Ok(bytes)
 }
 
 async fn write_frame(
@@ -1032,11 +1039,19 @@ async fn write_frame(
     frame: impl Serialize,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(&frame)?;
+    write_frame_bytes(stream, limit, &bytes).await
+}
+
+async fn write_frame_bytes(
+    stream: &mut (impl AsyncWrite + Unpin),
+    limit: u32,
+    bytes: &[u8],
+) -> Result<()> {
     let length = u32::try_from(bytes.len())?;
     if length == 0 || length > limit {
         return Err(Error::msg("RPC frame exceeds peer limit"));
     }
     stream.write_u32(length).await?;
-    stream.write_all(&bytes).await?;
+    stream.write_all(bytes).await?;
     Ok(())
 }
