@@ -18,6 +18,7 @@ from fixtures import acquisition_trace_vectors as trace
 from fixtures.acquisition_wire_lifecycle import CASES as LIFECYCLE_CASES
 from fixtures.acquisition_wire_vectors import CASES as WIRE_CASES
 from fixtures.helper_ownership_vectors import CASES as OWNERSHIP_CASES
+from fixtures.helper_vectors import REGRESSION_BYTES, REGRESSION_DELAY_SECONDS
 from progressive_acquisition_acceptance import setup, schedule, scope_for
 from publication_acceptance import object_path, physical
 
@@ -257,6 +258,8 @@ def execute(vault, revision, sql, family, argument, vector, acquisition, helper,
             assert time.monotonic() - before >= delay
         elif family == "helper" and argument == "staged_stdout":
             command(str(vault.binary), "operations:work", env=env, timeout=180)
+        elif family == "helper" and argument == "slow_consumer_regression":
+            command(str(vault.binary), "operations:work", env=env, timeout=REGRESSION_DELAY_SECONDS + 30)
         else:
             reply(env, "operations:work")
         if family == "lifecycle" and argument.startswith("resume-"):
@@ -294,6 +297,15 @@ def execute(vault, revision, sql, family, argument, vector, acquisition, helper,
         elif argument == "slow_consumer":
             length = vector["child_output_bytes"]
             expected = {"content": (digest_zeroes(length), length)}
+        elif argument == "slow_consumer_regression":
+            events = decisions(vault, scope)
+            receipt, = [index for index, event in enumerate(events) if event["kind"] == "accept"]
+            grant = next(event["grant"] for event in events if event["kind"] == "activate")
+            renewals = [event["grant"] for event in events[:receipt] if event["kind"] == "renew"]
+            assert len(renewals) >= 3, f"Expected at least three renewals before the receipt, saw {len(renewals)}"
+            assert all(renewal == grant for renewal in renewals), "Renewal changed the grant"
+            assert sum(event["kind"] == "settle-acquisition" for event in events) == 1
+            expected = {"content": (digest_zeroes(REGRESSION_BYTES), REGRESSION_BYTES)}
         check_publication(vault, status["demands"][0]["result"], expected, legacy=legacy)
         if family == "helper" and argument == "child-crash-retains-output":
             terminal = vault.submit("inspect", scope=scope)["progressive_terminal"]
@@ -360,7 +372,7 @@ def label(family, argument):
     return f"{name}:{argument}"
 
 
-def run(api, patterns, binary, vault_parent, deployment, *, require_supported):
+def run(api, patterns, binary, vault_parent, deployment, *, require_supported, skip_endurance):
     raw, acquisition, helper = fixtures(api)
     cases = [("trace", str(i), case, trace.unsupported(case)) for i, case in enumerate(acquisition["traces"])]
     cases += [("wire", name, indices, None) for name, indices in WIRE_CASES.items()]
@@ -372,9 +384,12 @@ def run(api, patterns, binary, vault_parent, deployment, *, require_supported):
               for mode in (*LEGACY_HOST, "modern-success", "modern-rejects-legacy")]
     cases += [("helper", case["name"], case, None)
               for case in helper["event_order"]]
-    cases += [("helper", group, helper[group], None)
-              for group in helper if group not in {"contract", "event_order"}]
+    omitted = {"contract", "event_order"}
+    if skip_endurance:
+        omitted.add("slow_consumer")
+    cases += [("helper", group, helper[group], None) for group in helper if group not in omitted]
     cases.append(("helper", "exit-kind-with-writer", None, None))
+    cases.append(("helper", "slow_consumer_regression", None, None))
     cases += [("ownership", name, None, None) for name in OWNERSHIP_CASES]
     labels = [label(family, argument) for family, argument, _, _ in cases]
     assert len(labels) == len(set(labels)), "Duplicate canonical vector labels"

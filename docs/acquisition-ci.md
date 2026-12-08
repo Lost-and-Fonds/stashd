@@ -6,25 +6,40 @@ tests, PostgreSQL persistence acceptance, the Operations scheduler, and
 Operations traces. Those checks do not run the public acquisition peer or the
 progressive custody authority harness.
 
-The [Acquisition regression workflow](../.github/workflows/acquisition.yml)
-uses the release `custody-fault-injection` binary and the v0.20.0 Plugin API
+The required [Acquisition regression workflow](../.github/workflows/acquisition.yml)
+and the separate [Acquisition endurance qualification workflow](../.github/workflows/acquisition-endurance.yml)
+use the release `custody-fault-injection` binary and the v0.20.0 Plugin API
 Git tree. The vector harness reads fixtures at the released commit
 `b33c7d9cc9ec0c7cd609aff2900c3652f379d323` and both gates fail on unsupported
 selections as well as failed assertions and unmatched selectors.
 
 | Gate | Trigger | Suites and evidence |
 | --- | --- | --- |
-| PR (`pr`) | Open, reopen, update, or label a PR (unless the full gate is requested) | `progressive_custody_acceptance.py`: authority death, durable checkpoint replay, partial settlement, and restart across compound publication and release decisions. `trace:0`: no Retry Missing mutation before compatible confirmation. `trace:6`: kill the worker after the durable checkpoint and before the reply, refuse the stale grant, and return the original receipt through a replacement RPC invocation. `helper:ownership-running-output`: reject access while the helper owns the writer. `helper:exit-kind-with-writer`: distinguish normal exit from signal death and hand back or discard the writer accordingly. |
-| Comprehensive (`full`) | Mondays at 04:23 UTC, **Run workflow**, or add the `acquisition-acceptance` label to a PR | The same authority suite; `progressive_acquisition_acceptance.py --faults --extended` (notebook modes, worker faults and PostgreSQL outage, Discovery overlap, Retry Missing, explicit Resume after Stop, indeterminate settlement, and helper-held writer recovery); all pinned vector groups (20 acquisition traces, 21 wire examples in 12 groups, four legacy cases, and 23 helper groups). This includes staged 1 GiB stdout and the separate **1 GiB / 3,600-second** slow-consumer case. |
+| PR regression (`pr`) | Open, reopen, update, or label a PR (unless comprehensive regression is requested) | `progressive_custody_acceptance.py`: authority death, durable checkpoint replay, partial settlement, and restart across compound publication and release decisions. `trace:0`: no Retry Missing mutation before compatible confirmation. `trace:6`: kill the worker after the durable checkpoint and before the reply, refuse the stale grant, and return the original receipt through a replacement RPC invocation. `helper:ownership-running-output`: reject access while the helper owns the writer. `helper:exit-kind-with-writer`: distinguish normal exit from signal death and hand back or discard the writer accordingly. The accelerated slow-consumer case also runs here. |
+| Comprehensive regression (`full`) | Mondays at 04:23 UTC, **Run workflow** on Acquisition regression, or add `acquisition-acceptance` to a PR | The same authority suite; `progressive_acquisition_acceptance.py --faults --extended` (notebook modes, worker faults and PostgreSQL outage, Discovery overlap, Retry Missing, explicit Resume after Stop, indeterminate settlement, and helper-held writer recovery); all pinned regression vectors, including staged 1 GiB stdout, plus the accelerated slow-consumer case. |
+| Endurance qualification (`endurance`) | Nightly at 05:23 UTC, `v*` candidate tags, **Run workflow** on Acquisition endurance qualification, or the `acquisition-endurance` PR label | The unchanged canonical **1 GiB / 3,600-second** slow-consumer case, by itself. Its result is separate from the required `acquisition` check. |
 
-Create the `acquisition-acceptance` repository label if it does not exist. It
-requests the full suite on the current PR and subsequent updates while it
-remains applied. Routine PR test execution has a five-minute budget; the
-full suite has a 120-minute test budget. Setup and the release build are
-separate steps. The canonical slow-consumer case alone took **1 h 1 min 5 s**
-in the original local proof; it is not shortened in CI. Only its proof build
-receives the extended acquisition deadline. See the workflow's timed suite
-logs for hosted durations; budgets are not measurements.
+The accelerated case stages 16 MiB while the guest does not poll for 35
+seconds. It requires the final stdout count in the first poll, retained
+stderr, return of the original writer, at least three renewals of the same
+production grant before the only receipt, one settlement, and published bytes
+verified by SHA-512. The literal case retains its original timing, payload,
+assertions and extended invocation deadline.
+
+Apply `acquisition-endurance` to changes in helper output draining/backpressure,
+resource or writer lifetime, grant renewal, or progressive custody; check that
+the PR's endurance run passes before merging such a change. Before publishing
+a release, wait for a successful endurance run for the exact candidate commit.
+Push the `v*` tag without publishing the release, or dispatch explicitly with
+`gh workflow run acquisition-endurance.yml -f candidate=<commit-or-tag>`.
+The scheduled run tests the default branch; it does not qualify a different
+release candidate. A failed endurance run is a failed **Acquisition endurance
+qualification** check: open its job log for the `helper:slow_consumer` failure
+and rerun that workflow on the same candidate after diagnosing it.
+
+Routine PR tests have a five-minute budget. Comprehensive regression and
+endurance each have a 120-minute test budget, with setup and the release build
+in separate steps. The original local endurance proof took **1 h 1 min 5 s**.
 
 ## Prerequisites and reproduction
 
@@ -44,6 +59,7 @@ vault_parent=/absolute/path/on/supported/local/storage
 api=/absolute/path/to/plugin-api
 bash tests/acquisition_ci.sh pr target/release/stashd-core "$vault_parent" "$api"
 bash tests/acquisition_ci.sh full target/release/stashd-core "$vault_parent" "$api"
+bash tests/acquisition_ci.sh endurance target/release/stashd-core "$vault_parent" "$api"
 ```
 
 Hosted CI uses an ephemeral Ubuntu 26.04 VM and a disposable 8 GiB ext4 loop
