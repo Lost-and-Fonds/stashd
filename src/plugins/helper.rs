@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::progressive::Session;
 use super::rpc::{TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace};
-use super::staging::{Staging, Stream, Writer};
+use super::staging::{Staging, Stream, TransferredWriter};
 use crate::helper_supervisor::{EXITED, FAILED, STARTED};
 use crate::records_and_archives::custody::StagingAllocation;
 
@@ -70,7 +70,7 @@ struct OutputState {
 }
 
 enum Terminal {
-    Exited(i32, Option<Box<Writer>>),
+    Exited(i32, Option<TransferredWriter>),
     Cancelled,
     TimedOut,
     Failed(&'static str),
@@ -160,12 +160,10 @@ impl Helpers {
         params: StartHelperParams,
     ) -> Result<StartHelperReply> {
         let name = &params.name;
-        let has_output = params.output.is_some();
         let writer = params
             .output
             .map(|handle| session.staging.take_writer(handle))
-            .transpose()?
-            .flatten();
+            .transpose()?;
         let input = params
             .input
             .map(|handle| session.staging.take_stream(handle))
@@ -192,11 +190,14 @@ impl Helpers {
                 "Helper input unavailable".into(),
             )));
         }
-        if has_output && writer.is_none() {
-            return Ok(Outcome::Error(HelperError::Failed(
-                "Staged writer is closed".into(),
-            )));
-        }
+        let writer = match writer {
+            Some(None) => {
+                return Ok(Outcome::Error(HelperError::Failed(
+                    "Staged writer is closed".into(),
+                )));
+            }
+            writer => writer.flatten(),
+        };
         if let Some(writer) = &writer
             && !writer.is_live().await
         {
@@ -210,7 +211,7 @@ impl Helpers {
             )));
         }
         let allocation = match session
-            .helper_storage(SPOOL_BYTES * if has_output { 1 } else { 2 })
+            .helper_storage(SPOOL_BYTES * if writer.is_some() { 1 } else { 2 })
             .await
         {
             Ok(allocation) => allocation,
@@ -370,10 +371,8 @@ impl Helper {
                 let result = match terminal {
                     Terminal::Exited(code, writer) => {
                         let writer = match writer {
-                            Some(writer) if writer.is_live().await => {
-                                Some(staging.return_writer(writer))
-                            }
-                            _ => None,
+                            Some(writer) => staging.return_writer(writer).await,
+                            None => None,
                         };
                         HelperTerminal::Exited(HelperExit {
                             code,
@@ -400,7 +399,7 @@ async fn run(
     output: Arc<Output>,
     mut cancel: watch::Receiver<bool>,
     input: Option<Stream>,
-    writer: Option<Box<Writer>>,
+    writer: Option<TransferredWriter>,
 ) -> Result<()> {
     let stdin = child.stdin.take().expect("helper stdin");
     let stdout = child.stdout.take().expect("helper stdout");
@@ -426,7 +425,7 @@ async fn run(
     let state = output.clone();
     let failure = failures.clone();
     let mut stderr = task::spawn(async move {
-        let result = drain(stderr, state, 1, None).await;
+        let result = drain(stderr, state, 1, None).await.map(drop);
         if result.is_err() {
             failure.send_replace(true);
         }
@@ -440,21 +439,21 @@ async fn run(
     });
     let mut failure_signal = failure_signal;
     let mut exit_status = [0; 2];
-    let mut terminal = tokio::select! {
+    let mut exit = tokio::select! {
         biased;
         exit = status.read_exact(&mut exit_status) => match (exit, exit_status) {
-            (Ok(_), [EXITED, code]) => Terminal::Exited(i32::from(code), None),
-            (Ok(_), [FAILED, 0]) => Terminal::Failed("Helper did not exit normally"),
-            _ => Terminal::Failed("Helper supervisor did not report its exit"),
+            (Ok(_), [EXITED, code]) => Ok(i32::from(code)),
+            (Ok(_), [FAILED, 0]) => Err(Terminal::Failed("Helper did not exit normally")),
+            _ => Err(Terminal::Failed("Helper supervisor did not report its exit")),
         },
-        _ = cancel.wait_for(|cancelled| *cancelled) => Terminal::Cancelled,
-        _ = failure_signal.wait_for(|failed| *failed) => Terminal::Failed("Helper stream failed"),
-        _ = tokio::time::sleep(deadline) => Terminal::TimedOut,
+        _ = cancel.wait_for(|cancelled| *cancelled) => Err(Terminal::Cancelled),
+        _ = failure_signal.wait_for(|failed| *failed) => Err(Terminal::Failed("Helper stream failed")),
+        _ = tokio::time::sleep(deadline) => Err(Terminal::TimedOut),
     };
     {
         let mut state = output.state.lock().expect("helper output state");
         if state.cancelled {
-            terminal = Terminal::Cancelled;
+            exit = Err(Terminal::Cancelled);
         }
         state.determined = true;
     }
@@ -469,14 +468,15 @@ async fn run(
         stdout.abort();
         stderr.abort();
     }
-    if let Terminal::Exited(code, _) = terminal {
-        terminal = match streams {
-            Ok((Ok(Ok(writer)), Ok(Ok(None)))) if stopped.is_ok() && !*failure_signal.borrow() => {
-                Terminal::Exited(code, writer)
-            }
-            _ => Terminal::Failed("Helper output could not be completed"),
-        };
-    }
+    let terminal = match (exit, streams) {
+        (Ok(code), Ok((Ok(Ok(writer)), Ok(Ok(())))))
+            if stopped.is_ok() && !*failure_signal.borrow() =>
+        {
+            Terminal::Exited(code, writer)
+        }
+        (Ok(_), _) => Terminal::Failed("Helper output could not be completed"),
+        (Err(terminal), _) => terminal,
+    };
     output.state.lock().expect("helper output state").terminal = Some(terminal);
     output.changed.notify_one();
     stopped
@@ -493,8 +493,8 @@ async fn drain(
     mut reader: impl AsyncRead + Unpin,
     output: Arc<Output>,
     channel: usize,
-    mut writer: Option<Box<Writer>>,
-) -> Result<Option<Box<Writer>>> {
+    mut writer: Option<TransferredWriter>,
+) -> Result<Option<TransferredWriter>> {
     let mut observed = 0;
     let mut buffer = vec![0; 65536];
     loop {
@@ -503,10 +503,7 @@ async fn drain(
             return Ok(writer);
         }
         if let Some(writer) = &mut writer {
-            writer
-                .append(&buffer[..count], true)
-                .await
-                .map_err(|_| Error::msg("Helper writer refused output"))?;
+            writer.append(&buffer[..count]).await?;
         } else {
             if observed + count as u64 > SPOOL_BYTES {
                 return Err(Error::msg("Helper output spool exhausted"));

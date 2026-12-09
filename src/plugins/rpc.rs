@@ -252,7 +252,7 @@ pub(crate) async fn invoke_acquire(
     .await?;
     match reply.result {
         Outcome::Ok(InputSuccess::LegacyAcquired(mut value)) => {
-            let artifacts = staging.adopt(&value)?;
+            let artifacts = staging.adopt_legacy(&value)?;
             Ok(Outcome::Ok((value["outcome"].take(), artifacts)))
         }
         Outcome::Error(error) => Ok(Outcome::Error(error)),
