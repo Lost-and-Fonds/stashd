@@ -392,7 +392,8 @@ def run(api, patterns, binary, vault_parent, deployment, *, require_supported):
             continue
         adapters = {"trace": ("acquisition_trace_vectors.py",), "wire": ("acquisition_wire_vectors.py",),
                     "lifecycle": ("acquisition_wire_lifecycle.py",),
-                    "helper": ("helper_vectors.py",), "ownership": ("helper_ownership_vectors.py",), "legacy": ()}[family]
+                    "helper": ("helper_vectors.py",),
+                    "ownership": ("helper_ownership_vectors.py", "helper_vectors.py"), "legacy": ()}[family]
         options = {
             "vector_files": {**raw, "vector-scenario.json": json.dumps({
                 "receive-limit": case.get("frame_max_bytes", 1024 * 1024) if family == "helper" and isinstance(case, dict)

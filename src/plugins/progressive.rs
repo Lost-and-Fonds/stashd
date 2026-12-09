@@ -459,23 +459,23 @@ impl Session {
         &mut self,
         params: wire::AcquisitionReservationOpenWriterParams,
     ) -> Result<wire::AcquisitionReservationOpenWriterReply> {
-        let id = params.receiver.0.id();
+        let handle = params.receiver.0;
         let reservation = self
             .reservations
-            .get_mut(id)
+            .get_mut(handle.id())
             .ok_or_else(invalid_reservation)?;
         if reservation.opened {
             return Ok(Outcome::Error(wire::AcquisitionError::Busy));
         }
         let binding = WriterBinding {
-            id: id.to_owned(),
+            reservation: handle,
             exact: reservation.exact,
             remaining: Arc::downgrade(&reservation.remaining),
             allocation: reservation.allocation.clone(),
         };
         let Some(writer) = self
             .staging
-            .create_writer(params.media_type, params.metadata, None, Some(binding))
+            .open_reserved_writer(params.media_type, params.metadata, binding)
             .await?
         else {
             return Ok(Outcome::Error(wire::AcquisitionError::LimitExceeded));
@@ -493,7 +493,9 @@ impl Session {
             .reservations
             .get_mut(id)
             .ok_or_else(invalid_reservation)?;
-        let (file, charged) = self.staging.checkpoint_file(&params.artifact, id)?;
+        let (file, charged) = self
+            .staging
+            .checkpoint_file(&params.artifact, &params.receiver.0)?;
         let descriptor = Descriptor {
             reference: params.artifact.reference,
             media_type: params.artifact.media_type,

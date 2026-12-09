@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
+use std::marker::PhantomData;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Weak};
 
@@ -8,21 +9,24 @@ use serde_json::Value;
 use serde_json::value::{RawValue, to_raw_value};
 use stashd_protocol::input_world::{
     http_host::{
-        HttpClient, HttpClientRequestParams, HttpClientRequestReply, HttpError, HttpResponse,
-        OpenHttpClientParams,
+        HttpClientRequestParams, HttpClientRequestReply, HttpClientResource, HttpError,
+        HttpResponse, OpenHttpClientParams,
     },
-    input_host::{CredentialError, OpenCredentialParams, OpenCredentialReply},
+    input_host::{
+        AcquisitionReservation, CredentialError, OpenCredentialParams, OpenCredentialReply,
+    },
     io_host::{
-        ByteStream, ByteStreamReadParams, ByteStreamReadReply, OpenStagedArtifactParams,
-        OpenStagedArtifactReply, OpenStagingAreaParams, PluginMetadata, StagedArtifact,
-        StagedWriter, StagedWriterFinishParams, StagedWriterFinishReply, StagedWriterWriteParams,
-        StagedWriterWriteReply, StagingArea, StagingAreaCreateParams, StagingError, StreamError,
+        ByteStream, ByteStreamReadParams, ByteStreamReadReply, ByteStreamResource,
+        OpenStagedArtifactParams, OpenStagedArtifactReply, OpenStagingAreaParams, PluginMetadata,
+        StagedArtifact, StagedWriter, StagedWriterFinishParams, StagedWriterFinishReply,
+        StagedWriterResource, StagedWriterWriteParams, StagedWriterWriteReply,
+        StagingAreaCreateParams, StagingAreaResource, StagingError, StreamError,
     },
 };
-use stashd_protocol::rpc::{DecimalU64, Outcome, Payload};
+use stashd_protocol::rpc::{DecimalU64, Handle, Outcome, Payload, Resource};
 use stashd_protocol::{Method, ResourceKind};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMappedMutexGuard, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::discovery::{decode, deficiencies, validate_metadata};
@@ -30,16 +34,15 @@ use super::http::{self, Http};
 use super::rpc::record;
 use crate::records_and_archives::custody::{Client, Grant, ScopeId, StagingAllocation};
 
-const AREA: ResourceKind = ResourceKind::IoHostStagingArea;
-const WRITER: ResourceKind = ResourceKind::IoHostStagedWriter;
-const STREAM: ResourceKind = ResourceKind::IoHostByteStream;
-const HTTP_CLIENT: ResourceKind = ResourceKind::HttpHostHttpClient;
 pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESOURCES: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct Staging {
-    resources: HashMap<String, Resource>,
+    areas: Registry<StagingAreaResource, ()>,
+    writers: Registry<StagedWriterResource, Option<Writer>>,
+    streams: Registry<ByteStreamResource, Stream>,
+    http_clients: Registry<HttpClientResource, ()>,
     finished: HashMap<String, Artifact>,
     written: Arc<Mutex<u64>>,
     allocation: Option<Arc<StagingAllocation>>,
@@ -59,27 +62,73 @@ impl Disk {
     }
 }
 
-enum Resource {
-    Area,
-    Writer(Option<Box<Writer>>),
-    Stream(Stream),
-    HttpClient,
+struct Registry<R, T> {
+    entries: HashMap<String, T>,
+    kind: PhantomData<R>,
 }
 
-pub(super) struct Writer {
-    id: String,
+impl<R, T> Default for Registry<R, T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<R: Resource, T> Registry<R, T> {
+    fn register(&mut self, resource: T) -> Handle<R> {
+        // UUIDs always render as a nonempty string.
+        let handle =
+            Handle::new(Uuid::new_v4().simple().to_string()).expect("generated resource ID");
+        self.insert(&handle, resource);
+        handle
+    }
+
+    fn insert(&mut self, handle: &Handle<R>, resource: T) {
+        self.entries.insert(handle.id().to_owned(), resource);
+    }
+
+    fn get_mut(&mut self, handle: &Handle<R>) -> Result<&mut T> {
+        self.entries
+            .get_mut(handle.id())
+            .ok_or_else(unknown_resource)
+    }
+
+    fn remove(&mut self, handle: &Handle<R>) -> Result<T> {
+        self.entries
+            .remove(handle.id())
+            .ok_or_else(unknown_resource)
+    }
+}
+
+pub(super) struct TransferredWriter {
+    handle: StagedWriter,
+    writer: Writer,
+}
+
+struct Writer {
     file: Arc<File>,
-    allocation: Option<Arc<StagingAllocation>>,
     media: Option<String>,
     metadata: Vec<PluginMetadata>,
-    legacy_metadata: Option<Value>,
     size: u64,
-    binding: Option<WriterBinding>,
-    temporary_bytes: Arc<Mutex<u64>>,
+    source: WriterSource,
+}
+
+enum WriterSource {
+    Legacy {
+        metadata: Value,
+        budget: Arc<Mutex<u64>>,
+    },
+    Temporary {
+        allocation: Arc<StagingAllocation>,
+        budget: Arc<Mutex<u64>>,
+    },
+    Reserved(WriterBinding),
 }
 
 pub(super) struct WriterBinding {
-    pub(super) id: String,
+    pub(super) reservation: AcquisitionReservation,
     pub(super) remaining: Weak<Mutex<Option<u64>>>,
     pub(super) exact: Option<u64>,
     pub(super) allocation: Arc<StagingAllocation>,
@@ -90,16 +139,22 @@ pub(super) struct Stream {
     position: u64,
     remaining: u64,
     failed: bool,
-    _allocation: Option<Arc<StagingAllocation>>,
+    allocation: Option<Arc<StagingAllocation>>,
 }
 
 struct Artifact {
     file: Arc<File>,
     receipt: StagedArtifact,
-    legacy_details: Option<Value>,
-    size: u64,
-    reservation: Option<String>,
-    allocation: Option<Arc<StagingAllocation>>,
+    source: ArtifactSource,
+}
+
+enum ArtifactSource {
+    Legacy(Value),
+    Temporary(Arc<StagingAllocation>),
+    Reserved {
+        reservation: AcquisitionReservation,
+        allocation: Arc<StagingAllocation>,
+    },
 }
 
 pub(crate) struct Adopted {
@@ -121,107 +176,106 @@ impl Staging {
         }
     }
 
-    pub(super) async fn create_writer(
+    pub(super) async fn open_reserved_writer(
         &mut self,
         media: Option<String>,
-        facets: Vec<PluginMetadata>,
-        legacy_metadata: Option<Value>,
-        binding: Option<WriterBinding>,
+        metadata: Vec<PluginMetadata>,
+        binding: WriterBinding,
     ) -> Result<Option<StagedWriter>> {
-        validate_metadata(&facets)?;
-        if self.resources.len() >= MAX_RESOURCES || self.finished.len() >= MAX_RESOURCES {
+        self.create_writer(media, metadata, WriterSource::Reserved(binding))
+            .await
+    }
+
+    async fn create_writer(
+        &mut self,
+        media: Option<String>,
+        metadata: Vec<PluginMetadata>,
+        source: WriterSource,
+    ) -> Result<Option<StagedWriter>> {
+        validate_metadata(&metadata)?;
+        if self.at_resource_limit() || self.finished.len() >= MAX_RESOURCES {
             return Ok(None);
         }
-        let allocation = binding
-            .as_ref()
-            .map(|binding| binding.allocation.clone())
-            .or_else(|| self.allocation.clone());
-        let storage = allocation.clone();
+        let storage = source.allocation().cloned();
         let file = task::spawn_blocking(move || match storage {
             Some(allocation) => allocation.tempfile(),
             None => tempfile::tempfile(),
         })
         .await??;
-        let id = self.register(Resource::Writer(Some(Box::new(Writer {
-            id: Uuid::new_v4().simple().to_string(),
+        Ok(Some(self.writers.register(Some(Writer {
             file: Arc::new(file),
-            allocation,
             media,
-            metadata: facets,
-            legacy_metadata,
+            metadata,
             size: 0,
-            binding,
-            temporary_bytes: self.written.clone(),
-        }))));
-        Ok(Some(StagedWriter::new(id).expect("generated writer ID")))
+            source,
+        }))))
     }
 
-    pub(super) fn take_writer(&mut self, handle: StagedWriter) -> Result<Option<Box<Writer>>> {
-        let id = handle.id();
-        self.lookup(id, WRITER)?;
-        let Some(Resource::Writer(writer)) = self.resources.remove(id) else {
-            unreachable!()
-        };
-        Ok(writer)
+    pub(super) fn take_writer(
+        &mut self,
+        handle: StagedWriter,
+    ) -> Result<Option<TransferredWriter>> {
+        Ok(self
+            .writers
+            .remove(&handle)?
+            .map(|writer| TransferredWriter { handle, writer }))
     }
 
-    pub(super) fn return_writer(&mut self, writer: Box<Writer>) -> StagedWriter {
-        // At most one owned writer returns per bounded helper resource.
-        let id = self.register(Resource::Writer(Some(writer)));
-        StagedWriter::new(id).expect("generated writer ID")
+    pub(super) async fn return_writer(
+        &mut self,
+        transfer: TransferredWriter,
+    ) -> Option<StagedWriter> {
+        let TransferredWriter { handle, writer } = transfer;
+        if !writer.is_live().await {
+            return None;
+        }
+        // At most one previously issued writer returns per bounded helper resource.
+        self.writers.insert(&handle, Some(writer));
+        Some(handle)
     }
 
     pub(super) fn take_stream(&mut self, handle: ByteStream) -> Result<Stream> {
-        let id = handle.id();
-        self.lookup(id, STREAM)?;
-        let Some(Resource::Stream(stream)) = self.resources.remove(id) else {
-            unreachable!()
-        };
-        Ok(stream)
+        self.streams.remove(&handle)
     }
 
     pub(super) fn checkpoint_file(
         &self,
         descriptor: &StagedArtifact,
-        reservation: &str,
+        reservation: &AcquisitionReservation,
     ) -> Result<(File, Arc<StagingAllocation>)> {
         validate_metadata(&descriptor.metadata)?;
-        let artifact = self
-            .finished
-            .get(&descriptor.reference)
-            .filter(|artifact| {
-                &artifact.receipt == descriptor
-                    && artifact.reservation.as_deref() == Some(reservation)
-            })
-            .ok_or_else(|| {
-                Error::msg("Checkpoint requires this reservation's exact staged descriptor")
-            })?;
-        Ok((
-            artifact.file.try_clone()?,
-            artifact.allocation.clone().expect("reservation allocation"),
+        if let Some(artifact) = self.finished.get(&descriptor.reference)
+            && &artifact.receipt == descriptor
+            && let ArtifactSource::Reserved {
+                reservation: owner,
+                allocation,
+            } = &artifact.source
+            && owner.id() == reservation.id()
+        {
+            return Ok((artifact.file.try_clone()?, allocation.clone()));
+        }
+        Err(Error::msg(
+            "Checkpoint requires this reservation's exact staged descriptor",
         ))
     }
 
-    fn register(&mut self, resource: Resource) -> String {
-        let id = match &resource {
-            Resource::Writer(Some(writer)) => writer.id.clone(),
-            _ => Uuid::new_v4().simple().to_string(),
-        };
-        self.resources.insert(id.clone(), resource);
-        id
-    }
-
-    fn lookup(&mut self, id: &str, kind: ResourceKind) -> Result<&mut Resource> {
-        self.resources
-            .get_mut(id)
-            .filter(|resource| resource.kind() == kind)
-            .ok_or_else(|| Error::msg("Unknown or dropped staging resource"))
+    fn at_resource_limit(&self) -> bool {
+        self.areas.entries.len()
+            + self.writers.entries.len()
+            + self.streams.entries.len()
+            + self.http_clients.entries.len()
+            >= MAX_RESOURCES
     }
 
     pub(super) fn drop_resource(&mut self, kind: ResourceKind, id: &str) -> Result<()> {
-        self.lookup(id, kind)?;
-        self.resources.remove(id);
-        Ok(())
+        let removed = match kind {
+            ResourceKind::IoHostStagingArea => self.areas.entries.remove(id).is_some(),
+            ResourceKind::IoHostStagedWriter => self.writers.entries.remove(id).is_some(),
+            ResourceKind::IoHostByteStream => self.streams.entries.remove(id).is_some(),
+            ResourceKind::HttpHostHttpClient => self.http_clients.entries.remove(id).is_some(),
+            _ => false,
+        };
+        removed.then_some(()).ok_or_else(unknown_resource)
     }
 
     pub(super) async fn call(
@@ -234,11 +288,10 @@ impl Staging {
         let result = match method {
             Method::HttpHostOpenHttpClient => {
                 payload.decode::<OpenHttpClientParams>()?;
-                if self.resources.len() >= MAX_RESOURCES {
+                if self.at_resource_limit() {
                     return Err(Error::msg("Invocation resource limit exceeded"));
                 }
-                let id = self.register(Resource::HttpClient);
-                to_raw_value(&HttpClient::new(id).expect("generated HTTP client ID"))?
+                to_raw_value(&self.http_clients.register(()))?
             }
             Method::HttpHostHttpClientRequest => {
                 to_raw_value(&self.http_request(payload.decode()?, http).await?)?
@@ -249,23 +302,28 @@ impl Staging {
             }
             Method::IoHostOpenStagingArea => {
                 payload.decode::<OpenStagingAreaParams>()?;
-                if self.resources.len() >= MAX_RESOURCES {
+                if self.at_resource_limit() {
                     return Err(Error::msg("Invocation resource limit exceeded"));
                 }
-                let id = self.register(Resource::Area);
-                to_raw_value(&StagingArea::new(id).expect("generated staging area ID"))?
+                to_raw_value(&self.areas.register(()))?
             }
             Method::IoHostStagingAreaCreate => {
                 let args: StagingAreaCreateParams = payload.decode()?;
-                self.lookup(args.receiver.0.id(), AREA)?;
-                // Legacy bundle hashes include the original facet member ordering.
-                let legacy_metadata = if self.allocation.is_none() {
-                    Some(crate::json::decode(payload.as_bytes())?["metadata"].take())
-                } else {
-                    None
+                self.areas.get_mut(&args.receiver.0)?;
+                let budget = self.written.clone();
+                let source = match &self.allocation {
+                    Some(allocation) => WriterSource::Temporary {
+                        allocation: allocation.clone(),
+                        budget,
+                    },
+                    // Legacy bundle hashes include the original facet member ordering.
+                    None => WriterSource::Legacy {
+                        metadata: crate::json::decode(payload.as_bytes())?["metadata"].take(),
+                        budget,
+                    },
                 };
                 let reply = match self
-                    .create_writer(args.media_type, args.metadata, legacy_metadata, None)
+                    .create_writer(args.media_type, args.metadata, source)
                     .await
                 {
                     Ok(Some(writer)) => Outcome::Ok(writer),
@@ -280,9 +338,7 @@ impl Staging {
             Method::IoHostStagedWriterWrite => {
                 let args = decode_write(payload)?;
                 let progressive = self.allocation.is_some();
-                let Resource::Writer(writer) = self.lookup(args.receiver.0.id(), WRITER)? else {
-                    unreachable!()
-                };
+                let writer = self.writers.get_mut(&args.receiver.0)?;
                 let Some(mut opened) = writer.take() else {
                     return Ok(Response::Encoded(to_raw_value(
                         &StagedWriterWriteReply::Error(StagingError::Failed(
@@ -305,9 +361,7 @@ impl Staging {
             Method::IoHostStagedWriterFinish => {
                 let args: StagedWriterFinishParams = payload.decode()?;
                 let can_finish = self.finished.len() < MAX_RESOURCES;
-                let Resource::Writer(writer) = self.lookup(args.receiver.0.id(), WRITER)? else {
-                    unreachable!()
-                };
+                let writer = self.writers.get_mut(&args.receiver.0)?;
                 let Some(opened) = writer.take() else {
                     return Ok(Response::Encoded(to_raw_value(
                         &StagedWriterFinishReply::Error(StagingError::Failed(
@@ -318,43 +372,26 @@ impl Staging {
                 let reply = if !can_finish || !opened.is_live().await {
                     Outcome::Error(StagingError::Denied)
                 } else {
-                    let reference = Uuid::new_v4().simple().to_string();
-                    let receipt = StagedArtifact {
-                        reference: reference.clone(),
-                        media_type: opened.media,
-                        size_bytes: DecimalU64(opened.size),
-                        metadata: opened.metadata,
-                    };
-                    let legacy_details = opened
-                        .legacy_metadata
-                        .map(|metadata| legacy_descriptor(&receipt, metadata))
-                        .transpose()?;
-                    self.finished.insert(
-                        reference.clone(),
-                        Artifact {
-                            file: opened.file,
-                            receipt,
-                            legacy_details,
-                            size: opened.size,
-                            reservation: opened.binding.as_ref().map(|binding| binding.id.clone()),
-                            allocation: opened.allocation,
-                        },
-                    );
+                    let artifact = opened.finish()?;
+                    let receipt = &self
+                        .finished
+                        .entry(artifact.receipt.reference.clone())
+                        .insert_entry(artifact)
+                        .into_mut()
+                        .receipt;
                     if self.allocation.is_some() {
                         crate::records_and_archives::publication_boundary(
                             "acquisition-writer-finished",
                         );
                     }
-                    Outcome::Ok(&self.finished[&reference].receipt)
+                    Outcome::Ok(receipt)
                 };
                 to_raw_value(&reply)?
             }
             Method::IoHostOpenStagedArtifact => to_raw_value(&self.open(payload.decode()?)?)?,
             Method::IoHostByteStreamRead => {
                 let args: ByteStreamReadParams = payload.decode()?;
-                let Resource::Stream(stream) = self.lookup(args.receiver.0.id(), STREAM)? else {
-                    unreachable!()
-                };
+                let stream = self.streams.get_mut(&args.receiver.0)?;
                 return Ok(Response::Stream(stream.read(bytes_limit).await?));
             }
             _ => return Err(Error::msg("Capability is not granted to this invocation")),
@@ -367,14 +404,14 @@ impl Staging {
         mut params: HttpClientRequestParams,
         http: Option<&mut Http>,
     ) -> Result<HttpClientRequestReply> {
-        self.lookup(params.receiver.0.id(), HTTP_CLIENT)?;
+        self.http_clients.get_mut(&params.receiver.0)?;
         let body = params.request.body.take();
         let outgoing = http::Request::parse(params.request)?;
         let body = body.map(|handle| self.take_stream(handle)).transpose()?;
         let Some(http) = http else {
             return Ok(Outcome::Error(HttpError::Denied));
         };
-        if self.resources.len() >= MAX_RESOURCES {
+        if self.at_resource_limit() {
             return Ok(Outcome::Error(HttpError::Failed(
                 "Invocation resource limit exceeded".into(),
             )));
@@ -391,13 +428,7 @@ impl Staging {
                 if !http.charge(stream.remaining) {
                     return Ok(failed("HTTP transfer budget exhausted"));
                 }
-                match task::spawn_blocking(move || {
-                    let mut bytes = vec![0; stream.remaining as usize];
-                    stream.file.read_exact_at(&mut bytes, stream.position)?;
-                    Ok::<_, std::io::Error>(bytes)
-                })
-                .await?
-                {
+                match stream.read_chunk(stream.remaining as usize).await? {
                     Ok(bytes) => Some(bytes),
                     Err(_) => return Ok(failed("Request body unavailable")),
                 }
@@ -408,14 +439,13 @@ impl Staging {
             Ok(received) => received,
             Err(error) => return Ok(Outcome::Error(error)),
         };
-        let id = self.register(Resource::Stream(Stream {
+        let body = self.streams.register(Stream {
             file: Arc::new(received.file),
             position: 0,
             remaining: received.size,
             failed: false,
-            _allocation: received.allocation,
-        }));
-        let body = ByteStream::new(id).expect("generated HTTP response stream ID");
+            allocation: received.allocation,
+        });
         Ok(Outcome::Ok(HttpResponse {
             status: received.status,
             headers: received.headers,
@@ -430,29 +460,31 @@ impl Staging {
         let Some(artifact) = self.finished.get(&receipt.reference) else {
             return Ok(Outcome::Error(StreamError::Missing));
         };
-        if receipt != artifact.receipt || offset > artifact.size {
+        let size = artifact.receipt.size_bytes.0;
+        if receipt != artifact.receipt || offset > size {
             return Ok(Outcome::Error(StreamError::Denied));
         }
-        if self.resources.len() >= MAX_RESOURCES {
+        if self.at_resource_limit() {
             return Ok(Outcome::Error(StreamError::Failed(
                 "Invocation resource limit exceeded".into(),
             )));
         }
-        let remaining = artifact.size - offset;
+        let remaining = size - offset;
         let stream = Stream {
             file: Arc::clone(&artifact.file),
             position: offset,
             remaining: remaining.min(params.length.map_or(remaining, |length| length.0)),
             failed: false,
-            _allocation: artifact.allocation.clone(),
+            allocation: match &artifact.source {
+                ArtifactSource::Legacy(_) => None,
+                ArtifactSource::Temporary(allocation)
+                | ArtifactSource::Reserved { allocation, .. } => Some(allocation.clone()),
+            },
         };
-        let id = self.register(Resource::Stream(stream));
-        Ok(Outcome::Ok(
-            ByteStream::new(id).expect("generated staged stream ID"),
-        ))
+        Ok(Outcome::Ok(self.streams.register(stream)))
     }
 
-    pub(crate) fn adopt(mut self, value: &Value) -> Result<Vec<Adopted>> {
+    pub(crate) fn adopt_legacy(mut self, value: &Value) -> Result<Vec<Adopted>> {
         let artifact_list = record(value, &["artifacts", "outcome"])?["artifacts"]
             .as_array()
             .ok_or_else(|| Error::msg("Invalid acquisition artifact list"))?;
@@ -468,63 +500,69 @@ impl Staging {
             .iter()
             .map(wire_receipt)
             .collect::<Result<Vec<_>>>()?;
-        let mut references = HashSet::new();
-        for receipt in &receipts {
-            if !references.insert(&receipt.reference)
-                || self
-                    .finished
-                    .get(&receipt.reference)
-                    .is_none_or(|artifact| &artifact.receipt != receipt)
-            {
-                return Err(Error::msg(
-                    "Acquisition returned an invalid or duplicate staged receipt",
-                ));
-            }
-        }
-        self.resources.clear();
+        drop(self.streams);
         receipts
             .into_iter()
             .map(|receipt| {
-                let artifact = self
-                    .finished
-                    .remove(&receipt.reference)
-                    .expect("validated receipt");
-                let file = Arc::into_inner(artifact.file).expect("invocation streams closed");
-                Ok(Adopted {
-                    file,
-                    details: artifact
-                        .legacy_details
-                        .ok_or_else(|| Error::msg("Legacy artifact has no custody descriptor"))?,
-                })
+                let artifact = match self.finished.remove(&receipt.reference) {
+                    Some(artifact) if artifact.receipt == receipt => artifact,
+                    _ => {
+                        return Err(Error::msg(
+                            "Acquisition returned an invalid or duplicate staged receipt",
+                        ));
+                    }
+                };
+                let ArtifactSource::Legacy(details) = artifact.source else {
+                    return Err(Error::msg("Legacy artifact has no custody descriptor"));
+                };
+                // A detached blocking read may still own a reference after its stream has closed.
+                let file = Arc::try_unwrap(artifact.file).or_else(|file| file.try_clone())?;
+                Ok(Adopted { file, details })
             })
             .collect()
     }
 }
 
-impl Resource {
-    fn kind(&self) -> ResourceKind {
+fn unknown_resource() -> Error {
+    Error::msg("Unknown or dropped staging resource")
+}
+
+impl WriterSource {
+    fn allocation(&self) -> Option<&Arc<StagingAllocation>> {
         match self {
-            Self::Area => AREA,
-            Self::Writer(_) => WRITER,
-            Self::Stream(_) => STREAM,
-            Self::HttpClient => HTTP_CLIENT,
+            Self::Legacy { .. } => None,
+            Self::Temporary { allocation, .. } => Some(allocation),
+            Self::Reserved(binding) => Some(&binding.allocation),
         }
     }
 }
 
-pub(super) enum AppendError {
+enum AppendError {
     Denied,
     Io,
 }
 
 enum Quota {
-    Reserved(OwnedMutexGuard<Option<u64>>),
+    Reserved(OwnedMappedMutexGuard<Option<u64>, u64>),
     Temporary(OwnedMutexGuard<u64>),
 }
 
-impl Writer {
+impl TransferredWriter {
     pub(super) async fn is_live(&self) -> bool {
-        if let Some(binding) = &self.binding {
+        self.writer.is_live().await
+    }
+
+    pub(super) async fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer
+            .append(bytes, true)
+            .await
+            .map_err(|_| Error::msg("Helper writer refused output"))
+    }
+}
+
+impl Writer {
+    async fn is_live(&self) -> bool {
+        if let WriterSource::Reserved(binding) = &self.source {
             return match binding.remaining.upgrade() {
                 Some(budget) => budget.lock().await.is_some(),
                 None => false,
@@ -533,7 +571,7 @@ impl Writer {
         true
     }
 
-    pub(super) async fn append(
+    async fn append(
         &mut self,
         bytes: &[u8],
         progressive: bool,
@@ -543,24 +581,26 @@ impl Writer {
         if progressive {
             telemetry::acquisition_progress(AcquisitionProgress::BytesReceived, size);
         }
-        let quota = if let Some(binding) = &self.binding {
-            let budget = binding.remaining.upgrade().ok_or(AppendError::Denied)?;
-            let budget = budget.lock_owned().await;
-            if budget.is_none_or(|available| size > available)
-                || binding.exact.is_some_and(|exact| self.size + size > exact)
-            {
-                return Err(AppendError::Denied);
+        let quota = match &self.source {
+            WriterSource::Reserved(binding) => {
+                let budget = binding.remaining.upgrade().ok_or(AppendError::Denied)?;
+                let budget = OwnedMutexGuard::try_map(budget.lock_owned().await, Option::as_mut)
+                    .map_err(|_| AppendError::Denied)?;
+                if size > *budget || binding.exact.is_some_and(|exact| size > exact - self.size) {
+                    return Err(AppendError::Denied);
+                }
+                Quota::Reserved(budget)
             }
-            Quota::Reserved(budget)
-        } else {
-            let written = self.temporary_bytes.clone().lock_owned().await;
-            if size > MAX_BYTES - *written {
-                return Err(AppendError::Denied);
+            WriterSource::Legacy { budget, .. } | WriterSource::Temporary { budget, .. } => {
+                let written = budget.clone().lock_owned().await;
+                if size > MAX_BYTES - *written {
+                    return Err(AppendError::Denied);
+                }
+                Quota::Temporary(written)
             }
-            Quota::Temporary(written)
         };
         let file = self.file.clone();
-        let charged = self.allocation.clone();
+        let charged = self.source.allocation().cloned();
         let offset = self.size;
         let bytes = bytes.to_vec();
         // A cancelled RPC wait cannot release a charge while a file write is still running.
@@ -569,9 +609,7 @@ impl Writer {
             file.write_all_at(&bytes, offset)
                 .map_err(|_| AppendError::Io)?;
             match quota {
-                Quota::Reserved(mut available) => {
-                    *available.as_mut().expect("live locked quota") -= size
-                }
+                Quota::Reserved(mut available) => *available -= size,
                 Quota::Temporary(mut written) => *written += size,
             }
             Ok(())
@@ -581,6 +619,30 @@ impl Writer {
         self.size += size;
         telemetry::acquisition_bytes(AcquisitionPhase::ExternalStaging, size);
         Ok(())
+    }
+
+    fn finish(self) -> Result<Artifact> {
+        let receipt = StagedArtifact {
+            reference: Uuid::new_v4().simple().to_string(),
+            media_type: self.media,
+            size_bytes: DecimalU64(self.size),
+            metadata: self.metadata,
+        };
+        let source = match self.source {
+            WriterSource::Legacy { metadata, .. } => {
+                ArtifactSource::Legacy(legacy_descriptor(&receipt, metadata)?)
+            }
+            WriterSource::Temporary { allocation, .. } => ArtifactSource::Temporary(allocation),
+            WriterSource::Reserved(binding) => ArtifactSource::Reserved {
+                reservation: binding.reservation,
+                allocation: binding.allocation,
+            },
+        };
+        Ok(Artifact {
+            file: self.file,
+            receipt,
+            source,
+        })
     }
 }
 
@@ -595,15 +657,10 @@ impl Stream {
     ) -> std::io::Result<()> {
         while self.remaining != 0 {
             let count = self.remaining.min(65536) as usize;
-            let file = self.file.clone();
-            let position = self.position;
-            let bytes = task::spawn_blocking(move || {
-                let mut bytes = vec![0; count];
-                file.read_exact_at(&mut bytes, position)?;
-                Ok::<_, std::io::Error>(bytes)
-            })
-            .await
-            .map_err(std::io::Error::other)??;
+            let bytes = self
+                .read_chunk(count)
+                .await
+                .map_err(std::io::Error::other)??;
             output.write_all(&bytes).await?;
             self.position += count as u64;
             self.remaining -= count as u64;
@@ -619,19 +676,11 @@ impl Stream {
         if self.remaining == 0 {
             return Ok(Outcome::Ok(None));
         }
-        let file = Arc::clone(&self.file);
-        let position = self.position;
         let count = self.remaining.min(limit as u64) as usize;
         if count == 0 {
             return Err(Error::msg("Peer frame cannot accept a stream byte"));
         }
-        let chunk = task::spawn_blocking(move || {
-            let mut bytes = vec![0; count];
-            file.read_exact_at(&mut bytes, position)?;
-            Ok::<_, std::io::Error>(bytes)
-        })
-        .await?;
-        match chunk {
+        match self.read_chunk(count).await? {
             Ok(chunk) => {
                 self.position += count as u64;
                 self.remaining -= count as u64;
@@ -644,6 +693,19 @@ impl Stream {
                 )))
             }
         }
+    }
+
+    fn read_chunk(&self, count: usize) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>> {
+        let file = self.file.clone();
+        let position = self.position;
+        let allocation = self.allocation.clone();
+        task::spawn_blocking(move || {
+            // An aborted reader may leave this blocking task running.
+            let _charged = allocation;
+            let mut bytes = vec![0; count];
+            file.read_exact_at(&mut bytes, position)?;
+            Ok(bytes)
+        })
     }
 }
 
@@ -700,7 +762,101 @@ mod tests {
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
 
-    use super::{Outcome, Stream, StreamError, legacy_descriptor, wire_receipt};
+    use serde_json::{Value, json};
+    use stashd_protocol::rpc::{Frame, decode_frame};
+
+    use super::{
+        Method, Outcome, ResourceKind, Response, StagedWriter, Staging, Stream, StreamError,
+        WriterSource, legacy_descriptor, wire_receipt,
+    };
+
+    async fn callback(
+        staging: &mut Staging,
+        method: Method,
+        params: Value,
+    ) -> laravel::Result<Value> {
+        let frame = serde_json::to_vec(&json!({
+            "kind": "request", "protocol": 1, "id": "callback", "invocation": "test",
+            "method": method.as_str(), "params": params,
+        }))?;
+        let Frame::Request { params, .. } = decode_frame(&frame)? else {
+            panic!("expected a callback request");
+        };
+        Ok(match staging.call(method, params, 16, None).await? {
+            Response::Encoded(value) => serde_json::from_str(value.get())?,
+            Response::Stream(value) => serde_json::to_value(value)?,
+        })
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_kind_unknown_and_stale_handles() {
+        use Method::{IoHostByteStreamRead, IoHostOpenStagingArea};
+        use ResourceKind::{IoHostByteStream, IoHostStagingArea};
+
+        let mut staging = Staging::default();
+        let area = callback(&mut staging, IoHostOpenStagingArea, json!({}))
+            .await
+            .unwrap();
+        let id = area["$resource"]["id"].as_str().unwrap();
+        let error = callback(&mut staging, IoHostByteStreamRead, json!({"self": area}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Mismatched WIT resource type"));
+
+        for id in [id, "never-issued"] {
+            let forged = json!({"$resource": {"type": IoHostByteStream.as_str(), "id": id}});
+            let error = callback(&mut staging, IoHostByteStreamRead, json!({"self": forged}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Unknown or dropped staging resource");
+        }
+        assert!(staging.drop_resource(IoHostByteStream, id).is_err());
+        assert!(
+            Staging::default()
+                .drop_resource(IoHostStagingArea, id)
+                .is_err()
+        );
+        staging.drop_resource(IoHostStagingArea, id).unwrap();
+        assert!(staging.drop_resource(IoHostStagingArea, id).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transferred_writer_returns_with_the_same_id_and_bytes() {
+        laravel::Application::configure()
+            .create()
+            .scope(async || {
+                let mut staging = Staging::default();
+                let source = WriterSource::Legacy {
+                    metadata: json!([]),
+                    budget: staging.written.clone(),
+                };
+                let handle = staging
+                    .create_writer(None, vec![], source)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let id = handle.id().to_owned();
+                let peer_handle = || StagedWriter::new(id.clone()).unwrap();
+                let write = |bytes| json!({"self": peer_handle(), "bytes": bytes});
+                let method = Method::IoHostStagedWriterWrite;
+                callback(&mut staging, method, write([1])).await.unwrap();
+
+                let mut transfer = staging.take_writer(handle).unwrap().unwrap();
+                assert!(callback(&mut staging, method, write([2])).await.is_err());
+                transfer.append(&[3]).await.unwrap();
+                let returned = staging.return_writer(transfer).await.unwrap();
+                assert_eq!(returned.id(), id);
+                callback(&mut staging, method, write([4])).await.unwrap();
+
+                let transfer = staging.take_writer(returned).unwrap().unwrap();
+                let mut bytes = [0; 3];
+                transfer.writer.file.read_exact_at(&mut bytes, 0).unwrap();
+                assert_eq!(bytes, [1, 3, 4]);
+                drop(transfer);
+                assert!(staging.take_writer(peer_handle()).is_err());
+            })
+            .await;
+    }
 
     #[test]
     fn legacy_descriptor_preserves_bundle_member_order() {
@@ -727,7 +883,7 @@ mod tests {
                     position: 0,
                     remaining: 1,
                     failed: false,
-                    _allocation: None,
+                    allocation: None,
                 };
                 assert!(
                     matches!(stream.read(1).await.unwrap(), Outcome::Error(StreamError::Failed(message))
