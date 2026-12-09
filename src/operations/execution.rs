@@ -428,19 +428,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
     attempt: &Attempt,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let mut work = laravel::task::spawn_blocking(work);
-    loop {
-        tokio::select! {
-            result = &mut work => return result?,
-            _ = tokio::time::sleep(ATTEMPT_LEASE / 3) => {
-                if let Err(error) = renew(attempt, ATTEMPT_LEASE).await {
-                    // Already-started local I/O cannot be aborted.
-                    let _ = work.await;
-                    return Err(error);
-                }
-            }
-        }
-    }
+    crate::leased_work::run(work, ATTEMPT_LEASE / 3, || renew(attempt, ATTEMPT_LEASE)).await
 }
 
 pub enum Outcome<T> {
