@@ -1,7 +1,5 @@
 """Exercise forbidden uses of transferred and discarded resources on separate channels."""
 
-from helper_vectors import PREFIX, drain, spawn
-
 CASES = {
     "ownership-running-output": "while-running",
     "ownership-start-error-output": "start-failure-after-request-acceptance",
@@ -18,6 +16,8 @@ def run(case, vectors, peer):
     writer = peer.callback("io-host.staging-area.create", self=area, **{"media-type": None, "metadata": []})["ok"]
     assert peer.callback(peer.WRITER + "write", self=writer, bytes=[0]) == {"ok": None}
     if case in ("ownership-cancelled-output", "ownership-signalled-output"):
+        from helper_vectors import PREFIX, drain, spawn
+
         if case == "ownership-cancelled-output":
             helper = spawn(peer, "import time; time.sleep(30)", writer)
             assert peer.callback(PREFIX + "cancel", self=helper) is None
