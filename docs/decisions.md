@@ -225,6 +225,23 @@ the Component Model; it does not encode this native JSON RPC transport. The
 published WIT/schema and RPC vectors govern validation. Keep manifest/schema
 checks versioned and run the original package without rewriting it.
 
+Core consumes the released `stashd-protocol` crate, generated from Plugin API
+v0.20.0 at `b33c7d9cc9ec0c7cd609aff2900c3652f379d323`. WIT owns the Input
+lifecycle values and callback records; Core owns resource lifetime, grant
+checks, capacity, and custody. The RPC hello and resource-drop envelopes are
+transport controls. The v0.19 acquisition result remains an isolated
+success-only adapter; a v0.20 terminal result never adopts staged artifacts.
+
+Live Discovery expectations and `update-expectations` require a diagnostic
+record (`{"message": …, "evidence": […]}`). Rejection of previously tolerated
+positional arrays is intentional. The old decoder normalized those arrays
+before storing them. Discovery validates a typed view and retains the original
+observation representation for writing and hashing. Stored observations and
+expectation documents replay without a fallback decoder or a storage rewrite.
+Discovery tokens, credential references, and metadata JSON strings remain
+opaque to the WIT codec. Core still checks that metadata documents are objects
+with unique members and preserves the JSON strings themselves.
+
 The bundled manifest is the byte-for-byte public generated schema (API
 `v0.19.1`, SHA-256 `c7c0e384c1c44190b4ada2ee83d4aedd82b2a329972885e600fab937759d7388`).
 `jsonschema` validation has no HTTP/file resolver features; duplicate-name

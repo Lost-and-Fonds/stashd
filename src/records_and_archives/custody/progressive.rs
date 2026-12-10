@@ -21,15 +21,15 @@ pub(crate) enum Intent {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Facet {
-    schema: String,
-    json: String,
+    pub(crate) schema: String,
+    pub(crate) json: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Diagnostic {
-    message: String,
-    evidence: Vec<Facet>,
+    pub(crate) message: String,
+    pub(crate) evidence: Vec<Facet>,
 }
 
 impl Diagnostic {
@@ -40,7 +40,7 @@ impl Diagnostic {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Disposition {
+pub(crate) enum Disposition {
     Retryable,
     Terminal,
     Unknown,
@@ -49,8 +49,8 @@ enum Disposition {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Deficiency {
-    disposition: Disposition,
-    diagnostic: Diagnostic,
+    pub(crate) disposition: Disposition,
+    pub(crate) diagnostic: Diagnostic,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -134,8 +134,8 @@ pub(crate) struct ComponentExpectation {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AssetSeal {
-    asset: String,
-    coverage: Coverage,
+    pub(crate) asset: String,
+    pub(crate) coverage: Coverage,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -8,23 +8,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel::{Error, Result, config::Section, task};
-use serde_json::{Value, json};
+use serde_json::value::{RawValue, to_raw_value};
+use stashd_protocol::Method;
+use stashd_protocol::input_world::io_host::{
+    HelperError, HelperEvent, HelperExit, HelperOutput, HelperOutputStream, HelperPollResult,
+    HelperPollState, HelperProcess, HelperProcessCancelParams, HelperProcessNextEventParams,
+    HelperTerminal, StartHelperParams, StartHelperReply,
+};
+use stashd_protocol::rpc::{DecimalU64, Outcome, Payload};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use super::progressive::Session;
-use super::rpc::{TeardownFailed, namespace_pidfd, record, sandbox, stop_launcher, stop_namespace};
-use super::staging::{Staging, Stream, Writer, handle};
+use super::rpc::{TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace};
+use super::staging::{Staging, Stream, TransferredWriter};
 use crate::helper_supervisor::{EXITED, FAILED, STARTED};
 use crate::records_and_archives::custody::StagingAllocation;
 
-const RESOURCE: &str = "stashd:plugin/io-host.helper-process";
-const START: &str = "stashd:plugin/io-host.start-helper";
-const POLL: &str = "stashd:plugin/io-host.helper-process.next-event";
-const CANCEL: &str = "stashd:plugin/io-host.helper-process.cancel";
-const DROP: &str = "stashd:plugin/rpc.resource-drop";
 const MAX_HELPERS: usize = 8;
 const SPOOL_BYTES: u64 = 16 * 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -68,7 +70,7 @@ struct OutputState {
 }
 
 enum Terminal {
-    Exited(i32, Option<Box<Writer>>),
+    Exited(i32, Option<TransferredWriter>),
     Cancelled,
     TimedOut,
     Failed(&'static str),
@@ -83,91 +85,93 @@ impl Helpers {
         }
     }
 
-    pub(super) fn handles(method: &str, params: &Value) -> bool {
-        matches!(method, START | POLL | CANCEL)
-            || method == DROP && params["resource"]["$resource"]["type"] == RESOURCE
+    pub(super) fn handles(method: Method) -> bool {
+        use Method::*;
+        matches!(
+            method,
+            IoHostStartHelper | IoHostHelperProcessNextEvent | IoHostHelperProcessCancel
+        )
+    }
+
+    pub(super) async fn drop_process(&mut self, id: &str) -> Result<()> {
+        let helper = self.live.get_mut(id).ok_or_else(unknown)?;
+        let stopped = helper.stop().await;
+        self.live.remove(id);
+        stopped
     }
 
     pub(super) async fn call(
         &mut self,
         session: &mut Session,
-        method: &str,
-        params: Value,
+        method: Method,
+        params: Payload<'_>,
         response_bytes: usize,
-    ) -> Result<Value> {
-        if method == START {
-            session.require_live().await?;
-            return self.start(session, &params).await;
+    ) -> Result<Box<RawValue>> {
+        match method {
+            Method::IoHostStartHelper => {
+                session.require_live().await?;
+                Ok(to_raw_value(&self.start(session, params.decode()?).await?)?)
+            }
+            Method::IoHostHelperProcessCancel => {
+                let args: HelperProcessCancelParams = params.decode()?;
+                self.live
+                    .get(args.receiver.0.id())
+                    .ok_or_else(unknown)?
+                    .cancel();
+                Ok(to_raw_value(&())?)
+            }
+            Method::IoHostHelperProcessNextEvent => Ok(to_raw_value(
+                &self.poll(session, params.decode()?, response_bytes).await?,
+            )?),
+            _ => Err(Error::msg("Unknown helper callback")),
         }
-        let fields = record(
-            &params,
-            match method {
-                DROP => &["resource"],
-                CANCEL => &["self"],
-                POLL => &["self", "wait-ms"],
-                _ => unreachable!(),
-            },
-        )?;
-        let (kind, id) = handle(&fields[if method == DROP { "resource" } else { "self" }])?;
-        if kind != RESOURCE {
-            return Err(Error::msg("Wrong helper resource type"));
-        }
-        if method == DROP {
-            let helper = self.live.get_mut(id).ok_or_else(unknown)?;
-            let stopped = helper.stop().await;
-            self.live.remove(id);
-            stopped?;
-            return Ok(Value::Null);
-        }
-        let helper = self.live.get_mut(id).ok_or_else(unknown)?;
-        if method == CANCEL {
-            helper.cancel();
-            return Ok(Value::Null);
-        }
-        let wait: u32 = serde_json::from_value(fields["wait-ms"].clone())?;
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(u64::from(wait.min(1000)));
+    }
+
+    async fn poll(
+        &mut self,
+        session: &mut Session,
+        params: HelperProcessNextEventParams,
+        response_bytes: usize,
+    ) -> Result<HelperPollResult> {
+        let helper = self
+            .live
+            .get_mut(params.receiver.0.id())
+            .ok_or_else(unknown)?;
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(u64::from(params.wait_ms.min(1000)));
         loop {
             let cancelled = session.cancel_requested().await?;
             let state = helper.next(&mut session.staging, response_bytes).await?;
             let now = tokio::time::Instant::now();
-            if cancelled || state != "pending" || now >= deadline {
-                return Ok(json!({"invocation-cancel-requested": cancelled, "state": state}));
+            if cancelled || state != HelperPollState::Pending || now >= deadline {
+                return Ok(HelperPollResult {
+                    invocation_cancel_requested: cancelled,
+                    state,
+                });
             }
             let wake = deadline.min(now + Duration::from_millis(25));
             let _ = tokio::time::timeout_at(wake, helper.output.changed.notified()).await;
         }
     }
 
-    async fn start(&mut self, session: &mut Session, params: &Value) -> Result<Value> {
-        let fields = record(params, &["name", "args", "input", "output", "credentials"])?;
-        let name = fields["name"]
-            .as_str()
-            .ok_or_else(|| Error::msg("Invalid helper name"))?;
-        let args: Vec<String> = serde_json::from_value(fields["args"].clone())?;
-        let credentials = fields["credentials"]
-            .as_array()
-            .ok_or_else(|| Error::msg("Expected helper credential bindings"))?;
-        for binding in credentials {
-            let binding = record(binding, &["name", "reference"])?;
-            if !binding["name"].is_string()
-                || !record(&binding["reference"], &["id"])?["id"].is_string()
-            {
-                return Err(Error::msg("Invalid helper credential binding"));
-            }
-        }
-        let has_output = !fields["output"].is_null();
-        let writer = has_output
-            .then(|| session.staging.take_writer(&fields["output"]))
-            .transpose()?
-            .flatten();
-        let input = (!fields["input"].is_null())
-            .then(|| session.staging.take_stream(&fields["input"]))
+    async fn start(
+        &mut self,
+        session: &mut Session,
+        params: StartHelperParams,
+    ) -> Result<StartHelperReply> {
+        let name = &params.name;
+        let writer = params
+            .output
+            .map(|handle| session.staging.take_writer(handle))
+            .transpose()?;
+        let input = params
+            .input
+            .map(|handle| session.staging.take_stream(handle))
             .transpose()?;
         let config = laravel::config();
         let approved = config.section::<HelperConfig>();
-        if !credentials.is_empty() {
-            return Ok(json!({"error":"credential-denied"}));
+        if !params.credentials.is_empty() {
+            return Ok(Outcome::Error(HelperError::CredentialDenied));
         }
         if !name
             .bytes()
@@ -179,37 +183,42 @@ impl Helpers {
                 .is_some_and(|list| list.split(',').any(|program| program == name))
             || self.placement.is_none()
         {
-            return Ok(json!({"error":"denied"}));
+            return Ok(Outcome::Error(HelperError::Denied));
         }
         if input.as_ref().is_some_and(Stream::has_failed) {
-            return Ok(
-                json!({"error": variant("input-failed", json!("Helper input unavailable"))}),
-            );
+            return Ok(Outcome::Error(HelperError::InputFailed(
+                "Helper input unavailable".into(),
+            )));
         }
-        if has_output && writer.is_none() {
-            return Ok(json!({"error": variant("failed", json!("Staged writer is closed"))}));
-        }
+        let writer = match writer {
+            Some(None) => {
+                return Ok(Outcome::Error(HelperError::Failed(
+                    "Staged writer is closed".into(),
+                )));
+            }
+            writer => writer.flatten(),
+        };
         if let Some(writer) = &writer
             && !writer.is_live().await
         {
-            return Ok(
-                json!({"error": variant("failed", json!("Staged writer reservation is closed"))}),
-            );
+            return Ok(Outcome::Error(HelperError::Failed(
+                "Staged writer reservation is closed".into(),
+            )));
         }
         if self.live.len() >= MAX_HELPERS {
-            return Ok(
-                json!({"error": variant("unavailable", json!("Helper resource limit reached"))}),
-            );
+            return Ok(Outcome::Error(HelperError::Unavailable(
+                "Helper resource limit reached".into(),
+            )));
         }
         let allocation = match session
-            .helper_storage(SPOOL_BYTES * if has_output { 1 } else { 2 })
+            .helper_storage(SPOOL_BYTES * if writer.is_some() { 1 } else { 2 })
             .await
         {
             Ok(allocation) => allocation,
             Err(_) => {
-                return Ok(
-                    json!({"error":variant("unavailable", json!("Helper output storage unavailable"))}),
-                );
+                return Ok(Outcome::Error(HelperError::Unavailable(
+                    "Helper output storage unavailable".into(),
+                )));
             }
         };
         let output = Arc::new(Output {
@@ -220,9 +229,9 @@ impl Helpers {
         });
         let executable = Path::new("/usr/bin").join(name);
         if !executable.is_file() {
-            return Ok(
-                json!({"error":variant("unavailable", json!("Approved helper is not installed"))}),
-            );
+            return Ok(Outcome::Error(HelperError::Unavailable(
+                "Approved helper is not installed".into(),
+            )));
         }
         crate::records_and_archives::publication_boundary("acquisition-before-helper-launch");
         let (status, report) = UnixStream::pair()?;
@@ -231,33 +240,38 @@ impl Helpers {
         let (mut child, info, ready) = match sandbox(
             &self.root,
             &executable,
-            &args,
+            &params.args,
             self.placement.as_ref(),
             Some(report.as_fd()),
         ) {
             Ok(launched) => launched,
-            Err(_) => return Ok(json!({"error":variant("failed", json!("Helper launch failed"))})),
+            Err(_) => {
+                return Ok(Outcome::Error(HelperError::Failed(
+                    "Helper launch failed".into(),
+                )));
+            }
         };
         drop(report);
         let launcher = child.id().ok_or(TeardownFailed)?;
-        let namespace = match tokio::time::timeout(DRAIN_TIMEOUT, namespace_pidfd(info, launcher))
-            .await
-        {
-            Ok(Ok(namespace)) => namespace,
-            _ => {
-                stop_launcher(&mut child).await?;
-                return Ok(
-                    json!({"error":variant("failed", json!("Helper namespace startup failed"))}),
-                );
-            }
-        };
+        let namespace =
+            match tokio::time::timeout(DRAIN_TIMEOUT, namespace_pidfd(info, launcher)).await {
+                Ok(Ok(namespace)) => namespace,
+                _ => {
+                    stop_launcher(&mut child).await?;
+                    return Ok(Outcome::Error(HelperError::Failed(
+                        "Helper namespace startup failed".into(),
+                    )));
+                }
+            };
         drop(ready);
         if !matches!(
             tokio::time::timeout(DRAIN_TIMEOUT, status.read_u8()).await,
             Ok(Ok(STARTED))
         ) {
             stop_namespace(&namespace, &mut child).await?;
-            return Ok(json!({"error":variant("failed", json!("Helper launch failed"))}));
+            return Ok(Outcome::Error(HelperError::Failed(
+                "Helper launch failed".into(),
+            )));
         }
         let (cancel, signal) = watch::channel(false);
         let digest = Uuid::new_v4().simple().to_string();
@@ -277,7 +291,9 @@ impl Helpers {
             },
         );
         crate::records_and_archives::publication_boundary("acquisition-helper-started");
-        Ok(json!({"ok":{"$resource":{"type":RESOURCE,"id":digest}}}))
+        Ok(Outcome::Ok(
+            HelperProcess::new(digest).expect("generated helper ID"),
+        ))
     }
 
     pub(super) async fn close(&mut self) -> Result<()> {
@@ -308,10 +324,10 @@ impl Helper {
         (&mut self.process).await.map_err(|_| TeardownFailed)?
     }
 
-    async fn next(&mut self, staging: &mut Staging, frame: usize) -> Result<Value> {
+    async fn next(&mut self, staging: &mut Staging, frame: usize) -> Result<HelperPollState> {
         {
             if self.ended {
-                return Ok(json!("end"));
+                return Ok(HelperPollState::End);
             }
             let output = &self.output;
             let (activity, sizes, terminal) = {
@@ -325,7 +341,7 @@ impl Helper {
             };
             let event = if activity != self.activity {
                 self.activity = activity;
-                variant("stdout-activity", json!(activity.to_string()))
+                HelperEvent::StdoutActivity(DecimalU64(activity))
             } else if let Some(channel) = (0..2).find(|&index| self.delivered[index] < sizes[index])
             {
                 let position = self.delivered[channel];
@@ -342,31 +358,36 @@ impl Helper {
                 })
                 .await??;
                 self.delivered[channel] += count as u64;
-                variant(
-                    "output",
-                    json!({"channel": (["stdout","stderr"][channel]), "bytes":bytes}),
-                )
+                HelperEvent::Output(HelperOutput {
+                    channel: if channel == 0 {
+                        HelperOutputStream::Stdout
+                    } else {
+                        HelperOutputStream::Stderr
+                    },
+                    bytes,
+                })
             } else if let Some(terminal) = terminal {
                 self.ended = true;
                 let result = match terminal {
                     Terminal::Exited(code, writer) => {
                         let writer = match writer {
-                            Some(writer) if writer.is_live().await => {
-                                Some(staging.return_writer(writer))
-                            }
-                            _ => None,
+                            Some(writer) => staging.return_writer(writer).await,
+                            None => None,
                         };
-                        variant("exited", json!({"code":code,"output":writer}))
+                        HelperTerminal::Exited(HelperExit {
+                            code,
+                            output: writer,
+                        })
                     }
-                    Terminal::Cancelled => json!("cancelled"),
-                    Terminal::TimedOut => json!("timed-out"),
-                    Terminal::Failed(detail) => variant("failed", json!(detail)),
+                    Terminal::Cancelled => HelperTerminal::Cancelled,
+                    Terminal::TimedOut => HelperTerminal::TimedOut,
+                    Terminal::Failed(detail) => HelperTerminal::Failed(detail.into()),
                 };
-                variant("terminal", result)
+                HelperEvent::Terminal(result)
             } else {
-                return Ok(json!("pending"));
+                return Ok(HelperPollState::Pending);
             };
-            Ok(variant("event", event))
+            Ok(HelperPollState::Event(event))
         }
     }
 }
@@ -378,7 +399,7 @@ async fn run(
     output: Arc<Output>,
     mut cancel: watch::Receiver<bool>,
     input: Option<Stream>,
-    writer: Option<Box<Writer>>,
+    writer: Option<TransferredWriter>,
 ) -> Result<()> {
     let stdin = child.stdin.take().expect("helper stdin");
     let stdout = child.stdout.take().expect("helper stdout");
@@ -404,7 +425,7 @@ async fn run(
     let state = output.clone();
     let failure = failures.clone();
     let mut stderr = task::spawn(async move {
-        let result = drain(stderr, state, 1, None).await;
+        let result = drain(stderr, state, 1, None).await.map(drop);
         if result.is_err() {
             failure.send_replace(true);
         }
@@ -418,21 +439,21 @@ async fn run(
     });
     let mut failure_signal = failure_signal;
     let mut exit_status = [0; 2];
-    let mut terminal = tokio::select! {
+    let mut exit = tokio::select! {
         biased;
         exit = status.read_exact(&mut exit_status) => match (exit, exit_status) {
-            (Ok(_), [EXITED, code]) => Terminal::Exited(i32::from(code), None),
-            (Ok(_), [FAILED, 0]) => Terminal::Failed("Helper did not exit normally"),
-            _ => Terminal::Failed("Helper supervisor did not report its exit"),
+            (Ok(_), [EXITED, code]) => Ok(i32::from(code)),
+            (Ok(_), [FAILED, 0]) => Err(Terminal::Failed("Helper did not exit normally")),
+            _ => Err(Terminal::Failed("Helper supervisor did not report its exit")),
         },
-        _ = cancel.wait_for(|cancelled| *cancelled) => Terminal::Cancelled,
-        _ = failure_signal.wait_for(|failed| *failed) => Terminal::Failed("Helper stream failed"),
-        _ = tokio::time::sleep(deadline) => Terminal::TimedOut,
+        _ = cancel.wait_for(|cancelled| *cancelled) => Err(Terminal::Cancelled),
+        _ = failure_signal.wait_for(|failed| *failed) => Err(Terminal::Failed("Helper stream failed")),
+        _ = tokio::time::sleep(deadline) => Err(Terminal::TimedOut),
     };
     {
         let mut state = output.state.lock().expect("helper output state");
         if state.cancelled {
-            terminal = Terminal::Cancelled;
+            exit = Err(Terminal::Cancelled);
         }
         state.determined = true;
     }
@@ -447,14 +468,15 @@ async fn run(
         stdout.abort();
         stderr.abort();
     }
-    if let Terminal::Exited(code, _) = terminal {
-        terminal = match streams {
-            Ok((Ok(Ok(writer)), Ok(Ok(None)))) if stopped.is_ok() && !*failure_signal.borrow() => {
-                Terminal::Exited(code, writer)
-            }
-            _ => Terminal::Failed("Helper output could not be completed"),
-        };
-    }
+    let terminal = match (exit, streams) {
+        (Ok(code), Ok((Ok(Ok(writer)), Ok(Ok(())))))
+            if stopped.is_ok() && !*failure_signal.borrow() =>
+        {
+            Terminal::Exited(code, writer)
+        }
+        (Ok(_), _) => Terminal::Failed("Helper output could not be completed"),
+        (Err(terminal), _) => terminal,
+    };
     output.state.lock().expect("helper output state").terminal = Some(terminal);
     output.changed.notify_one();
     stopped
@@ -471,8 +493,8 @@ async fn drain(
     mut reader: impl AsyncRead + Unpin,
     output: Arc<Output>,
     channel: usize,
-    mut writer: Option<Box<Writer>>,
-) -> Result<Option<Box<Writer>>> {
+    mut writer: Option<TransferredWriter>,
+) -> Result<Option<TransferredWriter>> {
     let mut observed = 0;
     let mut buffer = vec![0; 65536];
     loop {
@@ -481,10 +503,7 @@ async fn drain(
             return Ok(writer);
         }
         if let Some(writer) = &mut writer {
-            writer
-                .append(&buffer[..count], true)
-                .await
-                .map_err(|_| Error::msg("Helper writer refused output"))?;
+            writer.append(&buffer[..count]).await?;
         } else {
             if observed + count as u64 > SPOOL_BYTES {
                 return Err(Error::msg("Helper output spool exhausted"));
@@ -507,8 +526,4 @@ async fn drain(
 
 fn unknown() -> Error {
     Error::msg("Unknown or dropped helper process")
-}
-
-fn variant(tag: &str, value: Value) -> Value {
-    json!({"tag":tag,"value":value})
 }

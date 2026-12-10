@@ -83,6 +83,29 @@ spooling at 16 MiB per stream, using reservation storage for transferred
 stdout. The progressive invocation wall limit is 30 minutes, the helper wall
 limit is 15 minutes, and the existing per-process CPU limit is 60 seconds.
 
+### Staging invariants
+
+- **Enforced by Rust:** Each staging registry accepts a single generated
+  handle kind and stores that kind's payload. Transferring a writer moves its
+  state and original handle out of the registry as a non-cloneable value. Only
+  the helper's `Exited` terminal variant can carry that value. A finished reserved
+  artifact carries its reservation identity and allocation together. Legacy
+  adoption can only use artifacts carrying a v0.19 custody descriptor.
+- **Checked at runtime:** A wire handle supplies a kind and ID, so Core must
+  still check the kind, invocation-local membership, and whether a writer or
+  reservation is live. Finishing a writer or failing a write leaves a closed
+  handle; transferring removes the handle until return. Checkpoints
+  still require the exact finished receipt, the owning reservation, and a
+  valid grant. New staging handles and finished descriptors have separate
+  limits of 64; a helper can return a previously issued writer after the
+  handle registry fills, at most one per helper (eight helpers maximum).
+  Writes still check the temporary pool or reservation byte allowance.
+- **Lifetime:** Writers, finished artifacts, and readers retain their storage
+  allocation. Blocking reads and writes and the custody preparation copy
+  retain the charge until the I/O completes, even if the RPC wait is cancelled.
+
+### Recovery and publication
+
 For an interrupted scope with accepted components, `custody:request
 '{"op":"publish","scope":"…"}'` can record a preservation snapshot without
 settling it. This uses a fixed accepted watermark. The same command can

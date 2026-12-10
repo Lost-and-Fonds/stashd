@@ -436,6 +436,99 @@ def indeterminate(vault, revision, sql):
     print("Resolve and Discovery used temporary staging; indeterminate settlement retained opaque evidence without custody")
 
 
+def stored_diagnostic(vault, revision, sql):
+    """Replay the exact rows recorded by the old live array-form decoder."""
+    fixture = json.loads((PROJECT / "tests/fixtures/pre_typed_discovery_diagnostic.json").read_bytes())
+    env = vault.env
+    run = schedule(vault, revision, "diagnostic-discovery/object/1")
+    reply(env, "operations:work")
+    assert reply(env, "input:admission", run)["status"] != "discovering"
+
+    def stored(column):
+        return bytes.fromhex(sql(f"SELECT encode(convert_to({column}::text, 'UTF8'), 'hex') "
+                                 f"FROM discovery_items WHERE run_id='{run}'"))
+
+    observation = fixture["observation"].encode()
+    expectations = fixture["expectation_observations"].encode()
+    assert stored("expectation_observations") == expectations
+    # The old guest used a different Item reference to exercise the malformed
+    # diagnostic. Install the captured rows without parsing or re-encoding them.
+    sql(f"UPDATE discovery_items SET "
+        f"observation=convert_from(decode('{observation.hex()}', 'hex'), 'UTF8')::json, "
+        f"first_observation=convert_from(decode('{observation.hex()}', 'hex'), 'UTF8')::json "
+        f"WHERE run_id='{run}'")
+    public, = pages(env, "input:discoveries", run)
+    assert public["observation"] == json.loads(observation)
+    with vault.authority():
+        assignment = reply(env, "input:acquire", run)["assignment_id"]
+        scope = scope_for(sql, assignment)
+        reply(env, "operations:work")
+        row, = pages(env, "input:acquisitions", run)
+        assert row["status"] == "partial", row
+        events = decisions(vault, scope)
+        imported, = [event["observation"] for event in events
+                     if event["kind"] == "import-discovery" and event["observation"]]
+        assert imported == json.loads(expectations)[0]
+        settled, = [event["terminal"] for event in events if event["kind"] == "settle-acquisition"]
+        assert settled["outcome"] == imported["changes"][-1]["seal-scope"]
+        digest = fixture["observation_sha256"]
+        input_id = sql(f"SELECT input_id FROM discovery_runs WHERE id='{run}'")
+        binding = json.dumps([input_id, "diagnostic-discovery/object/1", "0", digest],
+                             separators=(",", ":")).encode()
+        assert vault.submit("inspect", scope=scope)["binding"]["source"] == hashlib.sha256(binding).hexdigest()
+        paths = sorted((vault.journal / "scopes" / scope).glob("[0-9]*.json"))
+        encoded = [path.read_bytes() for path in paths]
+    with vault.authority():
+        assert decisions(vault, scope) == events
+        assert [path.read_bytes() for path in paths] == encoded
+        assert pages(env, "input:acquisitions", run) == [row]
+    assert stored("first_observation") == stored("observation") == observation
+    assert stored("expectation_observations") == expectations
+    assert hashlib.sha256(observation).hexdigest() == fixture["observation_sha256"]
+    assert hashlib.sha256(expectations).hexdigest() == fixture["expectation_observations_sha256"]
+
+
+def expectation_diagnostics(vault, revision, sql):
+    env = vault.env
+    stored_diagnostic(vault, revision, sql)
+
+    run = schedule(vault, revision, "diagnostic-discovery/array/1")
+    reply(env, "operations:work")
+    assert sql(f"SELECT batches=0 AND continuation IS NULL AND coverage IS NULL "
+               f"FROM discovery_runs WHERE id='{run}'") == "t"
+    assert not pages(env, "input:discoveries", run)
+    assert sql(f"SELECT count(*) FROM acquisitions WHERE run_id='{run}'") == "0"
+    assert sql(f"SELECT count(*) FROM catalogue_sources "
+               f"WHERE input_id=(SELECT input_id FROM discovery_runs WHERE id='{run}')") == "0"
+
+    with vault.authority():
+        for shape in ("object", "array"):
+            run = schedule(vault, revision, f"diagnostic-update/{shape}/1")
+            reply(env, "operations:work")
+            assignment = reply(env, "input:acquire", run)["assignment_id"]
+            scope = scope_for(sql, assignment)
+            # Reservations are invocation-local and do not produce a journal
+            # record. The existing failpoint detects entry even without a receipt.
+            with vault.process("operations:work", pause="acquisition-before-reserve") as worker:
+                stdout, stderr = worker.communicate(timeout=15)
+                assert worker.returncode == 0, (stdout, stderr)
+            row, = pages(env, "input:acquisitions", run)
+            facts = vault.submit("inspect", scope=scope)
+            events = decisions(vault, scope)
+            kinds = [event["kind"] for event in events]
+            assert facts["accepted"] == 0 and "accept" not in kinds
+            if shape == "object":
+                assert row["status"] == "partial", row
+                assert kinds.count("update-expectations") == kinds.count("settle-acquisition") == 1
+            else:
+                assert row["result"] is None and facts["live_grant"] is None
+                assert facts["progressive_position"]["revision"] == 0
+                assert facts["progressive_position"]["continuation"] is None
+                assert facts["settlement"] is None and not facts["captured"]
+                assert "update-expectations" not in kinds and "settle-acquisition" not in kinds
+    print("Live diagnostic objects accepted; arrays rejected without commits or custody; pre-change bytes and replay preserved")
+
+
 def stream_trial(vault, revision, sql, mode, size):
     env = {**vault.env, "LOG_LEVEL": "debug", "LOG_CHANNEL": "stderr"}
     with vault.authority() as authority:
@@ -533,6 +626,7 @@ def main():
     parser.add_argument("--extended", action="store_true", help="Run Discovery overlap and follow-up scenarios")
     parser.add_argument("--sweep", nargs="+", metavar="MODE:BYTES")
     parser.add_argument("--extended-only", action="store_true")
+    parser.add_argument("--expectation-diagnostics", action="store_true")
     parser.add_argument("--plugin-api", type=Path, help="Run vectors from the pinned Plugin API Git tree")
     parser.add_argument("--vector", action="append", metavar="PATTERN", help="Select vector cases (shell glob, repeatable)")
     parser.add_argument("--require-supported", action="store_true", help="Fail if any selected vector is unsupported")
@@ -549,6 +643,12 @@ def main():
     discovery = group.with_name(group.name + ".discovery")
     discovery.mkdir()
     group_limits(discovery, 12, 192 * 1024**2, 100000)
+    if args.expectation_diagnostics:
+        with tempfile.TemporaryDirectory(prefix="expectation-diagnostics-", dir=args.vault_parent) as folder:
+            with database() as (url, sql):
+                vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)
+                expectation_diagnostics(vault, revision, sql)
+        return
     if args.plugin_api:
         from progressive_vector_acceptance import run
         run(args.plugin_api, args.vector or ["*"], acceptance.BIN, args.vault_parent, deployment,
@@ -567,7 +667,7 @@ def main():
                 vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)
                 lost_worker(vault, sql, revision, lifecycle["container"])
     if args.extended:
-        for witness in (overlap, follow_up, indeterminate, lost_helper):
+        for witness in (overlap, follow_up, indeterminate, expectation_diagnostics, lost_helper):
             with tempfile.TemporaryDirectory(prefix=f"progressive-{witness.__name__}-", dir=args.vault_parent) as folder:
                 with database() as (url, sql):
                     vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)

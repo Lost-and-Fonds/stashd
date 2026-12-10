@@ -30,9 +30,11 @@ time python3 -Bu tests/progressive_custody_acceptance.py "$binary" "$vault_paren
 
 if [[ $suite == pr ]]; then
     printf '\nPR cases (public RPC, Vault, and real helper)\n'
+    time acquire --expectation-diagnostics
     time acquire --plugin-api "$api" --require-supported \
         --vector trace:0 --vector trace:6 \
         --vector helper:ownership-running-output --vector helper:exit-kind-with-writer \
+        --vector helper:ownership-cancelled-output --vector helper:ownership-signalled-output \
         --vector helper:slow_consumer_regression
 else
     printf '\nProgressive acquisition (notebook, worker faults, and extended cases)\n'

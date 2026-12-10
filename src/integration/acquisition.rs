@@ -8,6 +8,7 @@ use laravel::{Error, Result, task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use stashd_protocol::rpc::Outcome as WireOutcome;
 
 use crate::operations::{self, Attempt, Outcome, Priority, WorkKey};
 use crate::plugins::{Packages, ProgressiveSession, invoke_acquire, invoke_progressive};
@@ -257,11 +258,11 @@ pub async fn acquire_external(
             external::DEADLINE,
             authority.maintain_grant(grant),
         );
-        let (reply, artifacts) = telemetry::measure(
+        let reply = telemetry::measure(
             Activity::ExternalAcquire,
             invocation,
             |result| match result {
-                Ok((reply, _)) if reply["result"].get("ok").is_some() => Disposition::Accepted,
+                Ok(WireOutcome::Ok(_)) => Disposition::Accepted,
                 Err(error)
                     if error
                         .downcast_ref::<crate::plugins::ProviderWait>()
@@ -280,11 +281,13 @@ pub async fn acquire_external(
             },
         )
         .await?;
-        if let Some(failure) = external::invocation_failure(&reply, "acquisition") {
-            authority.revoke(grant).await;
-            return Ok(failure);
-        }
-        let outcome = reply["result"]["ok"]["outcome"].clone();
+        let (outcome, artifacts) = match reply {
+            WireOutcome::Ok(result) => result,
+            WireOutcome::Error(error) => {
+                authority.revoke(grant).await;
+                return Ok(external::invocation_failure(error, "acquisition"));
+            }
+        };
         let partial = outcome.as_str() != Some("complete");
         let scope = authority.scope;
         let bundle = task::spawn_blocking(move || {
@@ -406,7 +409,7 @@ async fn acquire_progressive(
                 offset: 0,
             })
             .await?;
-        let request = ProgressiveSession::launch(intent, &launch.position)?;
+        let request = ProgressiveSession::launch(intent, launch.position);
         let session = ProgressiveSession::open(
             authority.client.clone(),
             authority.scope,
@@ -427,7 +430,7 @@ async fn acquire_progressive(
             Activity::ExternalAcquire,
             invocation,
             |result| match result {
-                Ok(reply) if reply["result"].get("ok").is_some() => Disposition::Accepted,
+                Ok(WireOutcome::Ok(_)) => Disposition::Accepted,
                 Err(error)
                     if error
                         .downcast_ref::<crate::plugins::ProviderWait>()
@@ -459,11 +462,13 @@ async fn acquire_progressive(
             }
             result => result?,
         };
-        if let Some(failure) = external::invocation_failure(&reply, "acquisition") {
-            authority.revoke(grant).await;
-            return Ok(failure);
-        }
-        let terminal = ProgressiveSession::terminal(&reply["result"]["ok"])?;
+        let terminal = match reply {
+            WireOutcome::Ok(result) => Terminal::from(result),
+            WireOutcome::Error(error) => {
+                authority.revoke(grant).await;
+                return Ok(external::invocation_failure(error, "acquisition"));
+            }
+        };
         authority
             .request::<Terminal>(Request::SettleAcquisition {
                 scope: authority.scope,
