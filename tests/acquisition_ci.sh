@@ -34,10 +34,11 @@ if [[ $suite == pr ]]; then
     time acquire --plugin-api "$api" --require-supported \
         --vector trace:0 --vector trace:6 \
         --vector helper:ownership-running-output --vector helper:exit-kind-with-writer \
-        --vector helper:ownership-cancelled-output --vector helper:ownership-signalled-output
+        --vector helper:ownership-cancelled-output --vector helper:ownership-signalled-output \
+        --vector helper:slow_consumer_regression
 else
     printf '\nProgressive acquisition (notebook, worker faults, and extended cases)\n'
     time acquire --faults --extended
-    printf '\nAll pinned Plugin API vector groups (including the literal 1 GiB / 3,600 s slow consumer)\n'
-    time acquire --plugin-api "$api" --require-supported
+    printf '\nComprehensive acquisition regression vectors and accelerated slow consumer\n'
+    time acquire --plugin-api "$api" --require-supported --skip-endurance
 fi

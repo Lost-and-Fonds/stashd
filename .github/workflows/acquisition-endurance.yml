@@ -1,0 +1,30 @@
+name: Acquisition endurance qualification
+run-name: Acquisition endurance · ${{ inputs.candidate || github.ref_name }}
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full release candidate commit SHA or tag (blank uses the selected branch)
+        type: string
+        default: ''
+  push:
+    tags: ['v*']
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  endurance:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'acquisition-endurance') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'acquisition-endurance'))
+    uses: ./.github/workflows/acquisition.yml
+    with:
+      endurance: true
+      candidate: ${{ inputs.candidate || '' }}

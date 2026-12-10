@@ -6,6 +6,14 @@ on:
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      endurance:
+        type: boolean
+        default: false
+      candidate:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -13,16 +21,17 @@ permissions:
 jobs:
   acquisition:
     concurrency:
-      group: acquisition-${{ github.event_name }}-${{ github.ref }}
+      group: acquisition-${{ inputs.endurance && 'endurance' || 'regression' }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.candidate }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 150
     env:
-      ACQUISITION_SUITE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'acquisition-acceptance')) && 'full' || 'pr' }}
+      ACQUISITION_SUITE: ${{ inputs.endurance && 'endurance' || ((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'acquisition-acceptance')) && 'full' || 'pr') }}
       STASHD_TEST_CUSTODY_LOOP: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,8 +66,8 @@ jobs:
       - name: Build the release process-crash binary
         timeout-minutes: 25
         run: cargo build --release --locked --features custody-fault-injection
-      - name: Run acquisition and custody suites
-        timeout-minutes: ${{ env.ACQUISITION_SUITE == 'full' && 120 || 5 }}
+      - name: Run ${{ env.ACQUISITION_SUITE }} acquisition suite
+        timeout-minutes: ${{ env.ACQUISITION_SUITE == 'pr' && 5 || 120 }}
         run: |
           bash tests/acquisition_ci.sh "$ACQUISITION_SUITE" \
             target/release/stashd-core /mnt/stashd-ci-vault plugin-api-ci
