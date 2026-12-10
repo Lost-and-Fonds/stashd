@@ -1,5 +1,3 @@
-use std::fmt;
-
 use laravel::db::{AnyRow, Decode, Json, Value};
 use laravel::model::{BelongsTo, HasMany, model};
 use laravel::time::Timestamp;
@@ -8,22 +6,9 @@ use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use super::WorkKey;
+use crate::identifiers::uuid_ids;
 
-macro_rules! identifiers {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, laravel::Newtype)]
-        #[serde(transparent)]
-        pub struct $name(pub(super) Uuid);
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fmt(f)
-            }
-        }
-    )+};
-}
-
-identifiers!(AssignmentId, DemandId, AttemptId, WorkerId);
+uuid_ids!(pub, pub(super), AssignmentId, DemandId, AttemptId, WorkerId);
 
 impl From<Uuid> for AssignmentId {
     fn from(value: Uuid) -> Self {
