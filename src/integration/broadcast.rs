@@ -463,18 +463,7 @@ async fn supervised<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     operations::renew(attempt, operations::ATTEMPT_LEASE).await?;
-    let mut work = task::spawn_blocking(work);
-    loop {
-        tokio::select! {
-            result = &mut work => return result?,
-            _ = tokio::time::sleep(operations::ATTEMPT_LEASE / 3) => {
-                if let Err(error) = operations::renew(attempt, operations::ATTEMPT_LEASE).await {
-                    let _ = work.await;
-                    return Err(error);
-                }
-            }
-        }
-    }
+    operations::blocking(attempt, work).await
 }
 
 #[derive(Deserialize)]

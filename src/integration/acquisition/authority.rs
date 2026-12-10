@@ -12,10 +12,12 @@ use crate::operations::{self, Attempt};
 use crate::records_and_archives::custody::progressive::Intent;
 use crate::records_and_archives::custody::{
     Binding, Capture, Client, Component, Failure, FailureKind, Grant, MAXIMUM_CAPTURE_BYTES,
-    Preparation, PreparationId, Published, Receipt, Request, Restart, ScopeFacts, ScopeId,
+    Preparation, PreparationId, Prepared, Published, Receipt, Request, Restart, ScopeFacts,
+    ScopeId,
 };
 
 const LEASE_MS: u64 = 30_000;
+const RENEW_AFTER: Duration = Duration::from_millis(LEASE_MS / 3);
 
 pub(super) struct Authority {
     pub scope: ScopeId,
@@ -80,9 +82,10 @@ impl Authority {
             key,
         };
         let client = self.client.clone();
-        let work = task::spawn_blocking(move || client.prepare(request, &source));
-        self.while_preparing(grant, work, AcquisitionPhase::FilesystemPreparation)
-            .await
+        self.while_preparing(grant, AcquisitionPhase::FilesystemPreparation, move || {
+            client.prepare(request, &source)
+        })
+        .await
     }
 
     pub(super) async fn prepare_bundle(&self, grant: Grant, file: File) -> Result<PreparationId> {
@@ -95,37 +98,26 @@ impl Authority {
             },
         };
         let client = self.client.clone();
-        let work = task::spawn_blocking(move || client.prepare_bundle(request, file));
-        self.while_preparing(grant, work, AcquisitionPhase::ExternalPreparation)
-            .await
+        self.while_preparing(grant, AcquisitionPhase::ExternalPreparation, move || {
+            client.prepare_bundle(request, file)
+        })
+        .await
     }
 
     async fn while_preparing(
         &self,
         grant: Grant,
-        mut work: tokio::task::JoinHandle<Result<crate::records_and_archives::custody::Prepared>>,
         phase: AcquisitionPhase,
+        work: impl FnOnce() -> Result<Prepared> + Send + 'static,
     ) -> Result<PreparationId> {
-        loop {
-            tokio::select! {
-                result = &mut work => {
-                    let prepared = result??;
-                    telemetry::acquisition_bytes(phase, prepared.evidence.size);
-                    return Ok(prepared.id);
-                },
-                _ = tokio::time::sleep(Duration::from_millis(LEASE_MS / 3)) => {
-                    if let Err(error) = self.renew(grant).await {
-                        let _ = work.await;
-                        return Err(error);
-                    }
-                }
-            }
-        }
+        let prepared = crate::leased_work::run(work, RENEW_AFTER, || self.renew(grant)).await?;
+        telemetry::acquisition_bytes(phase, prepared.evidence.size);
+        Ok(prepared.id)
     }
 
     pub(super) async fn maintain_grant(&self, grant: Grant) -> Result<()> {
         loop {
-            tokio::time::sleep(Duration::from_millis(LEASE_MS / 3)).await;
+            tokio::time::sleep(RENEW_AFTER).await;
             self.renew(grant).await?;
         }
     }
