@@ -630,9 +630,10 @@ def main():
     parser.add_argument("--plugin-api", type=Path, help="Run vectors from the pinned Plugin API Git tree")
     parser.add_argument("--vector", action="append", metavar="PATTERN", help="Select vector cases (shell glob, repeatable)")
     parser.add_argument("--require-supported", action="store_true", help="Fail if any selected vector is unsupported")
+    parser.add_argument("--skip-endurance", action="store_true", help="Omit the literal slow-consumer vector")
     args = parser.parse_args()
-    if (args.vector or args.require_supported) and not args.plugin_api:
-        parser.error("--vector and --require-supported require --plugin-api")
+    if (args.vector or args.require_supported or args.skip_endurance) and not args.plugin_api:
+        parser.error("--vector, --require-supported and --skip-endurance require --plugin-api")
     acceptance.BIN = args.binary.resolve(strict=True)
     deployment = configure_cgroup()
     group_limits(deployment, 24, 384 * 1024**2, 200000)
@@ -651,7 +652,7 @@ def main():
     if args.plugin_api:
         from progressive_vector_acceptance import run
         run(args.plugin_api, args.vector or ["*"], acceptance.BIN, args.vault_parent, deployment,
-            require_supported=args.require_supported)
+            require_supported=args.require_supported, skip_endurance=args.skip_endurance)
         return
     for mode in ([] if args.extended_only else args.modes):
         count = 1 if mode == "incompatible" else args.items

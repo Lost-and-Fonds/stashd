@@ -1,11 +1,14 @@
 """Execute canonical helper events through a real sandboxed child."""
 
+from copy import deepcopy
 import json
 import re
 import time
 
 
 PREFIX = "io-host.helper-process."
+REGRESSION_BYTES = 4 * 1024**2
+REGRESSION_DELAY_SECONDS = 35
 
 
 def spawn(peer, program, writer=None):
@@ -178,6 +181,14 @@ def run(case, vectors, peer, request):
     if case in ("staged_stdout", "slow_consumer"):
         position = staged_stdout(peer, vectors["staged_stdout"], request,
                                  slow=vectors["slow_consumer"] if case == "slow_consumer" else None)
+    elif case == "slow_consumer_regression":
+        staged = deepcopy(vectors["staged_stdout"])
+        staged["events"][-2]["stdout-activity"] = REGRESSION_BYTES
+        staged["activity_counts"][-1] = REGRESSION_BYTES
+        staged["stdout_activity_event"]["stdout-activity"] = REGRESSION_BYTES
+        slow = {**vectors["slow_consumer"], "child_output_bytes": REGRESSION_BYTES,
+                "consumer_delay_seconds": REGRESSION_DELAY_SECONDS}
+        position = staged_stdout(peer, staged, request, slow=slow)
     else:
         position = request["position"]
         if case == "ownership":
