@@ -93,7 +93,17 @@ checked the recovered receipt, decision chain, exact bytes, continuation and
 old-grant fencing. A staged decision was absent; an installed decision (without
 a reply), a pre-reply decision and an acknowledged decision survived. Before
 the directory barrier either complete prefix can be legal; this observation
-is not a promise. Separate first-Asset cuts at staged content, version rename,
+is not a promise.
+
+A further acknowledged cut retained a copy of the unimported disk. On a
+read-only import of that copy, only activation was visible. Offline `zdb -iiii`
+showed intent-log renames for decision 2 and that scope's head. Normal import
+of the other copy recovered both decisions with the exact externally observed
+receipt and bytes. This distinguishes a replay exercise from a run in which
+the complete journal had already reached a committed transaction group. It
+does not simulate loss of the physical drive's volatile cache.
+
+Separate first-Asset cuts at staged content, version rename,
 root sidecar rename, object rename and observed success showed no exposed
 partial v1; the exported bytes matched after recovery or retry. These checks
 do not establish multi-object transaction recovery or physical durability.
