@@ -3,6 +3,10 @@
 Qualification is per mounted path, under the same user, namespace and
 container security profile as the worker. Filesystem brand alone is not a
 support signal. Test with a disposable directory on each candidate mount.
+The capability table below is not the normal acquisition custody support
+matrix. Custody additionally enforces its current device/filesystem profile
+and requires separate durability evidence; see
+[deployment limits and qualification](acquisition-cutover.md#deployment-limits-and-qualification).
 
 | Role | Required behavior |
 |---|---|
@@ -21,6 +25,7 @@ atomic Broadcast, or hostile-writer safety.
 | Btrfs | Process-crash, custody and Broadcast acceptance on Linux `7.2.11-arch1-1`; the syscall probe also passed. This is experimental evidence, without abrupt-host-restart or power-loss qualification. |
 | tmpfs | Probe passed on the same kernel. Suitable for disposable input/output tests, not the authoritative durable Vault. |
 | ext4 and XFS | Linux documents `O_TMPFILE`, `RENAME_NOREPLACE` and local `flock` for current implementations. Plausible supported capabilities; complete Stashd acceptance on dedicated ext4/XFS volumes has not run here. |
+| ext4 loop volume in hosted CI | The [acquisition gates](acquisition-ci.md) use a disposable 8 GiB ext4 loop volume with an explicit fault-build opt-in. This is process/fault proof, not qualification of a dedicated ext4 device or permission for normal custody on loop storage. |
 | OpenZFS | Linux support is version-sensitive (for example [OpenZFS #14301](https://github.com/openzfs/zfs/issues/14301)). No ZFS volume was available for an acceptance run. A Vault does not require linkable `O_TMPFILE`; a Broadcast destination does. Test each role on the intended dataset, with no nested dataset between staging and the canonical Object. |
 | Containers and OverlayFS | Syscall probe passed in one rootless Podman OverlayFS writable layer. Bind mounts follow the volume's actual filesystem. An overlay upper layer can disappear with the container; use persistent volumes for deployed Vaults and retained Broadcast destinations. Different upper/lower pairs, FUSE overlay, seccomp and procfs policies are unqualified. |
 | NFS, SMB/CIFS and other network mounts | Unsupported for Vault or Broadcast writes. Shared `flock`/rename visibility, lease loss and unfenced remote writers need independent guarantees; successful local syscalls alone do not qualify a remote filesystem. `O_TMPFILE`/linkability may also be absent. Input reads have no remote snapshot or failover guarantee. |

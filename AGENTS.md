@@ -1,5 +1,19 @@
 # Stashd Rust Core agent instructions
 
+## Architecture and evidence
+
+Start with the [implementation brief](docs/implementation.md) and its current
+source map. Read the applicable runtime profile and acceptance evidence before
+changing a boundary. The early milestones, custody plans and superseded parts
+of [the decisions record](docs/decisions.md) retain historical evidence; they
+do not override the ratified architecture, the published Plugin API or these
+model-first persistence rules.
+
+Use [coverage](docs/coverage.md) to distinguish implemented behavior, recorded
+verification and remaining obligations. A code/contract discrepancy is a gap
+to report and resolve, not permission to weaken the contract. Do not describe
+a historical test result as a check performed for the current change.
+
 ## Database access and modelling
 
 ### Models first

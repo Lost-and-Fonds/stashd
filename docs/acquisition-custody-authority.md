@@ -1,15 +1,19 @@
 # Vault-local acquisition custody: first Rust milestone
 
-This page describes the prepared-payload authority proof. See
+This page records the prepared-payload authority proof and its limits at that
+milestone. Statements about missing integration or release paths below are
+historical. See
 [Acquisition custody cutover](acquisition-cutover.md) for the acquisition
-adapters, publication and release, and the current qualification profile.
+adapters, publication and release, and the current qualification profile;
+see [v0.20.0 acquisition](acquisition-v020.md) for progressive Input custody.
 
 Baselines: [workspace `16d5c8a`](https://github.com/Lost-and-Fonds/stashd-workspace/blob/16d5c8a43c7ddd21a63160a09100ee7ef1667ee8/docs/architecture/acquisition-custody.md),
 [Plugin API `5a70952`](https://github.com/Lost-and-Fonds/plugin-api/blob/5a70952986276fc5b00976b82c945807132b7e4f/protocol/input-acquisition.md),
 and [Rust plan `08b9b9d`](https://github.com/Lost-and-Fonds/stashd-core-rust/blob/08b9b9d0a83efd5043e1c53e762cd97cc8ad2bcc/docs/acquisition-custody-plan.md).
-The authority is exercised through internal Core commands and prepared files.
-PostgreSQL scheduling and history, plugin RPC and OCFL publication have no
-authority over this journal and do not call it yet.
+At this milestone the authority was exercised through internal Core commands
+and prepared files. PostgreSQL scheduling, plugin RPC and OCFL publication
+had not yet been integrated as callers. They still do not own the journal's
+acceptance decisions; the later adapters call the Vault-local authority.
 
 ## Ownership and ordered decisions
 
@@ -86,8 +90,8 @@ grant. Only proven unreferenced preparations are moved to `.discard-*`,
 then removed; a crash during deletion cannot turn them into valid
 preparations. Accepted custody has no release path in this milestone.
 
-Limits: 512 scopes, 4,096 decisions per scope, 64 KiB per record
-or command, 16 GiB per prepared payload (or the lower grant limit), and
+The proof's baseline limits were 512 scopes, 4,096 decisions per scope,
+64 KiB per record or command, 16 GiB per prepared payload (or the lower grant limit), and
 five minutes per lease request. The per-Vault preparation budget charges
 2,048 entries and at most 64 GiB, including retained custody, allocated
 in-flight byte bounds and 128 KiB of bookkeeping per entry. A short local lock
@@ -96,6 +100,9 @@ leaves 128 MiB of reported filesystem headroom after in-flight allowances;
 it cannot reserve space from unrelated filesystem writers. The limit bounds
 logical allocations, not a physical filesystem quota. Stop all older
 proof workers before upgrading: they do not share this budget.
+The [current cutover limits](acquisition-cutover.md#deployment-limits-and-qualification)
+include configurable preparation, verification and retained-scope budgets;
+the baseline numbers here are not a separate deployment configuration.
 
 Collection examines at most 128 removable entries per call, without
 requiring the directory to be below its admission cap. Repeated collection

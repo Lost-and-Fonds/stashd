@@ -130,6 +130,17 @@ fairness, cancellation, retry, follow-up and ledger state at 80,000 jobs.
 
 ## Focused custody review (no implementation change)
 
+This is a historical review of the first prepared-payload proof, retained to
+explain the follow-up work. Its first three findings led to aggregate
+preparation budgets and bounded collection, separate control/data listeners
+with absolute frame deadlines, and typed identities/refusals in the later
+[authority milestone](acquisition-custody-authority.md#journal-and-recovery).
+Those original descriptions are not a current list of missing mechanisms.
+The [cutover](acquisition-cutover.md#deployment-limits-and-qualification) and
+[progressive profile](acquisition-v020.md#qualification-and-limits) describe
+current bounds and release behavior. Deployment-scale recovery qualification
+and the absence of journal rotation/compaction remain material limits.
+
 1. **Preparation limits and collection need to agree before production.**
    `storage.rs` prepares a new UUID directory under a shared lock for every
    invocation. The grant bounds one copy; nothing caps total preparations

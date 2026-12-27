@@ -1,5 +1,41 @@
 # Implementation brief
 
+## Current reading order
+
+This is the entry point for Rust Core implementation work. Follow the owning
+repository's [agent instructions](../AGENTS.md), then use the source for the
+boundary being changed:
+
+| Question | Current source |
+|---|---|
+| How should application persistence be expressed? | [Model-first instructions](../AGENTS.md) and [persistence foundations](persistence-foundations.md); early raw-SQL implementation notes are historical. |
+| Which external capabilities does this host implement? | [v0.20 Input profile](acquisition-v020.md), including its separate legacy v0.19 path and explicit unsupported worlds. |
+| Who can acknowledge or recover acquisition custody? | [Custody authority](acquisition-custody-authority.md), [adapter cutover](acquisition-cutover.md) and the current Input profile. |
+| How are work, cancellation and resources controlled? | [Operations resources](operations-resources.md), [custody/Operations integration](custody-operations.md) and the current Input profile. |
+| Which outcomes are implemented, evidenced or still open? | [Coverage matrix](coverage.md), [verification journal](verification.md), [Input evidence](acquisition-v020.md#reproduce-the-proof) and [CI gates](acquisition-ci.md). |
+| Can a deployment or existing installation use this? | [Storage capabilities](storage.md), [custody qualification](acquisition-cutover.md#deployment-limits-and-qualification) and [migration readiness](migration.md). |
+| What is the plugin's contract rather than this host's coverage? | The exact [Plugin API release](https://github.com/Lost-and-Fonds/plugin-api/releases/tag/v0.20.0), its normative protocol and conformance vectors. |
+
+Product decisions and ratified contracts describe intended behavior. Code
+inspection describes implemented behavior; acceptance evidence establishes
+only the boundaries it actually exercises. If they disagree, record the
+gap and its provenance rather than changing the requirement to fit the code.
+Keep unresolved decisions distinct from deliberately deferred capabilities.
+
+The 27 December 2026 documentation reconciliation inspected published Core
+[`5e1ca1e7`](https://github.com/Lost-and-Fonds/stashd/commit/5e1ca1e7c6dc128ec09924a7aba0aff229e692c6)
+and linked published contract/dependency evidence. It did not inspect local,
+uncommitted or unpublished SDK/provider work, run a new application acceptance
+suite, or qualify a deployment. Before implementation, inspect the actual
+checkouts and active branches; a workspace submodule pin is a selected
+baseline, not proof that it contains every later release or local change.
+
+The released `stashd-protocol` crate supplies wire types/codecs and is not a
+Rust authoring SDK. Existing provider repositories and the PHP SDK have their
+own contract generations. Verify the exact package, SDK and host profile
+together; native Filesystem Broadcast evidence does not establish external
+Broadcast, Enrichment or Collection Export hosting.
+
 ## Mission
 
 Stashd Core is the primary native Rust and Laravel Rust application. The
@@ -18,6 +54,12 @@ coverage. The dated provenance and early milestones below document the
 reference baseline, including its v0.19 contracts.
 
 ## Provenance (2026-12-02)
+
+Repository positions and PR states in this section were observations at that
+baseline. They are not a current checkout inventory or an instruction to use
+the old default branch. Current dependencies are pinned in `Cargo.lock`;
+the current Input contract and runtime coverage are recorded in the
+[v0.20.0 profile](acquisition-v020.md).
 
 - Core upstream **`dev` `4f8c835a35870aefd29b6b7bdc2b902a95e36865`** (tree
   `bbd0e5113f0112dd72d7220c2b58b795b6b421fd`), checked read-only via
@@ -62,9 +104,15 @@ reference baseline, including its v0.19 contracts.
 | Essential domain guarantees | Coalescence, immutable Demand input, Attempt authority, reconciliation, custody, immutable exact-version pins and transaction bindings, fixity, projection recovery, scoped capabilities and package pins. |
 | PHP-specific infrastructure | Separate process worker boot to enable concurrency, Tempest injected-connection forks and Doctrine adapters, PHP DTO mapper coercion, synchronous pipes/process multiplexing. Historical package APIs/workflows are evidence, not Rust interfaces. |
 | Generic candidates | Tokio for task/process ownership; PostgreSQL for atomic locking, conditional transitions and durable data; rustix for descriptor-relative local filesystem access; SHA and URI/UUID libraries for exact archival identity. Bubblewrap remains an isolation boundary. |
-| Laravel Rust integration | Container and config, `db::transaction` and parameterized queries, migration runner, console, health routing, task/context and logging. Notifications, APIs, auth, typed event dispatch, scheduling, and tests should use applicable framework facilities as those paths are built. See [decisions](decisions.md) for workflow/queue and filesystem exceptions. |
+| Laravel Rust integration | Container and config, native models and structured query builders, `db::transaction`, migration runner, console, health routing, task/context and logging. The [model-first persistence conversion](persistence-foundations.md) supersedes the initial application SQL calls; SQL generation belongs in the dedicated builder or schema definitions. Notifications, APIs, auth, typed event dispatch, scheduling, and tests should use applicable framework facilities as those paths are built. See [decisions](decisions.md) for workflow/queue and filesystem exceptions. |
 
 ## Milestones and order
+
+This is the sequence used to establish the Rust implementation, including its
+legacy v0.19 Input path. The later custody cutover, progressive v0.20 profile,
+model-first conversion and supervised resource control supersede the
+mechanisms and next-step wording at those earlier boundaries. Use the
+[coverage matrix](coverage.md) for remaining obligations.
 
 1. **Foundation — bounded slice.** Native Laravel boot and independent Postgres
    18, Vault identity/open, root sidecar reader, bounded CLI fixity worker.
@@ -107,31 +155,43 @@ reference baseline, including its v0.19 contracts.
 The [coverage matrix](coverage.md) distinguishes current Rust evidence from
 reference results. A milestone commits only coherent implemented behaviour.
 
-Scheduled HTTP Input work now shares a durable origin-wide cooldown and can
+Admitted HTTP Input work shares a durable origin-wide cooldown and can
 resume the same Demand without a retry debit. Operations can distinguish
 actual local worker processes from database leases with 80,000 durable jobs.
 Routine work gets a shared claim turn while higher-priority work is queued.
-The next enabling work includes
-Discovery/acquisition reconciliation and damaged archival evidence. The separate
-[v0.20.0 Input profile](acquisition-v020.md) describes the subsequent custody,
-cancellation and helper coverage and its remaining limits.
-The [storage qualification](storage.md) records what local deployment
-assumptions are proven. [Migration readiness](migration.md) identifies state
-that needs operational export/import rather than Vault reconstruction.
+Subsequent [acquisition cutover](acquisition-cutover.md),
+[v0.20.0 Input](acquisition-v020.md) and
+[Operations resource](operations-resources.md) reports describe acquisition
+reconciliation, custody cancellation, helpers and the single-host supervisor.
+They retain the limits of that evidence; automatic scheduling, wider
+departmental and public paths, and damaged-evidence coverage are not thereby
+complete. The [storage capabilities](storage.md) and
+[custody qualification](acquisition-cutover.md#deployment-limits-and-qualification)
+describe separate deployment checks. [Migration readiness](migration.md)
+identifies state that needs operational export/import rather than Vault
+reconstruction.
 
 ## Historical v0.19 acquisition boundary
 
-The [custody implementation plan](acquisition-custody-plan.md) describes the
-successor authority and the first proof independent of plugin RPC. The
-account below describes the original v0.19 implementation.
+The [custody implementation plan](acquisition-custody-plan.md) records the
+successor design and its first proof independent of plugin RPC. The
+account below describes the original v0.19 protocol boundary. The current
+legacy adapter retains that protocol's success-only semantics but uses the
+[Vault-local custody authority](acquisition-cutover.md#released-external-protocol).
 
 The ratified acquisition design requires a completed component to receive a durable
 custody acknowledgement before the plugin returns, then to remain recoverable
 after plugin failure without being counted twice at terminal success. Plugin
 API `v0.19.1` scopes finished-artifact receipts to their invocation and adopts
 only receipts returned by successful lifecycle results. Its Input records
-also lack the stable Item-relative Asset/component identity and exact-or-
-estimated per-Asset scope required to reserve capacity or calculate missing
-components. A provider-specific metadata facet cannot establish those generic
-guarantees. The v0.19 adapter uses the legacy bindings and records
-validated partial outcomes without inferring stable replacements or Resume.
+also lack stable Item-relative Asset/component identity and the generic
+per-Asset expectations and reservation model. A provider-specific metadata
+facet cannot establish those generic guarantees. The v0.19 adapter uses the
+legacy bindings and records validated partial outcomes without inferring
+stable replacements or Resume.
+
+Plugin API v0.20.0 supplies the progressive checkpoint, identity, expectation
+and confirmation contracts. Its size evidence may be exact, estimated or
+explicitly unknown; unknown size still requires bounded authorisation.
+See the [current profile](acquisition-v020.md#specification-coverage) for
+implemented paths and remaining proof gaps.

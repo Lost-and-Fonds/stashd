@@ -1,9 +1,17 @@
 # Rust acquisition custody implementation plan
 
+**Historical implementation plan.** The authority proof, Operations
+integration and acquisition adapters described here have successors in
+[the custody cutover](acquisition-cutover.md) and
+[the v0.20.0 Input profile](acquisition-v020.md). Retain this plan's acceptance
+obligations and provenance; do not treat every step below as unimplemented.
+Deployment qualification and unproven cases remain explicit in those reports.
+
 The [ratified architecture](https://github.com/Lost-and-Fonds/stashd-workspace/blob/16d5c8a43c7ddd21a63160a09100ee7ef1667ee8/docs/architecture/acquisition-custody.md)
 defines custody authority. The first milestone proves it with two Core
 processes and prepared bytes, independently of plugin RPC. This plan targets
-`ca2e95a`; the current path is not a durable custody implementation.
+`ca2e95a`; the acquisition path at that baseline was not a durable custody
+implementation.
 
 ## First milestone: exclusive custody decisions
 
