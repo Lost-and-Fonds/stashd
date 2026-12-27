@@ -106,9 +106,18 @@ revision and component, create `<revision>/<component>/http.json`, mode
 Use the literal address the operator wants Core to connect to. TLS still
 verifies the DNS name. Optional `ca_pem` replaces system roots with one
 explicit CA certificate. Plain HTTP is limited to anonymous requests to an
-explicitly configured loopback address. The scope is one exact origin
+explicitly configured loopback address. The primary grant is one exact origin
 (scheme, DNS name and port) per revision and component across that
 component's Inputs. An unset or absent policy grants no HTTP requests.
+
+For an anonymous HTTPS v0.20 Input only, an optional `downloads` object maps
+up to 16 additional exact HTTPS origins to literal addresses, for example
+`"downloads": {"https://cdn.example": "192.0.2.25"}`. Core permits only
+bodyless GET without plugin headers to these origins during progressive
+Acquisition. They share the primary CA policy and transfer budget. A returned
+URL does not grant its own origin, redirect following or DNS lookup. A new
+origin or address requires an explicit operator grant; do not grant wildcard
+names. No change to helper or guest network isolation is involved.
 
 Omit `credential` for anonymous access. For a bearer credential, the
 component must declare the named slot in its manifest. Store the current
@@ -125,9 +134,11 @@ prevents resolve, discover, or acquire from starting.
 Core follows zero redirects and returns the 3xx response for the plugin to
 inspect. Any subsequent request is checked independently. Ambient proxies,
 automatic retries, CONNECT, plugin-supplied credentials and hop-by-hop
-framing overrides are disabled. The request deadline is at most 10 seconds
-and also bounded by the invocation deadline. A 16 MiB cumulative HTTP body
-allowance includes uploaded and downloaded bytes. Bounded uploads are
+framing overrides are disabled. The read timeout is 10 seconds. The total
+request deadline is 10 seconds outside progressive Acquisition and 30 minutes
+inside it, also bounded by the invocation deadline. The default 16 MiB
+cumulative HTTP body allowance includes uploaded and downloaded bytes.
+A v0.20 grant may set `maximum_transfer_bytes` for larger Acquisition responses. Bounded uploads are
 buffered in Core; downloaded data is spooled to anonymous temporary files
 before the plugin receives its stream.
 
@@ -135,7 +146,8 @@ For worker-run Discovery and Acquisition, HTTP 429 sets a shared PostgreSQL
 cooldown keyed by the exact origin. Core accepts a delay in seconds or an
 HTTP date, falls back to 30 seconds, and bounds the delay to 1 second–24
 hours. A later decision cannot shorten an existing cooldown. The worker
-checks before starting the sandbox and before HTTP dispatch. A retryable
+checks the primary origin before starting the sandbox and the actual
+request origin before each HTTP dispatch. A retryable
 `rate-limited` result backed by this HTTP evidence waits on the same Demand
 without consuming a failure; an already-accepted terminal Discovery or
 sealed acquisition can settle without network access. Standalone Resolve

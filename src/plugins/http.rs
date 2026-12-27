@@ -44,6 +44,59 @@ struct Policy {
     credential: Option<Binding>,
     #[serde(default)]
     maximum_transfer_bytes: Option<u64>,
+    #[serde(default)]
+    downloads: std::collections::BTreeMap<String, IpAddr>,
+}
+
+impl Policy {
+    fn validate_downloads(&self, progressive: bool) -> Result<()> {
+        if self.downloads.is_empty() {
+            return Ok(());
+        }
+        if !progressive
+            || !self.origin.0.starts_with("https://")
+            || self.credential.is_some()
+            || self.downloads.len() > 16
+            || self.downloads.keys().any(|key| {
+                key == &self.origin.0
+                    || key.contains('*')
+                    || !Url::parse(key).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.domain().is_some()
+                            && url.origin().ascii_serialization() == *key
+                    })
+            })
+        {
+            return Err(Error::msg(
+                "Downloads require anonymous v0.20 and up to 16 distinct canonical HTTPS origins",
+            ));
+        }
+        Ok(())
+    }
+
+    fn download_address(
+        &self,
+        url: &Url,
+        request: &Request,
+        acquisition: bool,
+        body: bool,
+    ) -> Result<IpAddr, HttpError> {
+        // Additional origins are not general API endpoints. Never route a
+        // capability, body or caller headers to another origin.
+        if !acquisition
+            || url.scheme() != "https"
+            || request.method != Method::GET
+            || request.credential.is_some()
+            || body
+            || !request.headers.is_empty()
+        {
+            return Err(HttpError::Denied);
+        }
+        self.downloads
+            .get(&url.origin().ascii_serialization())
+            .copied()
+            .ok_or(HttpError::Denied)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, laravel::Newtype)]
@@ -203,6 +256,7 @@ impl HttpConfig {
                 "Use a canonical HTTPS origin with a DNS name, or anonymous loopback HTTP",
             ));
         }
+        policy.validate_downloads(input.progressive)?;
         let remaining = match policy.maximum_transfer_bytes {
             None => TRANSFER_BUDGET,
             Some(limit) if input.progressive && (1..=MAXIMUM_CAPTURE_BYTES).contains(&limit) => {
@@ -248,8 +302,12 @@ impl Http {
     }
 
     pub async fn check_cooldown(&self) -> Result<Option<i64>> {
+        Self::cooldown(&self.policy.origin).await
+    }
+
+    async fn cooldown(origin: &Origin) -> Result<Option<i64>> {
         let query = ProviderCooldown::query()
-            .filter(ProviderCooldown::origin.eq(&self.policy.origin))
+            .filter(ProviderCooldown::origin.eq(origin))
             .filter(ProviderCooldown::blocked_until.expr().gt(pg::clock()))
             .select_column(pg::epoch_milliseconds_ceil(
                 ProviderCooldown::blocked_until,
@@ -257,9 +315,9 @@ impl Http {
         pg::compile(&query)?.query()?.scalar().await
     }
 
-    async fn record_cooldown(&self, seconds: i64) -> Result<Option<i64>> {
+    async fn record_cooldown(origin: &Origin, seconds: i64) -> Result<Option<i64>> {
         Insert::new()
-            .value(ProviderCooldown::origin, &self.policy.origin)
+            .value(ProviderCooldown::origin, origin)
             .expression(
                 ProviderCooldown::blocked_until,
                 pg::clock() + expr(seconds) * pg::second(),
@@ -309,14 +367,20 @@ impl Http {
         };
         let url = Url::parse(&request.url).map_err(|_| Denied)?;
         if request.forbidden
-            || url.scheme() != self.origin.scheme()
-            || url.origin() != self.origin.origin()
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
         {
             return Err(Denied);
         }
+        let origin = Origin(url.origin().ascii_serialization());
+        let address =
+            if url.origin() == self.origin.origin() && url.scheme() == self.origin.scheme() {
+                self.policy.address
+            } else {
+                self.policy
+                    .download_address(&url, &request, allocate.is_some(), body.is_some())?
+            };
         let directory = self.directory.clone();
         let slot = credential.map(|binding| binding.slot.clone());
         let check = task::spawn_blocking(move || {
@@ -351,23 +415,20 @@ impl Http {
             headers.insert(AUTHORIZATION, header);
         }
         if self.managed {
-            self.blocked_until = self.check_cooldown().await.map_err(|_| unavailable())?;
+            self.blocked_until = Self::cooldown(&origin).await.map_err(|_| unavailable())?;
             if self.blocked_until.is_some() {
                 return Err(RateLimited);
             }
         }
-        let host = self.origin.domain().expect("grant has DNS authority");
-        let port = self
-            .origin
-            .port_or_known_default()
-            .expect("grant has HTTP scheme");
+        let host = url.domain().ok_or(Denied)?;
+        let port = url.port_or_known_default().ok_or(Denied)?;
         let mut client = reqwest::Client::builder()
             .tls_backend_rustls()
             .no_proxy()
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .resolve(host, SocketAddr::new(self.policy.address, port))
+            .resolve(host, SocketAddr::new(address, port))
             .timeout(Duration::from_secs(
                 if self.progressive && allocate.is_some() {
                     1800
@@ -397,10 +458,10 @@ impl Http {
             }
             429 => {
                 if self.managed {
-                    self.blocked_until = self
-                        .record_cooldown(retry_delay(response.headers()))
-                        .await
-                        .map_err(|_| unavailable())?;
+                    self.blocked_until =
+                        Self::record_cooldown(&origin, retry_delay(response.headers()))
+                            .await
+                            .map_err(|_| unavailable())?;
                 }
                 return Err(RateLimited);
             }
@@ -549,4 +610,75 @@ fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
         return Err(Error::msg("Plugin HTTP policy file exceeds its size limit"));
     }
     Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_grants_are_exact_anonymous_acquisition_gets() {
+        let mut policy: Policy = serde_json::from_str(
+            r#"{
+            "origin":"https://publisher.example", "address":"192.0.2.1",
+            "downloads":{"https://cdn.example":"192.0.2.2"}
+        }"#,
+        )
+        .unwrap();
+        assert!(policy.validate_downloads(true).is_ok());
+        assert!(policy.validate_downloads(false).is_err());
+        let url = Url::parse("https://cdn.example/file?q=1").unwrap();
+        let mut request = Request {
+            method: Method::GET,
+            url: url.to_string(),
+            headers: HeaderMap::new(),
+            credential: None,
+            forbidden: false,
+        };
+        let route = |u: &Url, req: &Request, acquiring, body| {
+            policy.download_address(u, req, acquiring, body)
+        };
+        assert_eq!(
+            route(&url, &request, true, false).unwrap().to_string(),
+            "192.0.2.2"
+        );
+        for other in [
+            "https://sub.cdn.example",
+            "http://cdn.example",
+            "https://cdn.example:8080",
+        ] {
+            assert_eq!(
+                route(&Url::parse(other).unwrap(), &request, true, false),
+                Err(HttpError::Denied)
+            );
+        }
+        assert!(route(&url, &request, false, false).is_err());
+        assert!(route(&url, &request, true, true).is_err());
+        request.method = Method::POST;
+        assert!(route(&url, &request, true, false).is_err());
+        request.method = Method::GET;
+        request.credential = Some("token".into());
+        assert!(route(&url, &request, true, false).is_err());
+        request.credential = None;
+        request
+            .headers
+            .insert("x-header", HeaderValue::from_static("value"));
+        assert!(route(&url, &request, true, false).is_err());
+        policy.credential = Some(Binding {
+            slot: "session".into(),
+            id: "id".into(),
+        });
+        assert!(policy.validate_downloads(true).is_err());
+        policy.credential = None;
+        for origin in [
+            "http://cdn.example",
+            "https://*.example",
+            "https://192.0.2.3",
+            "https://publisher.example",
+            "https://cdn.example/path",
+        ] {
+            policy.downloads = [(origin.to_owned(), policy.address)].into();
+            assert!(policy.validate_downloads(true).is_err());
+        }
+    }
 }

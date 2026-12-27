@@ -36,6 +36,11 @@ own contract generations. Verify the exact package, SDK and host profile
 together; native Filesystem Broadcast evidence does not establish external
 Broadcast, Enrichment or Collection Export hosting.
 
+A subsequent [packaged Input fixture](acquisition-v020.md#packaged-input-fixture)
+verified a bounded YouTube port with an unpublished Rust SDK and mediated
+HTTPS. This was a local interoperability test, not a live provider check,
+an SDK release or deployment qualification.
+
 ## Mission
 
 Stashd Core is the primary native Rust and Laravel Rust application. The

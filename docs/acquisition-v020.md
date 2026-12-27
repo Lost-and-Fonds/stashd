@@ -145,7 +145,7 @@ grants after the public process is cut.
 | Explicit reservations and extensions, staging ownership, exact counts, ranged reads and sticky EOF | `src/plugins/{progressive,staging}.rs`; Vault staging allocations; `resolve` and `discover` can use invocation-temporary staging; a failed read terminates data delivery | Public notebook and size sweep; staged range, ownership and EOF cases in `tests/external_acquisition_acceptance.py`; read failure regression in `staging.rs` | Operational bounds: 64 live reservations, 64 staged descriptors, a 16 MiB temporary pool. |
 | Durable verified checkpoint, receipt replay, continuation and settlement ordering | Vault grant, preparation, journal and `validate_terminal`; artifact-free terminal parsing in `src/plugins/progressive.rs` | Public and direct custody suite: worker and peer death, package/SQL absence, lost checkpoint reply, cancellation, complete, partial and indeterminate coverage | Verification: alternate evidence shapes lack dedicated public peers. Abrupt host restart remains a deployment qualification obligation. |
 | Recoverable partial preservation, exact archive pins and release | `custody/progressive_publication.rs`, `transactions.rs`, `input:reconcile-acquisition` | Watermark snapshots, later exact pins, independent OCFL inventory and publication fault injection | Limit: archive recovery works without SQL; reconstructing lost Operations history still requires backup. Archive format and scheduler details are Core policy. |
-| Host-mediated HTTP and credentials, owned request/response streams | `src/plugins/{http,staging}.rs`; existing component binding and HTTPS policy | `tests/plugin_http_acceptance.py`: pinned TLS, revocation/rotation, range headers, typed errors and owned upload | Implementation: one mediated HTTP binding; raw `input-host.open-credential` always denies. Limit: hard 16 MiB buffered upload budget; `maximum_transfer_bytes` can raise the response budget for v0.20. |
+| Host-mediated HTTP and credentials, owned request/response streams | `src/plugins/{http,staging}.rs`; existing component binding and HTTPS policy | `tests/plugin_http_acceptance.py`: pinned TLS, revocation/rotation, range headers, typed errors and owned upload | Implementation: one primary binding, with optional [anonymous download origins](storage.md#plugin-http-grants) for progressive Acquisition; raw `input-host.open-credential` always denies. Limit: hard 16 MiB buffered upload budget; `maximum_transfer_bytes` can raise the response budget for v0.20. |
 | Helper resources, output writer transfer, terminal events, cancellation observation and credentials | `src/plugins/{helper,rpc,staging}.rs`, private `src/helper_supervisor.rs` and existing sandbox/cgroup placement | Pinned helper event, ownership and lifecycle cases; separate worker-death, launch-failure and signal-vs-exit tests | Implementation: v0.20 acquisition only; helper credentials always deny. Spool and time bounds are host policy. |
 | Broadcast collection, invocation Asset grants/ranges, reporter, publication and operation | No external `broadcast-plugin` dispatcher; native Broadcast is a separate Core path | `tests/broadcast_acceptance.py` exercises native publication | Architectural gap in external host coverage. Native acceptance does not exercise the Plugin API Broadcast world. |
 | Enrichment capability discovery/configuration and execution, Asset grants and derived-output adoption | No external `enrichment-plugin` dispatcher | API vectors only | Architectural gap in external host coverage. |
@@ -215,6 +215,27 @@ intent, typed expectation/state/confirmation and reservation APIs, and an
 artifact-free terminal result. Its development host will also need the new
 callback and replay model. Those changes and production migrations are outside
 this PR.
+
+## Packaged Input fixture
+
+On 27 December 2026 the provider-owned `native/tests/channel.py` in
+`Lost-and-Fonds/youtube` at `5b79036` exercised Core `0f44675` with the
+unpublished Rust SDK `1832051`. This was a separate local run, not a Core
+CI gate or a dependency of Core. See the provider's `native/README.md` for
+exact build pins and reproduction instructions.
+
+Core installed the external package and ran Discovery and Acquisition with
+Operations, PostgreSQL and a proof Vault. Only upstream HTTPS responses were
+synthetic. The helper selected a format offline. Core fetched the bytes using
+an [explicit second origin grant](storage.md#plugin-http-grants); removing
+that grant prevented the download and publication.
+
+The two-Item run checked exported bytes, metadata, provenance and exact pins
+across repeat and corrected captures. Recovery after worker death retained
+the acknowledged media receipt without a second download. Cancellation drained
+the plugin and helper cgroup. This tests process death, not storage failure,
+live service compatibility, full-channel coverage or SDK conformance. The
+[deployment limits](#qualification-and-limits) still apply.
 
 ## Reproduce the proof
 
