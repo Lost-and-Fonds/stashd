@@ -1,14 +1,27 @@
 # Architectural decisions
 
+This record includes the original implementation decisions and later
+supersession notes. Historical mechanisms are retained to explain the
+evidence they produced. For current persistence use
+[the model-first conversion](persistence-foundations.md); for acquisition
+authority use [the cutover](acquisition-cutover.md) and
+[v0.20.0 Input profile](acquisition-v020.md).
+
 ## 001: PostgreSQL owns durable admission and Attempt publication
 
-**Accepted for the first slice.** Use Laravel Rust's connection and
-`db::transaction`, migration ledger and parameterized `db::query!`. Use
-PostgreSQL SQL within those facilities for partial unique indexes, `SKIP
-LOCKED`, `LATERAL`, `ON CONFLICT ... WHERE`, and database-time lease conditions.
-The portable schema/query builders do not represent this combination of
-constraints and conditional transitions. No separate SQLx pool or custom
-migration machinery.
+**Accepted scheduling boundary; persistence mechanism updated.** Use Laravel
+Rust's connection, models, structured query builders, `db::transaction` and
+migration ledger. The dedicated PostgreSQL builder extensions express partial
+conflict targets, locking, lateral sources and atomic conditional transitions
+without putting SQL strings in application code. There is no separate SQLx
+pool or custom migration machinery.
+
+The first slice used parameterized `db::query!` because the released portable
+builders could not express those statements. Operation Zero replaced those
+application calls while retaining their transactional semantics. That initial
+implementation is historical, not an exception to [AGENTS.md](../AGENTS.md).
+See [the persistence audit](persistence-foundations.md) for the framework
+extension choices and their limits.
 
 Read the released framework sources, not just the feature list:
 
@@ -55,18 +68,23 @@ result. Cancelling the Assignment clears its unclaimed intent. Missing or
 damaged metadata still allows a diagnosis request; it carries no watermark.
 
 A Tokio task owns ephemeral work; no task handle, channel or semaphore is
-durable authority. The current one-at-a-time worker bounds in-process load,
-not the number of processes another operator starts. Remaining design work:
-broader departmental desired state and admission policies, provider cooldowns,
-whole-deployment capacity, custody-bearing control and worker supervision.
-Cross-Object publication and custody require separate Vault
-authority and recovery evidence; an SQL fence grants neither.
+durable authority. The serial default bounds one process's load. Optional
+fixed or adaptive supervision adds a shared host lock, resource reservations,
+physical teardown checks and bounded admission across participating local
+entry points; see [Operations resources](operations-resources.md). Provider
+cooldowns and custody control now have their own implemented boundaries.
+Wider departmental reconciliation and deployment-scale proof remain incomplete.
+Cross-Object publication and acquisition custody use separate Vault authority
+and recovery evidence; an SQL fence grants neither.
 
-`operations:work --watch` waits for eligible work and supervises one claimed
-Attempt at a time. SIGINT and SIGTERM stop further claims and let the active
-Attempt finish; neither signal is user cancellation. Worker plugin invocations
-therefore drain with the Attempt; a directly invoked probe/resolve still has
-its own signal-driven cleanup. Process death continues to use lease takeover.
+`operations:work --watch` without supervision flags waits for eligible work
+and executes one claimed Attempt at a time. `--adaptive` or `--concurrency N`
+uses the supervisor under the documented host lock and resource policy.
+SIGINT and SIGTERM stop further claims and drain active Attempts; neither
+signal is user cancellation. Worker plugin invocations drain with their
+Attempts; a directly invoked probe/resolve still has its own signal-driven
+cleanup. Process death continues to use lease takeover for SQL work, with
+separate custody and physical-process reconciliation where required.
 
 Each Core worker records its Linux boot/PID namespace identity, PID and
 start time, and links its new Attempts to that record. Status treats leases
@@ -94,8 +112,12 @@ terminal coverage. Its earlier observations and checkpoint remain evidence;
 a later explicit Discovery starts a new Run. A live Attempt may confirm its
 own cleanup after lease expiry; an already superseded Attempt cannot. If the
 supervisor dies after the request, state stays `cancelling` until independent
-process reconciliation is available. Custody-bearing work still declines this
-control; cancelling it safely requires reconciliation of accepted physical work.
+process reconciliation is available. Custody-bearing acquisition uses the
+[separate ordered-stop path](acquisition-cutover.md): SQL records the request,
+the Vault authority orders the stop against acceptance and settlement, and
+reconciliation preserves already accepted effects. An effective custody stop
+and confirmed process teardown are separate facts. The v0.20 profile adds
+[explicit Resume after Stop](acquisition-v020.md#runtime-and-archive).
 
 External Discovery classifies validated `plugin-error-detail.retryable`
 as a retryable invocation failure. The initial policy waits 2, 4 and 8 seconds
@@ -184,13 +206,17 @@ the Vault remains the only source. Laravel owns the PostgreSQL transaction.
 The projection covers Item revision records and exact pins; it cannot yet
 prove a multi-Object preservation transaction is complete.
 
-**Local preservation transactions retain the PHP v1 journal format.**
+**Single-file local preservation transactions retain the PHP v1 journal format.**
 An immutable candidate seals accepted bytes. An immutable plan binds the
 predecessors and resulting deltas; each exact version supplies physical evidence
 before completion is saved. A missing plan cannot be inferred from an already
 published version naming that transaction. Replays do not read producer paths.
 Custody release requires verified completion, durable release authorization and
 unchanged copies; it touches only the candidate's named custody files.
+The later progressive path uses `stashd-transaction-2` for a compound Asset
+candidate while preserving the published Item, Asset and OCFL formats. PHP
+can inspect those published Objects but cannot replay the compound Rust
+transaction; see [recovery and publication](acquisition-v020.md#recovery-and-publication).
 
 PHP v1 plan hashes require its JSON escaping and array shape, shortest finite
 double representation, and a distinction between `1` and `1.0`. These are
@@ -360,11 +386,14 @@ accepted observation for a later independent lifecycle call.
 ## 007: Recover known Filesystem identities explicitly after database loss
 
 An operator supplies the originally configured Input UUID and confirms the
-current root before admission in the replacement database. Recover eligible
-sealed journals only for that Input under the Vault's publication lock. Read
-verified canonical Item history, checking its exact pins, and derive source
-associations from its provenance. A conflicting claim, damaged relevant
-journal or mismatch with verified history prevents configuration acceptance.
+current root before admission in the replacement database. When a custody
+journal exists, the running Vault authority finishes accepted captures for
+that Input before configuration is restored. Legacy incomplete acquisition
+seals follow the [containment procedure](acquisition-cutover.md#legacy-containment);
+an old SQL claim does not authorise their publication. Read verified canonical
+Item history, checking its exact pins, and derive source associations from its
+provenance. A conflicting claim, damaged relevant journal or mismatch with
+verified history prevents configuration acceptance.
 Unknown damaged evidence cannot identify an Input; restore that evidence
 from backup when it is needed. This scan is an offline administrative
 operation and holds the Vault lock across verification.
@@ -386,6 +415,15 @@ remains authoritative. Neither event authorizes durable history, PREMIS or
 client projection.
 
 ## 009: External acquisition adopts artifacts only with their outcome
+
+**Historical SQL-fenced v0.19 implementation, superseded.** The account below
+records the original adapter and its evidence. The current v0.19 adapter
+still validates a successful lifecycle result as one unit, but then submits
+one atomic adoption to the Vault-local authority. It no longer obtains custody
+authority from an SQL fence. The [cutover](acquisition-cutover.md#released-external-protocol)
+describes that replacement and legacy containment. The separate
+[v0.20.0 profile](acquisition-v020.md) checkpoints components during an
+invocation; its terminal result carries no artifact adoption.
 
 The worker gets the complete saved observation and the pin from the Run's
 immutable Discovery Demand. It invokes the package with local staging and a

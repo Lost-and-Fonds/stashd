@@ -1,14 +1,17 @@
 # Operations and acquisition custody
 
-This page describes the prepared-payload proof and its original migration
-plan. See [Acquisition custody cutover](acquisition-cutover.md) for the
-implemented acquisition paths and the operator procedure.
+This page records the prepared-payload proof and its original migration
+plan. Its baseline limitations are historical. See
+[Acquisition custody cutover](acquisition-cutover.md) for the implemented
+acquisition paths and operator procedure, and
+[v0.20.0 acquisition](acquisition-v020.md) for the later progressive profile.
 
 This proof builds on custody `a761631` and model-first Operations `2b551e4`.
-The Filesystem and external Input handlers retain their legacy behavior.
-The only new entry points are explicit `operations:custody-schedule`,
-`operations:custody-work` and `operations:custody-reconcile` commands for
-prepared payloads. The ordinary worker excludes that Work type.
+At that proof baseline the Filesystem and external Input handlers retained
+their legacy behavior. Its new entry points were explicit
+`operations:custody-schedule`, `operations:custody-work` and
+`operations:custody-reconcile` commands for prepared payloads. The ordinary
+worker excludes that Work type.
 
 ## Ordered custody, separate execution history
 
@@ -85,6 +88,11 @@ remains at the [evidence level of the host](acquisition-custody-authority.md).
 
 ## Legacy cutover sequence
 
+This is the original sequence proposed after the prepared-payload proof.
+Use [the implemented containment and cutover procedure](acquisition-cutover.md#legacy-containment)
+for an actual deployment. The later v0.20 integration is documented separately;
+the sequence below does not identify today's remaining backlog.
+
 1. **Contain and quiesce.** Freeze legacy acquisition admission and drain
    or stop every process that can execute Filesystem or external acquisition.
    Confirm Worker/Attempt state and actual process teardown, including old
@@ -131,5 +139,6 @@ remains at the [evidence level of the host](acquisition-custody-authority.md).
    exact writable Vault deployment, require real abrupt-host-restart
    evidence, migrate reconciled history, exercise PostgreSQL outages and
    cutover races, and verify both legacy code paths can no longer install
-   new seals. Production v0.20 callbacks and source/expectation validation
-   are a later integration boundary.
+   new seals. At this stage v0.20 callbacks and source/expectation validation
+   were a later integration boundary; their implemented scope and remaining
+   limits are now recorded in [the v0.20.0 profile](acquisition-v020.md).

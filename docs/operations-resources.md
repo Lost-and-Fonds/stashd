@@ -58,7 +58,7 @@ of showing zero capacity. The web process should authenticate and authorize
 each SSE subscription, share one background reader per host, and coalesce
 latest values for slow clients. A reconnect gets a fresh snapshot and bounded
 history; delivery gaps need no durable replay. The snapshot path must run
-outside claim, custody, and the governor loop. Laravel Rust 0.1.4 has native
+outside claim, custody, and the governor loop. The pinned Laravel Rust 0.2.0 has native
 `laravel::http::sse::EventStream` for that final delivery hop. Native broadcast channels also
 support private subscription authorization and Echo/Inertia clients, but
 delivery requires Reverb. The framework's bundled `reverb:start` is a separate
@@ -70,7 +70,7 @@ transactions.
 
 ## Optional traces
 
-The `opentelemetry` Cargo feature enables the **native Laravel Rust 0.1.4**
+The `opentelemetry` Cargo feature enables the **native Laravel Rust 0.2.0**
 trace layer. Set `OTEL_EXPORTER_OTLP_ENDPOINT` or
 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to enable OTLP/HTTP export. With no endpoint
 or with `OTEL_SDK_DISABLED=true`, Operations still records its observations.
