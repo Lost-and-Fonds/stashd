@@ -216,6 +216,27 @@ artifact-free terminal result. Its development host will also need the new
 callback and replay model. Those changes and production migrations are outside
 this PR.
 
+## Packaged Input fixture
+
+On 27 December 2026 the provider-owned `native/tests/channel.py` in
+`Lost-and-Fonds/youtube` at `5b79036` exercised Core `0f44675` with the
+unpublished Rust SDK `1832051`. This was a separate local run, not a Core
+CI gate or a dependency of Core. See the provider's `native/README.md` for
+exact build pins and reproduction instructions.
+
+Core installed the external package and ran Discovery and Acquisition with
+Operations, PostgreSQL and a proof Vault. Only upstream HTTPS responses were
+synthetic. The helper selected a format offline. Core fetched the bytes using
+an [explicit second origin grant](storage.md#plugin-http-grants); removing
+that grant prevented the download and publication.
+
+The two-Item run checked exported bytes, metadata, provenance and exact pins
+across repeat and corrected captures. Recovery after worker death retained
+the acknowledged media receipt without a second download. Cancellation drained
+the plugin and helper cgroup. This tests process death, not storage failure,
+live service compatibility, full-channel coverage or SDK conformance. The
+[deployment limits](#qualification-and-limits) still apply.
+
 ## Reproduce the proof
 
 Use the existing local qualification harness on disposable supported storage.
