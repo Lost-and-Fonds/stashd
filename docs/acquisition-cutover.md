@@ -1,5 +1,17 @@
 # Acquisition custody cutover
 
+## Select one observed source
+
+`input:discoveries RUN` returns an opaque `source_id` for each observation.
+Use `input:acquire RUN --source-id ID` to admit or retry only that source.
+The returned Assignment refers to the selection, including on a repeated
+request. A missing observation never falls back to a full refill. Input-wide
+conflicts and the Run's outstanding limit still apply. Omitting `--source-id`
+retains the bounded bulk refill. `input:admission` reports the whole Run,
+so it can remain pending after the selected Assignment succeeds. Inspect
+`operations:status ASSIGNMENT` and `input:acquisitions RUN` for its outcome.
+Selection does not restrict a worker to that Assignment or cancel other work.
+
 ## Filesystem
 
 Filesystem preserves the existing Item URI and the `original` Asset

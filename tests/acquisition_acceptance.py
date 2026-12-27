@@ -214,6 +214,23 @@ def contract(workspace, authority, sql):
     assert state["state"] == "failed" and "does not belong" in state["demands"][0]["error"]
     assert snapshot(vault) == sealed
 
+    selected = discover()
+    observations = pages(env, "input:discoveries", selected)
+    last = observations[-1]["source_id"]
+    unknown = cli(env, "input:acquire", selected, "--source-id", "0" * 64, check=False)
+    assert unknown.returncode != 0 and not pages(env, "input:acquisitions", selected)
+    command = ("input:acquire", selected, "--source-id", last)
+    first = reply(env, *command)
+    assert first["new_sources"] == 1
+    [only] = pages(env, "input:acquisitions", selected)
+    assert only["source_id"] == last and only["assignment_id"] == first["assignment_id"]
+    other = reply(env, "input:acquire", selected, "--source-id", observations[0]["source_id"])
+    assert other["assignment_id"] != first["assignment_id"] and other["new_sources"] == 1
+    again = reply(env, *command)
+    assert again["assignment_id"] == first["assignment_id"] and again["new_sources"] == 0
+    assert reply(env, "input:admission", selected)["admitted"] == 2
+    print("Exact source selection precedes refill limits and returns only the selected Assignment")
+
 
 def main():
     import argparse
