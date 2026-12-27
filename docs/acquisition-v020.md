@@ -143,7 +143,7 @@ grants after the public process is cut.
 | Bounded state snapshots, Resume compatibility and cancellation fencing | `src/plugins/progressive.rs`; Vault grant/confirmation and restart fence; `resume_stopped` in `src/integration/acquisition.rs` | Public notebook and direct custody: same receipts after losing reply, changed/wrong basis, stopped Assignment successor and stale Stop refused after successor activation | Limit: one entry per page is advertised and valid. Verification: remaining refusal/cursor permutations. |
 | Independent `new` (including Re-acquire), scoped Retry Missing, no implicit custody credit | `acquire_progressive`, `retry_missing`, Vault retry plan, shared `confirm-resume` gate and progressive publication | `follow_up` and canonical Retry Missing traces: refused unconfirmed mutations, exact positive/negative replay, mismatch conflict, renewed affirmation after death or lost replies and exact prior pins on publication | Limit: known declared gaps in a published partial result; no Item-targeted Re-acquire operation against an existing Assignment. |
 | Explicit reservations and extensions, staging ownership, exact counts, ranged reads and sticky EOF | `src/plugins/{progressive,staging}.rs`; Vault staging allocations; `resolve` and `discover` can use invocation-temporary staging; a failed read terminates data delivery | Public notebook and size sweep; staged range, ownership and EOF cases in `tests/external_acquisition_acceptance.py`; read failure regression in `staging.rs` | Operational bounds: 64 live reservations, 64 staged descriptors, a 16 MiB temporary pool. |
-| Durable verified checkpoint, receipt replay, continuation and settlement ordering | Vault grant, preparation, journal and `validate_terminal`; artifact-free terminal parsing in `src/plugins/progressive.rs` | Public and direct custody suite: worker and peer death, package/SQL absence, lost checkpoint reply, cancellation, complete, partial and indeterminate coverage | Verification: alternate evidence shapes lack dedicated public peers. Abrupt host restart remains a deployment qualification obligation. |
+| Durable verified checkpoint, receipt replay, continuation and settlement ordering | Vault grant, preparation, journal and `validate_terminal`; artifact-free terminal parsing in `src/plugins/progressive.rs` | Public and direct custody suite: worker and peer death, package/SQL absence, lost checkpoint reply, cancellation, complete, partial and indeterminate coverage | Verification: alternate evidence shapes lack dedicated public peers. Host restart survival relies on supported, intact storage honouring syncs; operator-specific experiments are optional. |
 | Recoverable partial preservation, exact archive pins and release | `custody/progressive_publication.rs`, `transactions.rs`, `input:reconcile-acquisition` | Watermark snapshots, later exact pins, independent OCFL inventory and publication fault injection | Limit: archive recovery works without SQL; reconstructing lost Operations history still requires backup. Archive format and scheduler details are Core policy. |
 | Host-mediated HTTP and credentials, owned request/response streams | `src/plugins/{http,staging}.rs`; existing component binding and HTTPS policy | `tests/plugin_http_acceptance.py`: pinned TLS, revocation/rotation, range headers, typed errors and owned upload | Implementation: one primary binding, with optional [anonymous download origins](storage.md#plugin-http-grants) for progressive Acquisition; raw `input-host.open-credential` always denies. Limit: hard 16 MiB buffered upload budget; `maximum_transfer_bytes` can raise the response budget for v0.20. |
 | Helper resources, output writer transfer, terminal events, cancellation observation and credentials | `src/plugins/{helper,rpc,staging}.rs`, private `src/helper_supervisor.rs` and existing sandbox/cgroup placement | Pinned helper event, ownership and lifecycle cases; separate worker-death, launch-failure and signal-vs-exit tests | Implementation: v0.20 acquisition only; helper credentials always deny. Spool and time bounds are host policy. |
@@ -240,7 +240,7 @@ live service compatibility, full-channel coverage or SDK conformance. The
 ## Reproduce the proof
 
 Use the existing local qualification harness on disposable supported storage.
-The proof binary enables deterministic faults and cannot serve a qualified Vault.
+The proof binary enables deterministic faults and cannot serve normal custody.
 
 ```sh
 cargo build --locked --features custody-fault-injection
@@ -489,10 +489,10 @@ service with `CPUQuota=600%`, `MemoryMax=1G` and these harness options:
 
 The local runs demonstrate process-death recovery and simulated failures. They
 do not demonstrate an abrupt host restart, actual controller/device I/O failure
-or a power cut. A normal binary requires the existing deployment qualification
-for the actual writable storage stack, including abrupt-restart evidence, before
-it can acknowledge plugin custody. See [storage qualification](acquisition-cutover.md#deployment-limits-and-qualification).
-Proof-mode Vaults remain separate from qualified Vaults.
+or a power cut. Normal custody requires a supported storage profile, a successful
+backend probe, recovered authority and durable payload and decision barriers,
+not an operator restart experiment. See [storage support](acquisition-cutover.md#deployment-limits-and-qualification).
+Proof-mode Vaults remain separate from normal Vaults.
 
 One writable Vault host and the journal's existing record, scope, verification
 and storage budgets apply. The host currently serves one entry per state page,

@@ -969,7 +969,11 @@ impl Journal {
         }
     }
 
-    pub(super) fn recover(storage: &Storage, vault: &Vault, capability: &str) -> Result<Self> {
+    pub(super) fn recover(
+        storage: &Storage,
+        vault: &Vault,
+        admission: super::storage::Admission,
+    ) -> Result<Self> {
         let entries = names(
             &storage.scopes,
             2 * super::storage::MAX_RETAINED_SCOPES + 64,
@@ -981,8 +985,9 @@ impl Journal {
             let (previous, _): (Incarnation, _) = read_record(&storage.root, "incarnation.json")?;
             if previous.format != FORMAT
                 || previous.vault != storage.profile.vault()
-                || previous.host != storage.profile.writer_identity()
-                || previous.durability != capability
+                || !storage
+                    .profile
+                    .owns_journal(admission, &previous.host, &previous.durability)
             {
                 return Err(Error::msg(
                     "Custody writer host or durability profile differs from journal ownership",
@@ -1036,8 +1041,8 @@ impl Journal {
             &Incarnation {
                 format: FORMAT,
                 vault: storage.profile.vault().into(),
-                host: storage.profile.writer_identity(),
-                durability: capability.into(),
+                host: storage.profile.writer_identity(admission),
+                durability: admission.durability().into(),
                 id: journal.incarnation,
             },
             Install::Replace,

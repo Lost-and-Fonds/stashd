@@ -46,6 +46,10 @@ pub(super) struct Profile {
     host: String,
     mount: String,
     filesystem: String,
+    // Stable across kernel upgrades and device enumeration changes. Mount
+    // observations remain separate for drift and optional evidence checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zfs_identity: Option<String>,
     limits: PreparationLimits,
 }
 
@@ -588,7 +592,8 @@ fn preparation_lock_result(result: Result<File>) -> Result<File> {
     })
 }
 
-#[cfg(feature = "custody-fault-injection")]
+#[cfg(test)]
+mod tests;
 mod zfs;
 
 pub(super) fn profile(vault: &Vault) -> Result<Profile> {
@@ -624,13 +629,14 @@ pub(super) fn profile(vault: &Vault) -> Result<Profile> {
     if machine.trim().len() != 32 || !machine.trim().bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::msg("A stable custody host identity is required"));
     }
-    let device = match superblock[0] {
+    let (device, zfs_identity) = match superblock[0] {
         "btrfs" | "ext4" | "xfs" if superblock[1].starts_with("/dev/") => {
-            local_block_stack(superblock[1], superblock[0])?
+            (local_block_stack(superblock[1], superblock[0])?, None)
         }
-        // Investigation only (#31). Never admit this stack in a normal authority.
-        #[cfg(feature = "custody-fault-injection")]
-        "zfs" if columns[3] == "/" => zfs::candidate(superblock[1], columns[4], &vault.root)?,
+        "zfs" if columns[3] == "/" => {
+            let stack = zfs::inspect(superblock[1], columns[4], &vault.root)?;
+            (stack.observations, Some(stack.identity))
+        }
         _ => {
             return Err(Error::msg(
                 "Unsupported custody mount: a local writable block filesystem with barriers is required",
@@ -643,6 +649,7 @@ pub(super) fn profile(vault: &Vault) -> Result<Profile> {
         host: digest(machine.trim().as_bytes()),
         mount: digest(format!("{} {right} {device}", columns[3..6].join(" ")).as_bytes()),
         filesystem: superblock[0].into(),
+        zfs_identity,
         limits: PreparationLimits::local()?,
     })
 }
@@ -732,13 +739,41 @@ fn local_block_stack(source: &str, filesystem: &str) -> Result<String> {
     Err(unsupported())
 }
 
+pub(super) const SYNCHRONIZED: &str = "synchronized-local";
+pub(super) const PROOF: &str = "process-crash-proof";
+
+// Evidence is an optional report about the installation, not permission to
+// acknowledge bytes. Only normal authorities can offer synchronized custody.
+#[derive(Clone, Copy)]
+pub(super) enum Admission {
+    Proof,
+    Supported {
+        operator_claim: Option<&'static str>,
+    },
+}
+
+impl Admission {
+    pub(super) fn durability(self) -> &'static str {
+        match self {
+            Self::Proof => PROOF,
+            Self::Supported { .. } => SYNCHRONIZED,
+        }
+    }
+
+    pub(super) fn operator_claim(self) -> Option<&'static str> {
+        match self {
+            Self::Proof => None,
+            Self::Supported { operator_claim } => operator_claim,
+        }
+    }
+}
+
 impl Profile {
-    #[cfg(feature = "custody-fault-injection")]
-    pub(super) fn recheck_lab(&self, vault: &Vault) -> Result<()> {
-        if self.filesystem == "zfs" && !profile(vault).is_ok_and(|live| live == *self) {
+    pub(super) fn recheck(&self, vault: &Vault) -> Result<()> {
+        if self.zfs_identity.is_some() && !profile(vault).is_ok_and(|live| live == *self) {
             return Err(failure(
                 FailureKind::Uncertain,
-                "ZFS proof profile changed; restart and reconcile",
+                "ZFS storage profile changed or unavailable; restart and reconcile",
             ));
         }
         Ok(())
@@ -747,23 +782,52 @@ impl Profile {
     pub(super) fn vault(&self) -> &str {
         &self.vault
     }
-    pub(super) fn writer_identity(&self) -> String {
-        // A copied lab journal must not resume against a replacement dataset,
-        // pool or disk, even on the original host. Keep existing journals stable.
-        #[cfg(feature = "custody-fault-injection")]
-        if self.filesystem == "zfs" {
-            return digest(format!("zfs-lab:{}:{}", self.host, self.mount).as_bytes());
+    pub(super) fn writer_identity(&self, admission: Admission) -> String {
+        match admission {
+            Admission::Proof if self.zfs_identity.is_some() => {
+                digest(format!("zfs-lab:{}:{}", self.host, self.mount).as_bytes())
+            }
+            Admission::Proof => self.host.clone(),
+            Admission::Supported { .. } => {
+                let storage = self.zfs_identity.as_ref().unwrap_or(&self.mount);
+                digest(format!("local:{}:{storage}", self.host).as_bytes())
+            }
         }
-        self.host.clone()
     }
 
-    pub(super) fn qualify(&self, path: Option<&Path>, proof: bool) -> Result<&'static str> {
-        if proof && path.is_none() && cfg!(feature = "custody-fault-injection") {
-            return Ok("process-crash-proof");
+    pub(super) fn owns_journal(&self, admission: Admission, host: &str, durability: &str) -> bool {
+        // A legacy attested journal stored only the machine identity. Require
+        // its original matching evidence once before binding it to storage.
+        if admission.operator_claim() == Some(durability) {
+            return host == self.host;
         }
-        let path = path
-            .filter(|path| path.is_absolute() && !proof)
-            .ok_or_else(|| Error::msg("Custody requires a deployment qualification; no durable acknowledgement is available"))?;
+        durability == admission.durability() && host == self.writer_identity(admission)
+    }
+
+    pub(super) fn admit(&self, path: Option<&Path>, proof: bool) -> Result<Admission> {
+        if proof {
+            if path.is_none() && cfg!(feature = "custody-fault-injection") {
+                return Ok(Admission::Proof);
+            }
+            return Err(Error::msg(
+                "Proof mode requires a custody fault build and no qualification",
+            ));
+        }
+        let operator_claim = path.map(|path| self.validate_claim(path)).transpose()?;
+        if cfg!(feature = "publication-fault-injection") {
+            return Err(Error::msg(
+                "Fault-injection builds cannot serve qualified or normal custody; use --proof for disposable tests",
+            ));
+        }
+        Ok(Admission::Supported { operator_claim })
+    }
+
+    fn validate_claim(&self, path: &Path) -> Result<&'static str> {
+        if !path.is_absolute() {
+            return Err(Error::msg(
+                "Custody qualification requires an absolute path",
+            ));
+        }
         let file = source(path)?;
         owned(&file, true)?;
         let qualification: Qualification = decode(&small(file)?)?;
@@ -779,11 +843,6 @@ impl Profile {
         {
             return Err(Error::msg(
                 "Custody qualification does not match this Vault, host and mount",
-            ));
-        }
-        if cfg!(feature = "publication-fault-injection") {
-            return Err(Error::msg(
-                "Fault-injection builds cannot serve qualified custody",
             ));
         }
         Ok(if qualification.power_loss.is_some() {

@@ -67,7 +67,7 @@ volume, since a supported native NVMe device is not guaranteed. It opts in
 with `STASHD_TEST_CUSTODY_LOOP=1`; only the fault build can open this loop
 profile and only `custody:serve --proof` can serve it. The authority suite
 checks that the same mount is refused without the opt-in and that the opt-in
-alone cannot waive qualification. It still runs the real filesystem operations,
+alone cannot enable normal custody. It still runs the real filesystem operations,
 Vault journal, RPC peer, and helper. It does not qualify the VM's storage.
 
 ## Not covered by these gates

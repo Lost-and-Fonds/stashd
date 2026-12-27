@@ -52,7 +52,7 @@ async fn vault_identity(config: Section<ArchiveConfig>, console: &mut Console) -
     Ok(())
 }
 
-/// Report the local custody profile for deployment qualification.
+/// Inspect local storage support without starting custody or probing the backend.
 #[command("custody:capabilities")]
 async fn custody_capabilities(config: Section<ArchiveConfig>, console: &mut Console) -> Result<()> {
     let root = config.root()?;
@@ -61,7 +61,7 @@ async fn custody_capabilities(config: Section<ArchiveConfig>, console: &mut Cons
     Ok(())
 }
 
-/// Run the Vault-local custody authority in the foreground.
+/// Start synchronized Vault-local custody. Operator evidence is optional.
 #[command("custody:serve")]
 async fn custody_serve(
     #[arg(long)] qualification: Option<PathBuf>,

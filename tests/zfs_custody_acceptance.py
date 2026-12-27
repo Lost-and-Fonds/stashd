@@ -40,12 +40,17 @@ def main():
     with tempfile.TemporaryDirectory(dir=scratch) as folder:
         root = Path(folder)
         vault = Vault(root / "sample", binary)
-        normal = run(str(args.binary.resolve(strict=True)), "custody:capabilities", env=vault.env, check=False)
-        assert normal.returncode and "Unsupported custody mount" in normal.stderr, normal
+        normal = args.binary.resolve(strict=True)
+        report = json.loads(run(str(normal), "custody:capabilities", env=vault.env).stdout)
+        assert report["storage_support"] == "experimental" and not report["proof_mode_available"]
+        assert report["backend_probe"] == "not-run" and report["operator_claim"] is None
         candidate = json.loads(vault.cli("custody:capabilities").stdout)
         assert candidate["profile"]["filesystem"] == "zfs"
         assert candidate["durability"] == "unqualified" and candidate["proof_mode_available"]
+        assert candidate["profile"] == report["profile"]
         ownership_and_order(vault)
+        refused = run(str(normal), "custody:serve", env=vault.env, check=False)
+        assert refused.returncode and "durability profile differs" in refused.stderr, refused
         for fault, accepted in [("journal-file-sync", False), ("journal-directory-sync", True)]:
             decision_fault(Vault(root / fault, binary), fault, accepted)
         for fault in ("missing-payload", "damaged-payload", "missing-decision", "missing-scope", "contradictory-receipt"):

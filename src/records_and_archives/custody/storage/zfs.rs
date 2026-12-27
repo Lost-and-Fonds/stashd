@@ -1,4 +1,5 @@
-//! Disposable OpenZFS experiment only. Not deployment qualification.
+//! Experimental Linux OpenZFS support: one local AHCI disk, native dataset,
+//! synchronous writes, flushes and replay. No pool administration.
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -9,7 +10,7 @@ use laravel::{Error, Result};
 use serde_json::Value;
 
 fn unsupported() -> Error {
-    Error::msg("Unsupported custody mount: incomplete or unsafe local ZFS proof profile")
+    Error::msg("Unsupported custody mount: incomplete or unsafe local ZFS profile")
 }
 
 fn zfs_output(program: &str, args: &[&str]) -> Result<String> {
@@ -33,7 +34,7 @@ fn guid(value: &str) -> Result<u64> {
         .ok_or_else(unsupported)
 }
 
-fn properties(program: &str, name: &str, expected: &[(&str, &str)]) -> Result<u64> {
+fn properties(program: &str, target: &[&str], expected: &[(&str, &str)]) -> Result<u64> {
     let mut required: BTreeMap<_, _> = expected.iter().copied().collect();
     let fields = required
         .keys()
@@ -41,7 +42,9 @@ fn properties(program: &str, name: &str, expected: &[(&str, &str)]) -> Result<u6
         .chain(["guid"])
         .collect::<Vec<_>>()
         .join(",");
-    let output = zfs_output(program, &["get", "-Hpo", "property,value", &fields, name])?;
+    let mut args = vec!["get", "-Hpo", "property,value", &fields];
+    args.extend_from_slice(target);
+    let output = zfs_output(program, &args)?;
     let mut id = None;
     for line in output.lines() {
         let (key, value) = line.split_once('\t').ok_or_else(unsupported)?;
@@ -124,7 +127,7 @@ fn read(path: &Path, name: &str) -> Result<String> {
     Ok(text.trim().to_owned())
 }
 
-fn sata(path: &str) -> Result<String> {
+fn sata(path: &str) -> Result<(String, String)> {
     let node = Path::new(path).canonicalize()?;
     let dev = node.metadata()?;
     if !node.starts_with("/dev") || !dev.file_type().is_block_device() {
@@ -165,20 +168,26 @@ fn sata(path: &str) -> Result<String> {
     {
         return Err(unsupported());
     }
-    Ok(serde_json::to_string(&(
+    let observed = serde_json::to_string(&(
         port,
         read(controller, "vendor")?,
         read(controller, "device")?,
-        wwid,
+        &wwid,
         read(disk, "device/model")?,
         read(disk, "device/rev")?,
         read(disk, "queue/fua")?,
         read(&part, "start")?,
         read(&part, "size")?,
-    ))?)
+    ))?;
+    Ok((wwid, observed))
 }
 
-pub(super) fn candidate(dataset: &str, mount: &str, vault: &File) -> Result<String> {
+pub(super) struct Stack {
+    pub(super) identity: String,
+    pub(super) observations: String,
+}
+
+pub(super) fn inspect(dataset: &str, mount: &str, vault: &File) -> Result<Stack> {
     let (pool, _) = dataset.split_once('/').ok_or_else(unsupported)?;
     if !pool.starts_with(|c: char| c.is_ascii_alphabetic())
         || !dataset.split('/').all(|s| {
@@ -202,7 +211,7 @@ pub(super) fn candidate(dataset: &str, mount: &str, vault: &File) -> Result<Stri
     }
     let pool_id = properties(
         "/usr/sbin/zpool",
-        pool,
+        &[pool],
         &[
             ("health", "ONLINE"),
             ("readonly", "off"),
@@ -213,7 +222,7 @@ pub(super) fn candidate(dataset: &str, mount: &str, vault: &File) -> Result<Stri
     )?;
     let dataset_id = properties(
         "/usr/sbin/zfs",
-        dataset,
+        &[dataset],
         &[
             ("type", "filesystem"),
             ("mounted", "yes"),
@@ -241,16 +250,37 @@ pub(super) fn candidate(dataset: &str, mount: &str, vault: &File) -> Result<Stri
     )?;
     let status = serde_json::from_str(&zfs_output("/usr/sbin/zpool", &["status", "-j", pool])?)?;
     let (vdev, path) = topology(&status, pool, pool_id)?;
-    Ok(serde_json::to_string(&(
-        "zfs-lab-v1",
-        dataset,
-        pool_id,
-        dataset_id,
-        vdev,
-        sata(path)?,
+    // Pool ashift is a default; verify the actual leaf selected by GUID.
+    if properties(
+        "/usr/sbin/zpool",
+        &[pool, &vdev.to_string()],
+        &[
+            ("ashift", "12"),
+            ("path", path),
+            // Linux queue/rotational is checked on the resolved disk above.
+            // Upstream OpenZFS lacks the TrueNAS-only rotational property.
+            ("removing", "off"),
+            ("allocating", "on"),
+            ("numchildren", "0"),
+        ],
+    )? != vdev
+    {
+        return Err(unsupported());
+    }
+    let (wwid, device) = sata(path)?;
+    let identity = super::digest(&serde_json::to_vec(&(
+        "zfs-v1", pool_id, dataset_id, vdev, wwid,
+    ))?);
+    let observations = serde_json::to_string(&(
+        &identity,
+        device,
         version,
         read(Path::new("/proc/sys/kernel"), "osrelease")?,
-    ))?)
+    ))?;
+    Ok(Stack {
+        identity,
+        observations,
+    })
 }
 
 #[cfg(test)]

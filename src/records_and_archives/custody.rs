@@ -448,7 +448,7 @@ struct Service {
     storage: Storage,
     vault: Vault,
     journal: Mutex<Journal>,
-    capability: &'static str,
+    admission: storage::Admission,
     recovery: journal::Recovery,
 }
 
@@ -459,10 +459,9 @@ impl Service {
             .map_err(|_| Error::msg("Custody authority stopped after an internal failure"))
     }
 
-    #[cfg(feature = "custody-fault-injection")]
     fn checked_request(&self, command: Request) -> Result<Value> {
         let check = || {
-            if let Err(error) = self.storage.profile.recheck_lab(&self.vault) {
+            if let Err(error) = self.storage.profile.recheck(&self.vault) {
                 // Do not resume writes just because an unsafe setting was restored.
                 self.journal()?.uncertain = true;
                 return Err(error);
@@ -524,6 +523,7 @@ impl Service {
         if matches!(request, Request::Status) {
             return Ok(json!({
                 "profile":self.storage.profile, "incarnation":journal.incarnation,
+                "operator_claim":self.admission.operator_claim(),
                 "quarantined_scopes":journal.quarantined.len(), "uncertain":journal.uncertain,
                 "maximum_payload_bytes":MAXIMUM_BYTES, "preparation_limits":self.storage.limits,
                 "recovery":self.recovery, "backend_probe":"passed"
@@ -1280,6 +1280,7 @@ pub(crate) fn capabilities(root: &Path) -> Result<Value> {
     let vault = Vault::open(root)?;
     Ok(
         json!({"profile":storage::profile(&vault)?, "durability":"unqualified", "backend_probe":"not-run",
+              "storage_support":"experimental", "operator_claim":null,
               "proof_mode_available":cfg!(feature = "custody-fault-injection")}),
     )
 }
@@ -1334,14 +1335,19 @@ impl Client {
 
     fn check_deployment(&self) -> Result<()> {
         let reply = send(&self.storage, false, r#"{"op":"status"}"#)?;
-        match reply.get("durability").and_then(Value::as_str) {
-            Some("attested-abrupt-host-restart" | "attested-power-loss") => Ok(()),
-            Some("process-crash-proof") if cfg!(feature = "custody-fault-injection") => Ok(()),
-            _ => Err(failure(
-                FailureKind::Unavailable,
-                "Acquisition requires a qualified custody authority",
-            )),
+        let label = reply.get("durability").and_then(Value::as_str);
+        let supported = label == Some(storage::SYNCHRONIZED)
+            || cfg!(feature = "custody-fault-injection") && label == Some(storage::PROOF);
+        if supported
+            && reply["ok"]["backend_probe"] == "passed"
+            && reply["ok"]["uncertain"] == false
+        {
+            return Ok(());
         }
+        Err(failure(
+            FailureKind::Unavailable,
+            "Acquisition requires a healthy, synchronized custody authority",
+        ))
     }
 
     pub(crate) fn open(root: &Path, expected_vault: Option<&str>) -> Result<Self> {
@@ -1473,7 +1479,7 @@ pub(crate) async fn serve(
     let (service, control, data) = task::spawn_blocking(move || {
         let vault = Vault::open(&root)?;
         let profile = storage::profile(&vault)?;
-        let capability = profile.qualify(qualification.as_deref(), proof)?;
+        let admission = profile.admit(qualification.as_deref(), proof)?;
         let (storage, leader) = Storage::start(&vault)?;
         if storage.profile != profile {
             return Err(Error::msg("Custody mount changed during startup"));
@@ -1481,7 +1487,8 @@ pub(crate) async fn serve(
         storage::sync_vault(&vault, &root)?;
         storage.probe()?;
         let start = Instant::now();
-        let journal = Journal::recover(&storage, &vault, capability)?;
+        let journal = Journal::recover(&storage, &vault, admission)?;
+        storage.profile.recheck(&vault)?;
         let recovery = journal.recovery(start.elapsed());
         let control = bind_socket(&storage.socket(false))?;
         let data = bind_socket(&storage.socket(true))?;
@@ -1490,7 +1497,7 @@ pub(crate) async fn serve(
             storage,
             vault,
             journal: Mutex::new(journal),
-            capability,
+            admission,
             recovery,
         };
         Ok::<_, Error>((Arc::new(service), control, data))
@@ -1502,7 +1509,10 @@ pub(crate) async fn serve(
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut requests = JoinSet::new();
     let mut payloads = JoinSet::new();
-    println!("{}", json!({"ready":true, "durability":service.capability}));
+    println!(
+        "{}",
+        json!({"ready":true, "durability":service.admission.durability()})
+    );
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
@@ -1599,20 +1609,17 @@ fn serve_one(service: &Service, mut stream: UnixStream, data: bool) -> Result<()
                     "Wrong custody socket for request",
                 ));
             }
-            #[cfg(feature = "custody-fault-injection")]
-            return service.checked_request(command);
-            #[cfg(not(feature = "custody-fault-injection"))]
-            service.request(command)
+            service.checked_request(command)
         });
     let reply = match result {
-        Ok(value) => json!({"durability":service.capability,"ok":value}),
+        Ok(value) => json!({"durability":service.admission.durability(),"ok":value}),
         Err(error) => {
             let detail = error.to_string();
             let fault = error.downcast_ref::<Failure>().cloned().unwrap_or(Failure {
                 kind: FailureKind::Unavailable,
                 detail: detail.clone(),
             });
-            json!({"durability":service.capability,"error":detail,"failure":fault})
+            json!({"durability":service.admission.durability(),"error":detail,"failure":fault})
         }
     };
     let encoded = serde_json::to_string(&reply)?;

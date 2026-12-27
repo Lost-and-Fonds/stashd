@@ -89,6 +89,8 @@ def proof_authority(binary, env, *, pause=None, fail=None, starting=False):
 
 
 class Vault:
+    durability = PROOF
+
     def __init__(self, folder, binary, url=None):
         self.root = folder
         self.root.mkdir(mode=0o700)
@@ -113,7 +115,7 @@ class Vault:
     def submit(self, op, *, error=None, kind=None, **params):
         result = self.cli("custody:request", encoded({"op": op, **params}))
         reply = json.loads(result.stdout)
-        assert reply["durability"] == PROOF, reply
+        assert reply["durability"] == self.durability, reply
         if error:
             assert error in reply["error"] and "ok" not in reply, reply
             if kind:
@@ -575,9 +577,11 @@ def main():
             error = unsupported.cli("custody:serve", "--proof", check=False)
             assert error.returncode != 0 and "Unsupported custody mount" in error.stderr
             assert not unsupported.journal.exists()
-        print("Unqualified, mismatched, proof-disabled and volatile storage startup: refused")
+        print("Implicit fault mode, mismatched claims, proof-disabled and volatile storage startup: refused")
 
         ownership_and_order(vault)
+        error = run(str(args.binary.resolve()), "custody:serve", env=vault.env, check=False)
+        assert error.returncode != 0 and "durability profile differs" in error.stderr
         qualification.write_text(encoded({"profile": reporter["profile"], **evidence}))
         error = run(str(args.binary.resolve()), "custody:serve", "--qualification", str(qualification),
                     env=vault.env, check=False)
