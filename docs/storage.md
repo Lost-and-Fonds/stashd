@@ -26,7 +26,7 @@ atomic Broadcast, or hostile-writer safety.
 | tmpfs | Probe passed on the same kernel. Suitable for disposable input/output tests, not the authoritative durable Vault. |
 | ext4 and XFS | Linux documents `O_TMPFILE`, `RENAME_NOREPLACE` and local `flock` for current implementations. Plausible supported capabilities; complete Stashd acceptance on dedicated ext4/XFS volumes has not run here. |
 | ext4 loop volume in hosted CI | The [acquisition gates](acquisition-ci.md) use a disposable 8 GiB ext4 loop volume with an explicit fault-build opt-in. This is process/fault proof, not qualification of a dedicated ext4 device or permission for normal custody on loop storage. |
-| OpenZFS | Linux support is version-sensitive (for example [OpenZFS #14301](https://github.com/openzfs/zfs/issues/14301)). No ZFS volume was available for an acceptance run. A Vault does not require linkable `O_TMPFILE`; a Broadcast destination does. Test each role on the intended dataset, with no nested dataset between staging and the canonical Object. |
+| OpenZFS | [Single-device custody experiment](#local-openzfs-first-deployment-gate) only; normal custody still refuses ZFS. Linux capabilities are version-sensitive ([OpenZFS #14301](https://github.com/openzfs/zfs/issues/14301)). A Vault does not require linkable `O_TMPFILE`; a Broadcast destination does. Test each role separately. |
 | Containers and OverlayFS | Syscall probe passed in one rootless Podman OverlayFS writable layer. Bind mounts follow the volume's actual filesystem. An overlay upper layer can disappear with the container; use persistent volumes for deployed Vaults and retained Broadcast destinations. Different upper/lower pairs, FUSE overlay, seccomp and procfs policies are unqualified. |
 | NFS, SMB/CIFS and other network mounts | Unsupported for Vault or Broadcast writes. Shared `flock`/rename visibility, lease loss and unfenced remote writers need independent guarantees; successful local syscalls alone do not qualify a remote filesystem. `O_TMPFILE`/linkability may also be absent. Input reads have no remote snapshot or failover guarantee. |
 
@@ -50,6 +50,65 @@ new supported deployment. See Linux
 [`openat2(2)`](https://man7.org/linux/man-pages/man2/openat2.2.html),
 [`rename(2)`](https://man7.org/linux/man-pages/man2/rename.2.html) and
 [`flock(2)`](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+## Local OpenZFS first-deployment gate
+
+[Core #31](https://github.com/Lost-and-Fonds/stashd/issues/31) is a requirement
+for the first archive deployment. **Not qualified.** The normal build retains
+its local block filesystem and PCIe NVMe checks. Only `custody-fault-injection`
+can examine the experimental ZFS stack and run `--proof`; that build cannot
+serve qualified custody. Never move a proof Vault into production.
+
+The candidate is a dedicated, native, writable Linux OpenZFS 2.4 filesystem,
+not a shared media directory. The experiment requires a single healthy normal
+disk leaf, direct PCI AHCI/ATA rotational storage, partition 1, 512/4096-byte
+sectors, write-back cache, `ashift=12`, no additional device classes, no
+multi-host mode and `failmode=continue`. Bind the writer to the host and mount,
+including pool/dataset/vdev GUIDs, kernel/module, controller path, disk WWID,
+model, firmware, partition extent and cache observations. Require case-sensitive
+POSIX semantics, checksumming, ZIL replay and cache flushes enabled. The
+experiment deliberately requires `sync=always` and `logbias=latency` on **only
+the disposable dataset**. `sync=standard` normally honours explicit syncs;
+excluding it is a test policy, not a finding of data loss. `sync=disabled`
+can defeat the application barriers. See [OpenZFS properties](https://openzfs.github.io/openzfs-docs/man/master/7/zfsprops.7.html).
+
+Run as a non-root account on a fresh, private 0700 scratch directory in an
+isolated test system. A trusted `/usr/bin/timeout`, `/usr/sbin/zfs` and
+`/usr/sbin/zpool`, visible `/sys`, `/proc`, device metadata and permission for
+read-only queries are required. Do not grant pool administration or expose
+management devices to plugins. Build into separate destinations:
+
+```sh
+cargo build --locked --no-default-features --bin stashd-core --target-dir target/normal
+cargo build --locked --features custody-fault-injection --bin stashd-core --target-dir target/proof
+python3 -B tests/zfs_custody_acceptance.py --disposable-directory "$SCRATCH" \
+  --binary target/normal/debug/stashd-core --fault-binary target/proof/debug/stashd-core
+```
+
+The test checks normal refusal, ordering, process and simulated sync failures,
+quarantine and first-Asset publication. Separately, an unprivileged Linux
+6.18.71 / OpenZFS 2.4.5 guest on a virtual SATA disk passed the syscall probe.
+An outside observer stopped that **VM**, reimported the pool on a new boot and
+checked the recovered receipt, decision chain, exact bytes, continuation and
+old-grant fencing. A staged decision was absent; an installed decision (without
+a reply), a pre-reply decision and an acknowledged decision survived. Before
+the directory barrier either complete prefix can be legal; this observation
+is not a promise. Separate first-Asset cuts at staged content, version rename,
+root sidecar rename, object rename and observed success showed no exposed
+partial v1; the exported bytes matched after recovery or retry. These checks
+do not establish multi-object transaction recovery or physical durability.
+
+The probe samples administrative state around requests and latches uncertainty
+on observed drift. It cannot fence concurrent administrators, detect a property
+changed and restored between samples, prove the active vdev from a path alone,
+exclude external TrueNAS shares from dataset properties alone, or prove that a
+controller honours flushes. It is not a production monitoring design. Before
+admission verify the actual appliance namespace, immutable tooling, mount and
+effective ACLs, live device mapping and error propagation, exclusive ownership,
+no nested mounts/shares/rollback, maintenance fencing and restoration. Require
+independently witnessed process, storage failure, abrupt restart and physical
+power-cut evidence for that target. Neither guest termination nor another
+host's qualification transfers. A single disk offers no redundancy.
 
 ## Plugin deployment capacity
 

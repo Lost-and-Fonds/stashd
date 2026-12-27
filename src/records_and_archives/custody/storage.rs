@@ -588,6 +588,9 @@ fn preparation_lock_result(result: Result<File>) -> Result<File> {
     })
 }
 
+#[cfg(feature = "custody-fault-injection")]
+mod zfs;
+
 pub(super) fn profile(vault: &Vault) -> Result<Profile> {
     owned(&vault.root, false)?;
     let mount = fs::statx(&vault.root, "", AtFlags::EMPTY_PATH, fs::StatxFlags::MNT_ID)?;
@@ -607,8 +610,6 @@ pub(super) fn profile(vault: &Vault) -> Result<Profile> {
     let superblock: Vec<_> = right.split_ascii_whitespace().collect();
     if columns.len() < 6
         || superblock.len() != 3
-        || !matches!(superblock[0], "btrfs" | "ext4" | "xfs")
-        || !superblock[1].starts_with("/dev/")
         || !columns[5].split(',').any(|value| value == "rw")
         || columns[5]
             .split(',')
@@ -623,7 +624,19 @@ pub(super) fn profile(vault: &Vault) -> Result<Profile> {
     if machine.trim().len() != 32 || !machine.trim().bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::msg("A stable custody host identity is required"));
     }
-    let device = local_block_stack(superblock[1], superblock[0])?;
+    let device = match superblock[0] {
+        "btrfs" | "ext4" | "xfs" if superblock[1].starts_with("/dev/") => {
+            local_block_stack(superblock[1], superblock[0])?
+        }
+        // Investigation only (#31). Never admit this stack in a normal authority.
+        #[cfg(feature = "custody-fault-injection")]
+        "zfs" if columns[3] == "/" => zfs::candidate(superblock[1], columns[4], &vault.root)?,
+        _ => {
+            return Err(Error::msg(
+                "Unsupported custody mount: a local writable block filesystem with barriers is required",
+            ));
+        }
+    };
     Ok(Profile {
         format: 3,
         vault: vault.identity().urn().into(),
@@ -720,11 +733,28 @@ fn local_block_stack(source: &str, filesystem: &str) -> Result<String> {
 }
 
 impl Profile {
+    #[cfg(feature = "custody-fault-injection")]
+    pub(super) fn recheck_lab(&self, vault: &Vault) -> Result<()> {
+        if self.filesystem == "zfs" && !profile(vault).is_ok_and(|live| live == *self) {
+            return Err(failure(
+                FailureKind::Uncertain,
+                "ZFS proof profile changed; restart and reconcile",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn vault(&self) -> &str {
         &self.vault
     }
-    pub(super) fn host(&self) -> &str {
-        &self.host
+    pub(super) fn writer_identity(&self) -> String {
+        // A copied lab journal must not resume against a replacement dataset,
+        // pool or disk, even on the original host. Keep existing journals stable.
+        #[cfg(feature = "custody-fault-injection")]
+        if self.filesystem == "zfs" {
+            return digest(format!("zfs-lab:{}:{}", self.host, self.mount).as_bytes());
+        }
+        self.host.clone()
     }
 
     pub(super) fn qualify(&self, path: Option<&Path>, proof: bool) -> Result<&'static str> {

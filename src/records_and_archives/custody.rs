@@ -459,6 +459,22 @@ impl Service {
             .map_err(|_| Error::msg("Custody authority stopped after an internal failure"))
     }
 
+    #[cfg(feature = "custody-fault-injection")]
+    fn checked_request(&self, command: Request) -> Result<Value> {
+        let check = || {
+            if let Err(error) = self.storage.profile.recheck_lab(&self.vault) {
+                // Do not resume writes just because an unsafe setting was restored.
+                self.journal()?.uncertain = true;
+                return Err(error);
+            }
+            Ok(())
+        };
+        check()?;
+        let outcome = self.request(command);
+        check()?;
+        outcome
+    }
+
     fn request(&self, request: Request) -> Result<Value> {
         if matches!(request, Request::Collect) {
             let _no_preparers = self.storage.preparation_lock(true)?;
@@ -1583,6 +1599,9 @@ fn serve_one(service: &Service, mut stream: UnixStream, data: bool) -> Result<()
                     "Wrong custody socket for request",
                 ));
             }
+            #[cfg(feature = "custody-fault-injection")]
+            return service.checked_request(command);
+            #[cfg(not(feature = "custody-fault-injection"))]
             service.request(command)
         });
     let reply = match result {

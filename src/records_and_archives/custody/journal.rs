@@ -981,7 +981,7 @@ impl Journal {
             let (previous, _): (Incarnation, _) = read_record(&storage.root, "incarnation.json")?;
             if previous.format != FORMAT
                 || previous.vault != storage.profile.vault()
-                || previous.host != storage.profile.host()
+                || previous.host != storage.profile.writer_identity()
                 || previous.durability != capability
             {
                 return Err(Error::msg(
@@ -1036,7 +1036,7 @@ impl Journal {
             &Incarnation {
                 format: FORMAT,
                 vault: storage.profile.vault().into(),
-                host: storage.profile.host().into(),
+                host: storage.profile.writer_identity(),
                 durability: capability.into(),
                 id: journal.incarnation,
             },
