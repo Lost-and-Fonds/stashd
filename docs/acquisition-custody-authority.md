@@ -134,11 +134,14 @@ before running replay or serving any request. The probe proves these
 capabilities at runtime, not crash durability.
 
 For a qualified deployment, pass `custody:serve --qualification /absolute/path`
-with private service-account-owned JSON containing the exact version-2
+with private service-account-owned JSON containing the exact **format 3**
 `profile` from `custody:capabilities` and nonempty operator evidence
 references for `process_crash`, `simulated_storage_failure` and
 `abrupt_host_restart`. There is a separate optional `power_loss` reference.
-The profile binds Vault, host, mount/options and block device identity.
+The profile binds Vault, host, mount/options, block device identity and
+[custody limits](acquisition-cutover.md#deployment-limits-and-qualification).
+Capture it under the intended service identity, mount namespace and limits.
+Do not edit the format number in an older manifest or reuse a proof Vault.
 Evidence references are an operator attestation; Core cannot verify the
 physical experiment from a string. A normal binary labels this mode
 `attested-abrupt-host-restart` or `attested-power-loss` as applicable.
