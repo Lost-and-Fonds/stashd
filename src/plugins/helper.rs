@@ -21,6 +21,8 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
+mod broker;
+use super::http::SharedHttp;
 use super::progressive::Session;
 use super::rpc::{TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace};
 use super::staging::{Staging, Stream, TransferredWriter};
@@ -41,6 +43,7 @@ struct HelperConfig {
 pub(super) struct Helpers {
     root: PathBuf,
     placement: Option<File>,
+    http: Option<SharedHttp>,
     live: HashMap<String, Helper>,
 }
 
@@ -77,9 +80,10 @@ enum Terminal {
 }
 
 impl Helpers {
-    pub(super) fn new(root: PathBuf, placement: Option<File>) -> Self {
+    pub(super) fn new(root: PathBuf, http: Option<SharedHttp>, placement: Option<File>) -> Self {
         Self {
             root,
+            http,
             placement,
             live: HashMap::new(),
         }
@@ -237,12 +241,22 @@ impl Helpers {
         let (status, report) = UnixStream::pair()?;
         status.set_nonblocking(true)?;
         let mut status = tokio::net::UnixStream::from_std(status)?;
+        let (broker, endpoint) = if let (Some(http), Some(disk)) =
+            (&self.http, &session.staging.disk)
+            && http.lock().await.permits_helper(name)
+        {
+            let (service, endpoint) = broker::Broker::pair(http.clone(), disk.clone())?;
+            (Some(service), Some(endpoint))
+        } else {
+            (None, None)
+        };
         let (mut child, info, ready) = match sandbox(
             &self.root,
             &executable,
             &params.args,
             self.placement.as_ref(),
             Some(report.as_fd()),
+            endpoint.as_ref().map(AsFd::as_fd),
         ) {
             Ok(launched) => launched,
             Err(_) => {
@@ -252,6 +266,7 @@ impl Helpers {
             }
         };
         drop(report);
+        drop(endpoint);
         let launcher = child.id().ok_or(TeardownFailed)?;
         let namespace =
             match tokio::time::timeout(DRAIN_TIMEOUT, namespace_pidfd(info, launcher)).await {
@@ -277,7 +292,13 @@ impl Helpers {
         let digest = Uuid::new_v4().simple().to_string();
         let capture = output.clone();
         let process = task::spawn(run(
-            child, namespace, status, capture, signal, input, writer,
+            child,
+            namespace,
+            status,
+            capture,
+            signal,
+            (input, writer),
+            broker,
         ));
         self.live.insert(
             digest.clone(),
@@ -398,8 +419,8 @@ async fn run(
     mut status: tokio::net::UnixStream,
     output: Arc<Output>,
     mut cancel: watch::Receiver<bool>,
-    input: Option<Stream>,
-    writer: Option<TransferredWriter>,
+    (input, writer): (Option<Stream>, Option<TransferredWriter>),
+    broker: Option<broker::Broker>,
 ) -> Result<()> {
     let stdin = child.stdin.take().expect("helper stdin");
     let stdout = child.stdout.take().expect("helper stdout");
@@ -449,6 +470,7 @@ async fn run(
         _ = cancel.wait_for(|cancelled| *cancelled) => Err(Terminal::Cancelled),
         _ = failure_signal.wait_for(|failed| *failed) => Err(Terminal::Failed("Helper stream failed")),
         _ = tokio::time::sleep(deadline) => Err(Terminal::TimedOut),
+        _ = broker::serve(broker) => Err(Terminal::Failed("Helper HTTP channel failed")),
     };
     {
         let mut state = output.state.lock().expect("helper output state");

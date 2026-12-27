@@ -206,6 +206,27 @@ URL does not grant its own origin, redirect following or DNS lookup. A new
 origin or address requires an explicit operator grant; do not grant wildcard
 names. No change to helper or guest network isolation is involved.
 
+For progressive Acquisition only, `"helper_http": ["tool"]` additionally
+opts an already approved `STASHD_PLUGIN_HELPERS` executable into anonymous
+HTTPS mediation for this exact package revision/component. Approval covers
+**all arguments** the package supplies to that tool (including interpreter
+scripts); review the package and host runtime first. No credentials, raw
+network socket or DNS access. A private connected `STASHD_HTTP_FD` carries
+at most 128 sequential GET/POST requests per helper. Core rechecks the grant,
+charges the same invocation transfer budget, observes the actual origin's
+cooldown and spools under custody capacity. On secondary origins only, a
+helper GET may also supply one numeric `Range: bytes=start-end` (end optional).
+No other secondary headers. Helper responses exclude Set-Cookie. The helper
+and guest remain in separate offline namespaces. Removing the grant denies
+subsequent dispatches; cancel work to stop an in-flight transfer.
+
+This is a Core runtime adapter, not a new plugin RPC method. Frames start
+with a big-endian u32 JSON byte count. Request JSON (≤64 KiB) contains
+`method`, `url`, `headers` (≤64 string pairs), and `length` followed by
+that many raw body bytes (POST only, ≤1 MiB). Reply JSON contains `status`,
+`headers` and `length` followed by exactly that many bytes, or just `error`
+(`denied`, `rate-limited`, `unavailable`). Malformed frames fail the channel.
+
 Omit `credential` for anonymous access. For a bearer credential, the
 component must declare the named slot in its manifest. Store the current
 token in `<revision>/<component>/<slot>.token`, mode `0600`, and replace it

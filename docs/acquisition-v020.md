@@ -83,6 +83,15 @@ spooling at 16 MiB per stream, using reservation storage for transferred
 stdout. The progressive invocation wall limit is 30 minutes, the helper wall
 limit is 15 minutes, and the existing per-process CPU limit is 60 seconds.
 
+An approved helper remains offline by default. For anonymous progressive
+acquisition, an operator can additionally opt a named helper into the
+[private HTTP broker](storage.md#plugin-http-grants) on the exact installed
+revision/component. The helper can then use Core's existing mediated HTTPS
+transport without a routable network namespace. This does not grant helper
+credentials, a discovery helper or an additional plugin RPC capability.
+The broker runs inside the helper lifecycle: teardown drops pending requests
+and response allocations, including when a helper has stopped reading.
+
 ### Staging invariants
 
 - **Enforced by Rust:** Each staging registry accepts a single generated

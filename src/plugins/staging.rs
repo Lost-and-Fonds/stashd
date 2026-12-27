@@ -30,7 +30,7 @@ use tokio::sync::{Mutex, OwnedMappedMutexGuard, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::discovery::{decode, deficiencies, validate_metadata};
-use super::http::{self, Http};
+use super::http::{self, SharedHttp};
 use super::rpc::record;
 use crate::records_and_archives::custody::{Client, Grant, ScopeId, StagingAllocation};
 
@@ -46,7 +46,7 @@ pub(crate) struct Staging {
     finished: HashMap<String, Artifact>,
     written: Arc<Mutex<u64>>,
     allocation: Option<Arc<StagingAllocation>>,
-    disk: Option<Disk>,
+    pub(super) disk: Option<Disk>,
 }
 
 #[derive(Clone)]
@@ -283,7 +283,7 @@ impl Staging {
         method: Method,
         payload: Payload<'_>,
         bytes_limit: usize,
-        http: Option<&mut Http>,
+        http: Option<&SharedHttp>,
     ) -> Result<Response> {
         let result = match method {
             Method::HttpHostOpenHttpClient => {
@@ -402,7 +402,7 @@ impl Staging {
     async fn http_request(
         &mut self,
         mut params: HttpClientRequestParams,
-        http: Option<&mut Http>,
+        http: Option<&SharedHttp>,
     ) -> Result<HttpClientRequestReply> {
         self.http_clients.get_mut(&params.receiver.0)?;
         let body = params.request.body.take();
@@ -416,6 +416,7 @@ impl Staging {
                 "Invocation resource limit exceeded".into(),
             )));
         }
+        let mut http = http.lock().await;
         let failed = |message: &str| Outcome::Error(HttpError::BodyFailed(message.into()));
         let body = match body {
             Some(stream) => {

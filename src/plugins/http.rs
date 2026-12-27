@@ -46,10 +46,19 @@ struct Policy {
     maximum_transfer_bytes: Option<u64>,
     #[serde(default)]
     downloads: std::collections::BTreeMap<String, IpAddr>,
+    #[serde(default)]
+    helper_http: std::collections::BTreeSet<String>,
 }
 
 impl Policy {
     fn validate_downloads(&self, progressive: bool) -> Result<()> {
+        if !self.helper_http.is_empty()
+            && (!progressive || self.credential.is_some() || !self.origin.0.starts_with("https://"))
+        {
+            return Err(Error::msg(
+                "Helper HTTP requires anonymous progressive HTTPS",
+            ));
+        }
         if self.downloads.is_empty() {
             return Ok(());
         }
@@ -81,14 +90,14 @@ impl Policy {
         acquisition: bool,
         body: bool,
     ) -> Result<IpAddr, HttpError> {
-        // Additional origins are not general API endpoints. Never route a
-        // capability, body or caller headers to another origin.
+        // Additional origins are not general API endpoints. The sole helper
+        // exception is a validated numeric byte range; no credential forwarding.
         if !acquisition
             || url.scheme() != "https"
             || request.method != Method::GET
             || request.credential.is_some()
             || body
-            || !request.headers.is_empty()
+            || !(request.headers.is_empty() || request.single_helper_range())
         {
             return Err(HttpError::Denied);
         }
@@ -123,6 +132,8 @@ struct Binding {
     id: String,
 }
 
+pub(super) type SharedHttp = Arc<tokio::sync::Mutex<Http>>;
+
 pub(super) struct Http {
     directory: PathBuf,
     policy: Policy,
@@ -139,9 +150,34 @@ pub(super) struct Request {
     headers: HeaderMap,
     credential: Option<String>,
     forbidden: bool,
+    helper: bool,
 }
 
 impl Request {
+    pub(super) fn from_helper(request: HttpRequest) -> Result<Self> {
+        let mut parsed = Self::parse(request)?;
+        parsed.helper = true;
+        Ok(parsed)
+    }
+
+    fn single_helper_range(&self) -> bool {
+        self.helper
+            && self.headers.len() == 1
+            && self
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.split_once('-'))
+                .is_some_and(|(a, b)| {
+                    a.parse::<u64>().is_ok_and(|start| {
+                        a == start.to_string()
+                            && (b.is_empty()
+                                || b.parse::<u64>()
+                                    .is_ok_and(|end| end >= start && b == end.to_string()))
+                    })
+                })
+    }
     pub fn parse(request: HttpRequest) -> Result<Self> {
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| Error::msg("Invalid HTTP method token"))?;
@@ -172,6 +208,7 @@ impl Request {
             headers,
             credential: request.credential.map(|reference| reference.id),
             forbidden,
+            helper: false,
         })
     }
 }
@@ -281,6 +318,10 @@ impl HttpConfig {
 }
 
 impl Http {
+    pub(super) fn permits_helper(&self, name: &str) -> bool {
+        self.policy.helper_http.contains(name)
+    }
+
     pub fn credentials(&self) -> Vec<CredentialBinding> {
         self.policy
             .credential
@@ -617,6 +658,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn helper_http_is_anonymous_progressive_only() {
+        let mut policy: Policy = serde_json::from_str(
+            r#"{
+            "origin":"https://example.org", "address":"192.0.2.1", "helper_http":["tool"]
+        }"#,
+        )
+        .unwrap();
+        assert!(policy.validate_downloads(true).is_ok());
+        assert!(policy.validate_downloads(false).is_err());
+        policy.credential = Some(Binding {
+            slot: "session".into(),
+            id: "token".into(),
+        });
+        assert!(policy.validate_downloads(true).is_err());
+        policy.credential = None;
+        policy.origin = Origin("http://example.org".into());
+        assert!(policy.validate_downloads(true).is_err());
+    }
+
+    #[test]
     fn secondary_grants_are_exact_anonymous_acquisition_gets() {
         let mut policy: Policy = serde_json::from_str(
             r#"{
@@ -634,6 +695,7 @@ mod tests {
             headers: HeaderMap::new(),
             credential: None,
             forbidden: false,
+            helper: false,
         };
         let route = |u: &Url, req: &Request, acquiring, body| {
             policy.download_address(u, req, acquiring, body)
@@ -664,6 +726,29 @@ mod tests {
             .headers
             .insert("x-header", HeaderValue::from_static("value"));
         assert!(route(&url, &request, true, false).is_err());
+        request.headers.clear();
+        request
+            .headers
+            .insert("range", HeaderValue::from_static("bytes=0-100"));
+        assert!(route(&url, &request, true, false).is_err());
+        request.helper = true;
+        assert!(route(&url, &request, true, false).is_ok());
+        request
+            .headers
+            .append("range", HeaderValue::from_static("bytes=101-"));
+        assert!(route(&url, &request, true, false).is_err());
+        for value in [
+            "bytes=1-0",
+            "bytes=0-1,2-3",
+            "bytes=-",
+            "bytes=+0-",
+            "bytes=0-secret",
+        ] {
+            request
+                .headers
+                .insert("range", HeaderValue::from_static(value));
+            assert!(route(&url, &request, true, false).is_err());
+        }
         policy.credential = Some(Binding {
             slot: "session".into(),
             id: "id".into(),
