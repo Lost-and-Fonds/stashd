@@ -290,7 +290,28 @@ policy and cancel work to revoke; replacing the file invalidates subsequent
 requests from the old session but cannot recall delivered data or prevent
 an in-flight request. No automatic fallback or session write-back.
 
-Omit both bindings for anonymous access. For a bearer credential, the
+For v0.20 **complete discovery only**, an optional `complete_key` in `http.json`
+selects a separate exact HTTPS origin instead of the primary. Example:
+
+```json
+"complete_key": {
+  "origin": "https://api.example.org", "address": "192.0.2.1",
+  "header": "x-service-key", "binding": {"slot": "listing", "id": "catalogue"}
+}
+```
+
+Use an optional declared slot, distinct from any helper slot. No bearer may be
+configured alongside it. Install the private `<slot>.token` as the service user
+(mode 0600, ≤4096 bytes, printable non-whitespace ASCII with optional trailing
+newline). Only GET without body or guest headers, with the exact reference and
+origin, is permitted. Core adds the sensitive `x-…-key` header, not a query
+parameter. It checks policy and file on each dispatch. Rotation/removal fails
+closed; bind a new invocation to the new value. Resolve, refresh, acquisition,
+helpers and download origins do not receive this key. The separate API origin
+has its own cooldown and shares the configured trust roots. A missing token is
+not a request for anonymous fallback.
+
+Omit all bindings for anonymous access. For a bearer credential, the
 component must declare the named slot in its manifest. Store the current
 token in `<revision>/<component>/<slot>.token`, mode `0600`, and replace it
 atomically to rotate. Core sends only the reference to the plugin and only

@@ -337,6 +337,7 @@ async fn invoke(
     stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<Invocation> {
     let method = request.method();
+    let complete = matches!(&request, InputRequest::Discover(params) if matches!(params.request.intent, stashd_protocol::input_world::input_plugin::DiscoveryIntent::Complete));
     let maximum = match &services {
         Services::Progressive(_) => progressive_invocation_limit(),
         _ => Duration::from_secs(60),
@@ -355,7 +356,7 @@ async fn invoke(
         let http = if method == InputMethod::CanResolve {
             None
         } else {
-            http_config.grant(&input, &selected, &component)?
+            http_config.grant(&input, &selected, &component, complete)?
         };
         Ok::<_, Error>((input, http))
     })

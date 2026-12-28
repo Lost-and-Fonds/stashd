@@ -44,6 +44,7 @@ struct Policy {
     address: IpAddr,
     ca_pem: Option<String>,
     credential: Option<Binding>,
+    complete_key: Option<DiscoveryKey>,
     helper_credential: Option<HelperBinding>,
     sparse_memory_filter: Option<FilterCommand>,
     #[serde(default)]
@@ -154,6 +155,35 @@ struct Binding {
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+struct DiscoveryKey {
+    binding: Binding,
+    origin: Origin,
+    address: IpAddr,
+    header: String,
+}
+
+impl DiscoveryKey {
+    fn validate(&self) -> Result<Url> {
+        let url = Url::parse(&self.origin.0).map_err(|_| Error::msg("Invalid discovery origin"))?;
+        if url.scheme() != "https"
+            || url.domain().is_none()
+            || self.origin.0.contains('*')
+            || url.origin().ascii_serialization() != self.origin.0
+            || self.binding.id.is_empty()
+            || !self.header.starts_with("x-")
+            || !self.header.ends_with("-key")
+            || HeaderName::from_bytes(self.header.as_bytes()).is_err()
+        {
+            return Err(Error::msg(
+                "Expected exact discovery HTTPS origin and X-…-Key header",
+            ));
+        }
+        Ok(url)
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct FilterCommand {
     program: String,
     args: Vec<String>,
@@ -203,6 +233,8 @@ pub(super) struct Http {
     origin: Url,
     remaining: u64,
     progressive: bool,
+    keyed_discovery: bool,
+    key_stamp: Option<SessionStamp>,
     pub managed: bool,
     pub blocked_until: Option<i64>,
 }
@@ -293,7 +325,13 @@ pub(super) struct Received {
 }
 
 impl HttpConfig {
-    pub fn grant(&self, input: &Input, revision: &str, component: &str) -> Result<Option<Http>> {
+    pub fn grant(
+        &self,
+        input: &Input,
+        revision: &str,
+        component: &str,
+        complete: bool,
+    ) -> Result<Option<Http>> {
         let directory = self
             .root
             .as_deref()
@@ -375,6 +413,35 @@ impl HttpConfig {
             ));
         }
         policy.validate_downloads(input.progressive)?;
+        let mut key_stamp = None;
+        let mut origin = origin;
+        if let Some(key) = &policy.complete_key {
+            if !input.progressive
+                || policy.credential.is_some()
+                || !input
+                    .credential_slots
+                    .get(&key.binding.slot)
+                    .is_some_and(|s| !s.required)
+                || policy
+                    .helper_credential
+                    .as_ref()
+                    .is_some_and(|h| h.slot == key.binding.slot)
+            {
+                return Err(Error::msg(
+                    "Expected distinct optional discovery key slot on v0.20 Input",
+                ));
+            }
+            let api = key.validate()?;
+            if complete {
+                origin = api;
+                key_stamp =
+                    read_private(&directory.join(format!("{}.token", key.binding.slot)), 4096)
+                        .ok()
+                        .flatten()
+                        .map(|bytes| SessionStamp(Sha256::digest(bytes).into()));
+            }
+        }
+        let keyed_discovery = complete && policy.complete_key.is_some();
         let remaining = match policy.maximum_transfer_bytes {
             None => TRANSFER_BUDGET,
             Some(limit) if input.progressive && (1..=MAXIMUM_CAPTURE_BYTES).contains(&limit) => {
@@ -392,6 +459,8 @@ impl HttpConfig {
             origin,
             remaining,
             progressive: input.progressive,
+            keyed_discovery,
+            key_stamp,
             managed: false,
             blocked_until: None,
         }))
@@ -425,8 +494,16 @@ impl Http {
         Ok(AddressSpace::Sparse)
     }
 
+    fn binding(&self) -> Option<&Binding> {
+        if self.keyed_discovery {
+            self.policy.complete_key.as_ref().map(|key| &key.binding)
+        } else {
+            self.policy.credential.as_ref()
+        }
+    }
+
     pub fn credentials(&self, acquisition: bool) -> Vec<CredentialBinding> {
-        let binding = match (&self.policy.credential, &self.policy.helper_credential) {
+        let binding = match (self.binding(), &self.policy.helper_credential) {
             (Some(b), _) => Some((&b.slot, &b.id)),
             (_, Some(b)) if acquisition => Some((&b.slot, &b.id)),
             _ => None,
@@ -478,7 +555,7 @@ impl Http {
     }
 
     pub async fn check_cooldown(&self) -> Result<Option<i64>> {
-        Self::cooldown(&self.policy.origin).await
+        Self::cooldown(&Origin(self.origin.origin().ascii_serialization())).await
     }
 
     async fn cooldown(origin: &Origin) -> Result<Option<i64>> {
@@ -534,9 +611,7 @@ impl Http {
         let credential = match request.credential.as_deref() {
             None => None,
             Some(id) => Some(
-                self.policy
-                    .credential
-                    .as_ref()
+                self.binding()
                     .filter(|binding| id == binding.id)
                     .ok_or(Denied)?,
             ),
@@ -550,13 +625,28 @@ impl Http {
             return Err(Denied);
         }
         let origin = Origin(url.origin().ascii_serialization());
-        let address =
-            if url.origin() == self.origin.origin() && url.scheme() == self.origin.scheme() {
-                self.policy.address
-            } else {
-                self.policy
-                    .download_address(&url, &request, allocate.is_some(), body.is_some())?
-            };
+        let api = self
+            .policy
+            .complete_key
+            .as_ref()
+            .filter(|_| self.keyed_discovery);
+        let address = if let Some(key) = api {
+            if origin != key.origin
+                || credential.is_none()
+                || request.method != Method::GET
+                || body.is_some()
+                || !request.headers.is_empty()
+                || request.helper
+            {
+                return Err(Denied);
+            }
+            key.address
+        } else if url.origin() == self.origin.origin() && url.scheme() == self.origin.scheme() {
+            self.policy.address
+        } else {
+            self.policy
+                .download_address(&url, &request, allocate.is_some(), body.is_some())?
+        };
         let directory = self.directory.clone();
         let slot = credential.map(|binding| binding.slot.clone());
         let helper_slot = match request.session {
@@ -595,6 +685,15 @@ impl Http {
         }
         let mut headers = request.headers;
         if let Some(token) = token {
+            if api.is_some()
+                && (self.key_stamp.is_none()
+                    || self.key_stamp
+                        != token
+                            .as_ref()
+                            .map(|bytes| SessionStamp(Sha256::digest(bytes).into())))
+            {
+                return Err(CredentialUnavailable);
+            }
             let token = token
                 .as_deref()
                 .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -603,10 +702,16 @@ impl Http {
                     !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())
                 })
                 .ok_or(CredentialUnavailable)?;
-            let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| CredentialUnavailable)?;
+            let (name, value) = match api {
+                Some(key) => (
+                    HeaderName::from_bytes(key.header.as_bytes()).map_err(|_| Denied)?,
+                    token.to_owned(),
+                ),
+                None => (AUTHORIZATION, format!("Bearer {token}")),
+            };
+            let mut header = HeaderValue::from_str(&value).map_err(|_| CredentialUnavailable)?;
             header.set_sensitive(true);
-            headers.insert(AUTHORIZATION, header);
+            headers.insert(name, header);
         }
         if self.managed {
             self.blocked_until = Self::cooldown(&origin).await.map_err(|_| unavailable())?;
@@ -647,7 +752,7 @@ impl Http {
         let mut response = outgoing.send().await.map_err(|_| unavailable())?;
         let status = response.status().as_u16();
         match status {
-            401 | 403 if credential.is_some() => {
+            401 | 403 if request.credential.is_some() => {
                 return Err(AuthenticationRejected);
             }
             429 => {
@@ -831,6 +936,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_keys_are_origin_scoped_and_rechecked_at_dispatch() {
+        laravel::Application::configure()
+            .create()
+            .scope(check_discovery_key)
+            .await;
+    }
+
+    async fn check_discovery_key() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("http.json");
+        let key = dir.path().join("listing.token");
+        let grant = r#"{
+            "origin":"https://feed.example", "address":"192.0.2.1",
+            "complete_key":{"origin":"https://api.example", "address":"192.0.2.2",
+            "header":"x-service-key", "binding":{"slot":"listing","id":"opaque"}}
+        }"#;
+        fs::write(&policy, grant).unwrap();
+        fs::write(&key, "rotated").unwrap();
+        for file in [&policy, &key] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut http = Http {
+            directory: dir.path().to_owned(),
+            policy: read_policy(dir.path()).unwrap().unwrap(),
+            origin: Url::parse("https://api.example").unwrap(),
+            remaining: 100,
+            progressive: true,
+            keyed_discovery: false,
+            key_stamp: None,
+            managed: false,
+            blocked_until: None,
+        };
+        for (from, to) in [
+            ("x-service-key", "authorization"),
+            ("x-service-key", "x-forwarded-for"),
+            ("https://api.example", "http://api.example"),
+            ("api.example", "*.example"),
+            ("api.example", "api.example/path"),
+        ] {
+            let invalid: Policy = serde_json::from_str(&grant.replace(from, to)).unwrap();
+            assert!(invalid.complete_key.unwrap().validate().is_err());
+        }
+        assert!(http.credentials(false).is_empty() && http.credentials(true).is_empty());
+        let request = |url: &str, method: &str, id: &str| {
+            Request::parse(HttpRequest {
+                method: method.into(),
+                url: url.into(),
+                credential: Some(CredentialReference { id: id.into() }),
+                headers: vec![],
+                body: None,
+            })
+            .unwrap()
+        };
+        let api = "https://api.example/items";
+        assert!(matches!(
+            http.request(request(api, "GET", "opaque"), None, None)
+                .await,
+            Err(HttpError::Denied)
+        ));
+        http.keyed_discovery = true;
+        http.key_stamp = Some(SessionStamp::new("original"));
+        assert_eq!(http.credentials(false)[0].name, "listing");
+        for denied in [
+            request("https://feed.example", "GET", "opaque"),
+            request(api, "POST", "opaque"),
+            request(api, "GET", "wrong"),
+        ] {
+            assert!(matches!(
+                http.request(denied, None, None).await,
+                Err(HttpError::Denied)
+            ));
+        }
+        assert!(matches!(
+            http.request(request(api, "GET", "opaque"), None, None)
+                .await,
+            Err(HttpError::CredentialUnavailable)
+        ));
+        fs::remove_file(policy).unwrap();
+        assert!(matches!(
+            http.request(request(api, "GET", "opaque"), None, None)
+                .await,
+            Err(HttpError::Denied)
+        ));
+    }
+
+    #[tokio::test]
     async fn session_is_scoped_to_one_filter_and_rechecked_at_dispatch() {
         laravel::Application::configure()
             .create()
@@ -861,6 +1054,8 @@ mod tests {
             origin: Url::parse("https://example.org").unwrap(),
             remaining: 100,
             progressive: true,
+            keyed_discovery: false,
+            key_stamp: None,
             managed: false,
             blocked_until: None,
         };
