@@ -1,5 +1,10 @@
 # Integration gaps
 
+For Rust, see [current scope](../../docs/browser.md). Stash membership is
+currently derived; independent editorial inclusion, ignore and manual selection
+are missing domain capabilities, not synonyms for an unpublished Item.
+The PHP-era notes below are historical.
+
 This file is a parking lot for backend/API capabilities implied by the UI.
 
 During design phases, **record gaps here instead of solving them**.

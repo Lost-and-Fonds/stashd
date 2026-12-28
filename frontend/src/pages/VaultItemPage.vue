@@ -12,7 +12,7 @@ const record = computed(() => data.value?.record)
       <template v-if="data">
         <header class="space-y-2">
           <h1 class="font-mono text-2xl leading-tight text-highlighted">{{ title(data.item) }}</h1>
-          <p class="text-sm text-muted">{{ preservation(data.item,data.snapshot) }}</p>
+          <p class="text-sm text-muted">{{ record ? `Preserved · viewing ${record.version} · latest indexed ${data.item.version}` : preservation(data.item,data.snapshot) }}</p>
         </header>
         <details class="space-y-2 rounded-md bg-muted p-3 text-sm">
           <summary class="cursor-pointer">Identity and source observations</summary>
@@ -40,7 +40,7 @@ const record = computed(() => data.value?.record)
               <details v-for="(component,index) in asset.components" :key="index" class="space-y-2 border-t border-default pt-2 text-xs">
                 <summary class="cursor-pointer text-sm">
                   <span class="font-mono">{{ component.name ?? component.file ?? 'Component' }}</span>
-                  <span class="text-muted"> {{ component.media_type }} · {{ component.bytes }} logical bytes</span>
+                  <span class="ml-2 text-muted">{{ component.media_type ? `${component.media_type} · ` : '' }}{{ component.bytes }} logical {{ component.bytes === '1' ? 'byte' : 'bytes' }}</span>
                 </summary>
                 <p v-if="component.file">File <span class="font-mono">{{ component.file }}</span></p>
                 <p>{{ component.algorithm }} <span class="font-mono">{{ component.digest }}</span></p>

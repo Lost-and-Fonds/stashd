@@ -1,5 +1,12 @@
 # NOW
 
+**Rust Core supersession.** The planning files in this directory preserve the
+imported PHP frontend's design history at `39f2fa8`. `DECISIONS.md` remains
+the visual reference. The phase notes below, inventory, state matrix, roadmap
+and integration gaps are historical, not available features. See the
+[ratified slices](../../docs/frontend-reconciliation.md) and
+[browser runbook](../../docs/browser.md) for actual routes and limitations.
+
 ## Current phase
 
 **Phase 4 — Pages, one slice at a time**

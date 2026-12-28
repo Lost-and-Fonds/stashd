@@ -28,7 +28,7 @@ const { data, page, retry, error } = usePage('Inventory')
             <h3 class="font-medium">Recent discovery Runs · up to 10</h3>
             <div v-for="run in runs" :key="run.id" class="space-y-1 border-t border-default pt-2">
               <p>{{ run.intent === 'complete' ? 'Complete enumeration' : 'Refresh' }} · {{ run.state }} · {{ run.coverage ?? 'coverage unknown' }}</p>
-              <p class="text-xs text-muted">{{ new Date(run.admitted_at).toLocaleString() }} · {{ run.items }} observed · {{ run.batches }} batches</p>
+              <p class="text-xs text-muted">{{ new Date(run.admitted_at).toLocaleString() }} · {{ run.items }} observed · {{ run.batches }} {{ run.batches === 1 ? 'batch' : 'batches' }}</p>
               <p class="font-mono text-xs text-muted">Run {{ run.id }} · Assignment {{ run.assignment }}</p>
             </div>
           </details>

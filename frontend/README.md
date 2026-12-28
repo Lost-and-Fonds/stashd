@@ -1,63 +1,58 @@
 # Stashd frontend
 
-The Vue frontend for Stashd.
+The Vue 3 / Vite / TypeScript frontend for Stashd. It uses Vue Router, Nuxt UI
+v4 and Tailwind CSS; it is not a Nuxt application.
 
-## Stack
+## Source provenance and exclusions
 
-- Vue 3
-- Vite
-- TypeScript
-- Vue Router
-- Nuxt UI v4
-- Tailwind CSS (through Nuxt UI)
+The imported source is from `Lost-and-Fonds/stashd-core-php` at revision
+`39f2fa8d8c0089e8fe573092d6dd7b2471ad9a66`, imported into Core's `frontend/`
+in commit `6b10f00`. The upstream frontend history is authored by Hazel. The
+upstream `composer.json` declares MIT and the upstream tree has no LICENSE
+file; see `public/THIRD-PARTY.txt` for the source and asset notices.
 
-This is a plain Vue/Vite application. **It is not a Nuxt application.** Nuxt UI supports Vue/Vite directly.
+The import excludes the PHP application, PHP dependency directories, generated
+files, secrets and deployment state. The frontend is self-hosted and does not
+use an external CDN for its assets.
 
-## First run
+`planning/DECISIONS.md` preserves the approved UI decisions. The other planning
+files are historical reference material, not statements of current Rust Core
+capabilities.
+
+## Build and development
+
+Run these commands from `frontend/`:
 
 ```bash
 npm ci
+npm run check:fixtures
+npm run build
+```
+
+`npx vite build` performs the asset build directly. The production output is
+`dist/`; Vite cleans it before building and copies `public/` into it. Vite also
+generates `dist/DEPENDENCIES.md` for JavaScript dependency notices.
+
+For development:
+
+```bash
 npm run dev
 ```
 
-Then open the Vite URL shown in the terminal (normally `http://localhost:5173`).
+Vite listens only on loopback at `http://127.0.0.1:5174/`. This is for asset
+work only, not an API server. Follow the [browser runbook](../docs/browser.md)
+for a real same-origin build, generated types and Playwright acceptance.
 
-The interface design is recorded in `planning/DECISIONS.md`.
+## Supported first-slice routes
 
-## Important files
+The supported route set is limited to login, Stashes, Stash detail, Vault and
+the shared Item detail route:
 
-```text
-planning/NOW.md               current phase + hard stopping point
-planning/ROADMAP.md           phased rebuild plan
-planning/PAGE-INVENTORY.md    pages/surfaces to work through
-planning/STATE-MATRIX.md      states discovered but not necessarily built yet
-planning/INTEGRATION-GAPS.md  missing backend/API capabilities discovered by design
-planning/DECISIONS.md         durable UI decisions
-src/pages/                    route-level UI
-```
+- `/login`
+- `/stashes` (`/` redirects here)
+- `/stashes/:id`
+- `/vault`
+- `/vault/:id`
 
-## Working rhythm
-
-A good development session should usually produce **one thing you can look at
-and react to**.
-
-Examples:
-
-- establish the shell, then stop;
-- establish the Stashes page layout, then stop;
-- design one stash row, then stop;
-- add the empty state, then stop;
-- tune spacing/typography on the approved layout, then stop.
-
-Avoid prompts such as "build the new frontend" or even "finish the Stashes page" until you genuinely want a large slice.
-
-## Working rules
-
-- Keep production pages backed by the real API; use test-only data only in test sources.
-- Treat phone-sized layouts as first-class; check completed slices at desktop
-  and approximately 390px wide.
-- The current task is the maximum scope; stop at its requested slice.
-- Treat approved pages and slices as frozen unless the task explicitly revisits
-  them.
-- Record backend gaps in `planning/INTEGRATION-GAPS.md`; do not implement them
-  prematurely.
+Other imported pages and routes are legacy reference material, not supported
+first-slice capabilities.
