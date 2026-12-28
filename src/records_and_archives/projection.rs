@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use laravel::db::{self, AnyTransaction};
 use laravel::model::model;
 use laravel::{Error, Result, task};
-use laravel_postgres::{self as pg, Insert};
+use laravel_postgres::{self as pg, Insert, Update};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -161,6 +161,77 @@ pub async fn rebuild_projection(root: PathBuf) -> Result<Report> {
     drop(lock);
     published?;
     Ok(report)
+}
+
+/// Incrementally project one verified Item while retaining the Vault's other rows.
+pub(crate) async fn refresh_item(
+    root: PathBuf,
+    expected: String,
+    id: String,
+    minimum: Version,
+) -> Result<()> {
+    let (lock, vault_id, object_id, items) = task::spawn_blocking(move || {
+        let vault = Vault::open(&root)?;
+        if vault.identity().urn() != expected.as_str() {
+            return Err(Error::msg(
+                "Vault identity does not match the expected publication",
+            ));
+        }
+        let lock = vault.lock_publication()?;
+        let mut witness = Incident {
+            object_id: Some(id.clone()),
+            ..Default::default()
+        };
+        let items = item_history(&vault, &id, &mut witness)?;
+        let head = items
+            .iter()
+            .find(|item| item.head)
+            .ok_or_else(|| Error::msg("Verified Item has no head version"))?;
+        if head.version < minimum {
+            return Err(Error::msg(
+                "Verified Item head does not satisfy the required minimum version",
+            ));
+        }
+        Ok::<_, Error>((
+            lock,
+            VaultId(vault.identity().urn().into()),
+            ItemObjectId(id),
+            items,
+        ))
+    })
+    .await??;
+    let vault_id = &vault_id;
+    let object_id = &object_id;
+    let published = db::transaction(async |tx| {
+        ArchiveItem::query()
+            .filter(ArchiveItem::vault_id.eq(vault_id))
+            .filter(ArchiveItem::object_id.eq(object_id))
+            .delete()
+            .await?;
+        for item in items {
+            write_projection(tx, vault_id, Entry::Item(item)).await?;
+        }
+        let count = ArchiveItem::query()
+            .filter(ArchiveItem::vault_id.eq(vault_id))
+            .select_column(db::col("*").count());
+        let versions = pg::compile(&count)?
+            .on(tx)?
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0);
+        // An absent snapshot remains absent; other snapshot state is unchanged.
+        Update::new()
+            .set(ArchiveSnapshot::versions, versions)
+            .filter(ArchiveSnapshot::vault_id.eq(vault_id))
+            .statement()?
+            .on(tx)?
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await;
+    drop(lock);
+    published
 }
 
 async fn write_projection(

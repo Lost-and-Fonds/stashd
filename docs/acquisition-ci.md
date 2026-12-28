@@ -13,6 +13,12 @@ Git tree. The vector harness reads fixtures at the released commit
 `b33c7d9cc9ec0c7cd609aff2900c3652f379d323` and both gates fail on unsupported
 selections as well as failed assertions and unmatched selectors.
 
+Non-endurance runs also exercise [browser Operations](browser.md) with the
+same fault-enabled executable and a disposable delegated unit. The controlled
+Input, private socket, PostgreSQL, authority, supervised worker and Chromium
+are real processes. This includes killing a fixture worker after publication
+but before ledger projection. It is not a live provider test.
+
 | Gate | Trigger | Suites and evidence |
 | --- | --- | --- |
 | PR regression (`pr`) | Open, reopen, update, or label a PR (unless comprehensive regression is requested) | Progressive custody recovery; live diagnostics and replay; Retry Missing confirmation (`trace:0`); lost checkpoint reply and stale grant fencing (`trace:6`); writer access refused while transferred and after cancellation or signal death; same-ID return on normal `exit(137)`; and the accelerated slow-consumer case. |

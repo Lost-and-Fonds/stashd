@@ -159,6 +159,31 @@ pub struct ResourceSample {
     pub successes_per_second: Option<BTreeMap<Workload, f64>>,
 }
 
+// Work IDs stay out of metric labels. Retain only a short, process-local
+// diagnostic window; these transfer counts are not custody receipts.
+tokio::task_local! { static ASSIGNMENT: super::AssignmentId; }
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn changed() {
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) async fn track<T>(id: super::AssignmentId, work: impl Future<Output = T>) -> T {
+    changed();
+    let result = ASSIGNMENT.scope(id, work).await;
+    changed();
+    result
+}
+pub(crate) fn transferred(id: super::AssignmentId) -> Option<u64> {
+    local()
+        .transfers
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, n)| *n)
+}
+
 const HISTORY_SAMPLES: usize = 60;
 static LOCAL: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
@@ -168,6 +193,7 @@ struct State {
     activities: BTreeMap<Activity, Timing>,
     acquisition_bytes: BTreeMap<AcquisitionPhase, u64>,
     acquisition_progress: BTreeMap<AcquisitionProgress, u64>,
+    transfers: VecDeque<(super::AssignmentId, u64)>,
     history: VecDeque<Arc<ResourceSample>>,
     last_sample_at: Option<Instant>,
     capacity: Option<CapacityStatus>,
@@ -234,6 +260,18 @@ pub fn snapshot() -> LiveSnapshot {
 pub(crate) fn acquisition_bytes(phase: AcquisitionPhase, bytes: u64) {
     if bytes != 0 {
         let mut state = local();
+        if !matches!(phase, AcquisitionPhase::ExternalPreparation) {
+            let _ = ASSIGNMENT.try_with(|id| {
+                if let Some((_, n)) = state.transfers.iter_mut().find(|(key, _)| key == id) {
+                    *n = n.saturating_add(bytes);
+                } else {
+                    if state.transfers.len() >= 256 {
+                        state.transfers.pop_front();
+                    }
+                    state.transfers.push_back((*id, bytes));
+                }
+            });
+        }
         let count = state.acquisition_bytes.entry(phase).or_default();
         *count = count.saturating_add(bytes);
     }

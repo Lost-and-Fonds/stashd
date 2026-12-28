@@ -8,7 +8,7 @@ use crate::operations::models::{Assignment, AssignmentId, Document};
 use super::Intent;
 
 uuid_ids!(pub(crate) InputId, RunId, SourceRowId, ObservationId);
-uuid_ids!(pub(super) TransactionId);
+uuid_ids!(pub(crate) TransactionId);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, laravel::Newtype)]
 #[serde(transparent)]
@@ -74,7 +74,7 @@ pub(crate) struct CatalogueSource {
 }
 
 #[model(table = "acquisitions")]
-pub(super) struct AcquisitionRow {
+pub(crate) struct AcquisitionRow {
     #[key]
     pub transaction_id: TransactionId,
     pub run_id: RunId,

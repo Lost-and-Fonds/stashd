@@ -151,8 +151,8 @@ pub(crate) async fn assignment_status(assignment: AssignmentId) -> Result<Assign
     Ok(status.0)
 }
 
-#[derive(db::FromRow)]
-struct LedgerSummary {
+#[derive(db::FromRow, Serialize)]
+pub(crate) struct LedgerSummary {
     assignments: Json<BTreeMap<Phase, i64>>,
     leased_attempts: i64,
     expired_attempts: i64,
@@ -238,7 +238,7 @@ async fn capacity_observations(vault: Option<PathBuf>) -> Result<CapacityObserva
     })
 }
 
-pub(crate) async fn summary(resources: bool, vault: Option<PathBuf>) -> Result<Summary> {
+pub(crate) async fn ledger() -> Result<LedgerSummary> {
     let grouped = db::table("operation_assignment_states")
         .group_by(["phase"])
         .select((col("phase"), col("*").count().alias("total")));
@@ -266,6 +266,10 @@ pub(crate) async fn summary(resources: bool, vault: Option<PathBuf>) -> Result<S
     .select_one_as::<LedgerSummary>()
     .await?
     .ok_or_else(|| Error::msg("Operations ledger is unavailable"))?;
+    Ok(ledger)
+}
+pub(crate) async fn summary(resources: bool, vault: Option<PathBuf>) -> Result<Summary> {
+    let ledger = ledger().await?;
     Ok(Summary {
         assignments: ledger.assignments.0,
         leased_attempts: ledger.leased_attempts,

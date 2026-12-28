@@ -1,6 +1,6 @@
-# Browsing an existing Vault
+# Browsing and operating an existing Rust installation
 
-This is the first private browser milestone, [slices 0–1](frontend-reconciliation.md),
+This covers browsing, Status and selected Input work from [slices 0–3](frontend-reconciliation.md),
 not a replacement installation or a migration guide. The application owns one
 Vue frontend. Source import `6b10f00` preserves the reviewed PHP frontend at
 `39f2fa8d8c0089e8fe573092d6dd7b2471ad9a66` separately from its Rust adaptations.
@@ -23,14 +23,12 @@ metadata to see logical file evidence, exact versions and available capture
 provenance. File sizes are decimal logical byte counts, not physical space.
 
 [OpenAPI](openapi.yaml) defines the same-origin application API, separate
-from the external plugin protocol. The only POSTs are login and logout.
+from the external plugin protocol. Login, logout and `/api/v1/work` are POSTs.
 The Laravel Rust web group supplies encrypted cookies, session and forgery
 protection; protected reads also require the owner session. Login is throttled.
 The application checks the configured origin, returns redacted errors, and
-does not fall back to SPA HTML for missing API paths. Polling here means
-refetch on navigation, reload and retry, not a live activity feed. There is
-no browser job admission, playback, export, editing, settings, Status or
-Broadcast surface. Independent editorial selection/ignore is not yet a domain
+does not fall back to SPA HTML for missing API paths. There is no playback,
+export, editing, settings, scheduling or Broadcast surface. Independent editorial selection/ignore is not yet a domain
 capability; no selection or upstream availability is inferred. A Run's state
 and coverage describe that Run, not the channel's archival state.
 
@@ -47,14 +45,65 @@ The [verified rebuild](../src/records_and_archives/projection.rs) reads the
 Vault and checks historical records and exact dependencies under the existing
 publication lock. It atomically replaces the disposable projection including
 heads, pin file evidence and a per-Vault indexing witness. This **does not**
-give SQL archival authority. Use `vault:rebuild-projection` deliberately after
-publication or when the index needs refreshing; do not serve through a rebuild
-if a consistent cross-query view is required. No automatic indexing is implied.
+give SQL archival authority. Use `vault:rebuild-projection` for initial setup,
+repair or changes outside monitored custody, not after ordinary acquisition.
+Do not serve through a rebuild if a consistent cross-query view is required.
 `missing` means no completed scan, `partial` means incidents were isolated,
 `stale` means a clean scan older than 24 hours. Even a recent clean `snapshot`
 is evidence only as of the scan. A missing row never proves destruction or
 absence. Browser reads neither walk the Vault nor verify payloads; use existing
 verified CLI reads for an authoritative check.
+
+## Operate Inputs and understand progress
+
+- Open the Stash's Input details. **Refresh** requests the inexpensive check;
+  **Complete discovery** explicitly requests enumeration. Neither acquires media.
+  Check the observed count, acknowledged batches and terminal coverage. A rolling
+  listing does not prove older Items disappeared. Concurrent admission can join
+  existing work; a `202` is not a preservation receipt.
+- Open one Catalogue Item or check up to ten eligible rows from one Input on
+  the page. Confirm the selection. Core resolves the exact persisted observation
+  in a completed, non-abandoned Run; no URL, path, plugin arguments or Vault
+  choice is accepted. Each admission is independent. For a lost reply or a
+  partially confirmed selection check Status before resubmitting. A duplicate
+  observation can lead to the same Assignment. To **Re-acquire**, discover a new
+  observation. Viewing an old Item version never changes the selected source.
+- `/status` shows the ledger, worker and custody health, measured resources,
+  active work first and history (25 per page). Resource rates describe their
+  stated scope, not per-Item throughput. Open `/status/:id` for the latest 25
+  Demands, paginated Attempts, lease expiry and safe failure categories. A
+  Demand can be satisfied by reconciliation without a successful Attempt.
+  Capacity and provider waits are not retry failures. No percent is inferred
+  from elapsed time, discovery count or accepted bytes.
+- **Pause** is for unclaimed work or supported checkpoints; **Resume work**
+  unpauses it. **Retry** uses the existing retry transition for exhausted work
+  or requests another admission for a failed Run or acquisition. Inspect and
+  correct the cause first. **Cancel** requests teardown, not deletion. **Resume
+  capture** continues compatible stopped custody through a successor. **Retry
+  Missing** uses the verified prior publication and its retry plan. **Reconcile**
+  checks authoritative custody/publication after interruption or cancellation.
+  Availability can change before submission: refresh Status on a conflict.
+- Transfer counts are process-local measured work, including repeated effort,
+  not receipt or physical storage counts. Distinct accepted components and
+  bytes belong to the custody scope, which compatible successors can share.
+  A completed Assignment can publish a partial Item. Inspect the version and
+  pins, not just the Assignment phase. Provider access, suitable grants,
+  credentials when required and sufficient storage are still prerequisites.
+
+The [supervised worker](../src/browser/worker.rs) checks a bounded, coalesced
+custody change cursor, normally once a second. It starts over on authority
+incarnation change. Only published heads ahead of the index need an Item
+history and dependency check under the publication lock. Replacement is
+transactional. Failed updates remain pending and are retried; a restart
+rediscovers them. This neither advances the last full scan nor clears incidents.
+The browser has no direct Vault or plugin access.
+
+Each authenticated tab uses one `/api/v1/events` stream. `update` carries only
+`reconcile` or `resources`: fetch authoritative reads, never replay commands.
+A lightweight worker pulse detects revision, transfer or worker changes;
+resource views also refresh about every ten seconds. Streams periodically
+close for reauthentication and logout closes all owner streams. Reconnection
+backs off to 30 seconds and rereads the current view. There is no event log.
 
 ## Build, verify and run privately
 
@@ -79,6 +128,10 @@ python3 -B tests/persistence_acceptance.py
   npx playwright install --only-shell chromium
 )
 python3 -B tests/browser_acceptance.py
+# Disposable delegated Linux environment only; see acquisition-ci.md.
+cargo build --locked --all-features
+bash tests/browser_operations.sh /absolute/path/to/disposable-proof-parent
+# Deployment must use a separately built normal release, never the proof binary.
 cargo build --release --locked
 ```
 
@@ -113,8 +166,25 @@ are only suitable on that local, tunnelled boundary. Use Secure cookies over
 HTTPS. Sessions are server-side in memory and end on service restart. Logout
 also rotates Laravel's remember token; do not assume all authentication traffic
 can use a read-only transaction. The web process needs no Vault access.
-Stop the browser before database shutdown. Do not expose the listener publicly,
-replace PHP, start workers or change custody configuration to enable browsing.
+Stop the browser before database shutdown. Do not expose the listener publicly
+or replace PHP. Browsing alone does not require a worker.
+
+For controls, stop admission, drain and verify the ledger, retain known-good
+binaries/assets and upgrade the normal custody authority, worker and browser
+together. No new migration follows browser migration 23 for these controls.
+Check supported-storage recovery, identity, backend probe and quarantine before
+admitting work. Set `STASHD_BROWSER_VAULT` and `STASHD_BROWSER_SOCKET` in both
+worker and web services. Use an absolute Unix socket in a dedicated 0700
+private directory shared only across those service namespaces. Access to that
+socket grants control: never put it in the public tree or a plugin sandbox.
+Run `operations:work --watch --concurrency 1` or a suitable supervised target
+under the [host lock and capacity policy](operations-resources.md). Only this
+worker needs plugin execution, configured grants and access to custody and the
+Vault. Start the browser after the socket is ready. Verify Status, resources,
+SSE and the intended Input revision before discovery. If the worker goes away,
+inspect durable history and restore supervision before retrying. On rollback
+stop web admission, drain work and stop the worker before reverting the matched
+services; never restore stale database or Vault contents over accepted work.
 
 ## Verification — 28 December 2026 NZDT
 

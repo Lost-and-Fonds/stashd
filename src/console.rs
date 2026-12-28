@@ -473,6 +473,11 @@ async fn work(
         .section::<operations::host::HostConfig>()
         .lock(supervised)
         .await?;
+    let _controls = if watch && supervised {
+        crate::browser::worker::start(config.root()?).await?
+    } else {
+        None
+    };
     let worker = operations::register_worker().await?;
     let drain = async {
         if let Some(vault) = vault {
@@ -538,7 +543,11 @@ async fn drain_work(
 
 async fn run_attempt(attempt: &Attempt, config: &ArchiveConfig) -> Result<()> {
     let workload = operations::telemetry::Workload::for_job(attempt.job_type());
-    operations::telemetry::run_attempt(workload, execute_attempt(attempt, config)).await
+    operations::telemetry::track(
+        attempt.assignment(),
+        operations::telemetry::run_attempt(workload, execute_attempt(attempt, config)),
+    )
+    .await
 }
 
 async fn execute_attempt(
@@ -917,12 +926,15 @@ async fn resume_assignment(assignment: Uuid) -> Result<()> {
 /// Cancel discovery or fixity without removing accepted observations or archives.
 #[command("operations:cancel")]
 async fn cancel_assignment(assignment: Uuid, config: Section<ArchiveConfig>) -> Result<()> {
+    cancel(assignment, config.root().ok()).await
+}
+
+pub(crate) async fn cancel(assignment: Uuid, root: Option<PathBuf>) -> Result<()> {
     use operations::telemetry::{self, Activity};
 
     let cancellation = async {
-        if let Some(root) = &config.root
-            && crate::integration::reconcile_acquisition(assignment.into(), root.into(), true)
-                .await?
+        if let Some(root) = root
+            && crate::integration::reconcile_acquisition(assignment.into(), root, true).await?
         {
             return Ok(());
         }

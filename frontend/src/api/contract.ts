@@ -4,6 +4,162 @@
  */
 
 export interface paths {
+    "/api/v1/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Authenticated SSE. Each update carries reconcile or resources. Re-read authoritative views on connect and reconcile; no event log or replay cursor. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/event-stream": "reconcile" | "resources";
+                    };
+                };
+                default: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    page?: components["parameters"]["Page"];
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Active first, newest Assignment first within each group. Worker observations can be unavailable. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Status"];
+                    };
+                };
+                default: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/operations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    page?: components["parameters"]["Page"];
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Assignment, latest 25 Demands and paginated Attempts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OperationDetail"];
+                    };
+                };
+                default: components["responses"]["Error"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    "X-XSRF-TOKEN": components["parameters"]["Csrf"];
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["Command"];
+                };
+            };
+            responses: {
+                /** @description Request processed, not proof of publication. Exact selections admitted independently; null Assignment means not confirmed. Reconcile before repeating. */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Receipt"];
+                    };
+                };
+                default: components["responses"]["Error"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/login": {
         parameters: {
             query?: never;
@@ -318,11 +474,168 @@ export interface components {
                 batches: number;
             }[];
         };
+        /** @enum {string} */
+        Control: "cancel" | "pause" | "resume" | "retry" | "reconcile" | "resume_capture" | "retry_missing";
+        Command: {
+            /** @enum {unknown} */
+            action: "refresh" | "complete";
+            /** Format: uuid */
+            input: string;
+        } | {
+            /** @constant */
+            action: "acquire";
+            /** Format: uuid */
+            input: string;
+            observations: string[];
+        } | {
+            action: components["schemas"]["Control"];
+            /** Format: uuid */
+            assignment: string;
+        };
+        Receipt: {
+            /** Format: uuid */
+            assignment_id: string;
+            /** Format: uuid */
+            run_id?: string;
+        } | {
+            selections: {
+                /** Format: uuid */
+                observation: string;
+                assignment_id: string | null;
+            }[];
+        };
+        Worker: {
+            custody: boolean;
+            quarantined: number;
+            pending: number;
+            sampled_at: string | null;
+            staged: number | null;
+            workloads: Record<string, never>;
+            resources: {
+                host_cpu_busy_percent?: number | null;
+                host_available_memory_bytes?: number | null;
+                vault_storage?: {
+                    available_bytes?: number;
+                    total_bytes?: number;
+                } | null;
+                cgroup?: {
+                    cpu_used_millicores?: number | null;
+                    memory_current_bytes?: number | null;
+                    io_rate?: {
+                        input_bytes_per_second?: number;
+                        output_bytes_per_second?: number;
+                    } | null;
+                } | null;
+                network_namespace_rate?: {
+                    input_bytes_per_second?: number;
+                    output_bytes_per_second?: number;
+                } | null;
+            } | null;
+            capacity: {
+                active?: number;
+                target?: number;
+                reason?: string;
+                plugin_containment?: boolean;
+                excluded_workloads?: {
+                    [key: string]: string;
+                };
+            } | null;
+        } | null;
+        Status: {
+            ledger: {
+                assignments: {
+                    [key: string]: number;
+                };
+                leased_attempts: number;
+                expired_attempts: number;
+            };
+            worker: components["schemas"]["Worker"];
+            operations: components["schemas"]["Operation"][];
+            more: boolean;
+        };
+        Operation: {
+            item: string | null;
+            actions: components["schemas"]["Control"][];
+            job: {
+                /** Format: uuid */
+                id: string;
+                job_type: string;
+                input?: string | null;
+                /** @enum {unknown} */
+                phase: "queued" | "running" | "paused" | "pausing" | "blocked" | "cancelling" | "cancelled" | "completed" | "failed" | "needs_attention" | "waiting_capacity" | "waiting_provider" | "retry_delayed";
+                admitted_at: string;
+                ended_at: string | null;
+                predecessor: string | null;
+                total: number;
+                processed: number;
+                discovered: number | null;
+                batches: number | null;
+                /** @enum {unknown} */
+                intent: "refresh" | "complete" | null;
+                coverage: string | null;
+                publication: string | null;
+            };
+            progress: {
+                /** Format: uuid */
+                assignment: string;
+                transferred: number | null;
+                custody: {
+                    /** Format: uuid */
+                    scope: string;
+                    accepted: number;
+                    bytes: number;
+                    stopped: boolean;
+                    terminal: boolean;
+                    released: boolean;
+                    published: {
+                        object_id: string;
+                        version: components["schemas"]["Version"];
+                    } | null;
+                    status: string | null;
+                    resumable: boolean;
+                    retry_missing: boolean;
+                } | null;
+            } | null;
+        };
+        OperationDetail: {
+            operation: components["schemas"]["Operation"];
+            more: boolean;
+            demands: {
+                /** Format: uuid */
+                id: string;
+                available_at: string;
+                finished_at: string | null;
+                retry_failures: number;
+                cancelled_at: string | null;
+                failed: boolean;
+                attempts: number;
+            }[];
+            attempts: {
+                /** Format: uuid */
+                id: string;
+                /** Format: uuid */
+                demand_id: string;
+                started_at: string;
+                lease_until: string;
+                ended_at: string | null;
+                failure_kind: string | null;
+                failure: string | null;
+                outcome: string | null;
+                expired: boolean;
+            }[];
+        };
         Version: string;
         Item: {
             id: string;
             input_id: string | null;
             source_id: string | null;
+            /** @description A progressive head without a complete terminal outcome. False does not establish completeness. */
+            incomplete: boolean;
+            selection: {
+                observation: string;
+                run: string;
+                assignment: string | null;
+            } | null;
             version: components["schemas"]["Version"] | null;
             observation: {
                 id: string | null;

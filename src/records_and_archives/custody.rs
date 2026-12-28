@@ -303,6 +303,9 @@ fn text(value: &str, maximum: usize) -> Result<()> {
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Request {
     Status,
+    Changes {
+        cursor: Option<(IncarnationId, u64)>,
+    },
     Inspect {
         scope: ScopeId,
     },
@@ -532,6 +535,7 @@ impl Service {
         journal.require_healthy()?;
         let incarnation = journal.incarnation;
         let result = match request {
+            Request::Changes { cursor } => journal.changes(cursor),
             Request::FilesystemCaptures { input_id, after } => {
                 json!(journal.filesystem_captures(input_id, after)?)
             }

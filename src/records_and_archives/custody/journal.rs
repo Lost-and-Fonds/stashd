@@ -153,6 +153,7 @@ pub(super) struct Scope {
     id: ScopeId,
     sha512: Option<String>,
     pub(super) sequence: u64,
+    revision: u64,
     pub(super) binding: Option<Binding>,
     pub(super) epoch: u64,
     pub(super) active: Option<Grant>,
@@ -194,6 +195,7 @@ impl Scope {
             id,
             sha512: None,
             sequence: 0,
+            revision: 0,
             binding: None,
             epoch: 0,
             active: None,
@@ -926,6 +928,9 @@ pub(super) struct Journal {
     pub(super) quarantined: BTreeMap<ScopeId, Failure>,
     pub(super) uncertain: bool,
     scopes: BTreeMap<ScopeId, Scope>,
+    // Ephemeral, coalesced invalidations. Replay seeds all scopes in a new incarnation.
+    changes: BTreeSet<(u64, ScopeId)>,
+    revision: u64,
 }
 
 #[derive(Serialize)]
@@ -937,6 +942,46 @@ pub(super) struct Recovery {
 }
 
 impl Journal {
+    pub(super) fn changes(&self, cursor: Option<(IncarnationId, u64)>) -> serde_json::Value {
+        let mut after = cursor
+            .filter(|(id, _)| *id == self.incarnation)
+            .map_or(0, |(_, n)| n);
+        let mut rows = Vec::new();
+        for &(revision, id) in self
+            .changes
+            .range((after.saturating_add(1), ScopeId(Uuid::nil()))..)
+            .take(32)
+        {
+            after = revision;
+            let scope = &self.scopes[&id];
+            let terminal = scope.capture.is_some()
+                || scope
+                    .progressive
+                    .as_ref()
+                    .is_some_and(|p| p.terminal.is_some());
+            let released = scope
+                .released
+                .as_ref()
+                .or(scope.progressive_release.as_ref());
+            let published = released.or_else(|| {
+                scope
+                    .snapshots
+                    .values()
+                    .rev()
+                    .find_map(|s| s.published.as_ref())
+            });
+            rows.push(serde_json::json!({
+                "scope":id, "accepted":scope.accepted.len(),
+                "bytes":scope.accepted.values().map(|a| a.receipt.evidence.size).sum::<u64>(),
+                "stopped":scope.stopped, "terminal":terminal,"released":released.is_some(),
+                "published":published.map(|p| &p.item), "status":published.map(|p| &p.status),
+                "resumable":scope.stopped && !terminal && scope.progressive.as_ref().is_some_and(|p| p.position.capture_basis.is_some()),
+                "retry_missing":scope.progressive_release.is_some() && scope.retry_plan(id).is_ok()
+            }));
+        }
+        serde_json::json!({"cursor":(self.incarnation, after),"rows":rows,"quarantined":self.quarantined.len()})
+    }
+
     pub(super) fn filesystem_captures(
         &self,
         input: Uuid,
@@ -1001,6 +1046,8 @@ impl Journal {
             quarantined: BTreeMap::new(),
             uncertain: false,
             scopes: BTreeMap::new(),
+            changes: BTreeSet::new(),
+            revision: 0,
         };
         let mut scopes = BTreeMap::new();
         for name in entries {
@@ -1020,7 +1067,10 @@ impl Journal {
             match directory(&storage.scopes, &id.to_string(), false, true)
                 .and_then(|dir| Scope::recover(storage, vault, id, dir, has_head))
             {
-                Ok(scope) => {
+                Ok(mut scope) => {
+                    journal.revision += 1;
+                    scope.revision = journal.revision;
+                    journal.changes.insert((scope.revision, id));
                     journal.scopes.insert(id, scope);
                 }
                 Err(error) => {
@@ -1152,6 +1202,12 @@ impl Journal {
             Ok(hash) => {
                 scope.sequence = sequence;
                 scope.sha512 = Some(hash);
+                if !matches!(record.event, Event::Renew { .. }) {
+                    self.changes.remove(&(scope.revision, id));
+                    self.revision += 1;
+                    scope.revision = self.revision;
+                    self.changes.insert((scope.revision, id));
+                }
                 if let Some(lease) = lease {
                     scope.deadline = Some(lease);
                 }

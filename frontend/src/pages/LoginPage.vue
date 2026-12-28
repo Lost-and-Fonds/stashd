@@ -16,7 +16,7 @@ async function submit(): Promise<void> {
   try {
     await login({ username: username.value, password: password.value })
     const target = route.query.return_to
-    await router.replace(typeof target === 'string' && /^\/(stashes|vault)(?:[/?]|$)/.test(target) ? target : '/stashes')
+    await router.replace(typeof target === 'string' && /^\/(stashes|vault|status)(?:[/?]|$)/.test(target) ? target : '/stashes')
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not reach the server.'
   } finally {

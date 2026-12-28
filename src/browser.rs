@@ -1,5 +1,7 @@
 //! Browser boundary. The web group supplies encrypted cookies, sessions and CSRF.
 mod reads;
+mod work;
+pub(crate) mod worker;
 
 use laravel::auth::{Auth, Authenticatable, Authenticate, RememberToken};
 use laravel::console::{Console, command};
@@ -70,6 +72,7 @@ async fn login(auth: Auth<Owner>, Json(form): Json<Login>) -> Result<Response> {
 
 async fn logout(auth: Auth<Owner>) -> Result<laravel::http::NoContent> {
     auth.logout().await?;
+    work::disconnect();
     Ok(laravel::http::NoContent)
 }
 
@@ -79,6 +82,8 @@ fn error(status: u16) -> Response {
         401 => "Sign in with your owner credentials.",
         403 | 419 => "Request refused. Reload and try again.",
         404 => "Record not found.",
+        409 => "Action not available in the current state. Check Status.",
+        503 => "Worker unavailable or reply lost. Check Status before retrying.",
         429 => "Too many attempts. Try again later.",
         _ => "Request unavailable.",
     };
@@ -121,6 +126,8 @@ pub(crate) fn routes(route: &mut Router) {
     for path in [
         "/",
         "/login",
+        "/status",
+        "/status/{id}",
         "/stashes",
         "/stashes/{id}",
         "/vault",
@@ -141,5 +148,6 @@ pub(crate) fn routes(route: &mut Router) {
         );
         route.post("/api/v1/auth/logout", logout);
         reads::routes(route);
+        work::routes(route);
     });
 }

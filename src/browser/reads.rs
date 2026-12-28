@@ -84,7 +84,7 @@ impl Snapshot {
 
 // Only canonical positive decimal page/version parameters are accepted. No
 // browser-supplied paths, provider identifiers, sort expressions or limits.
-fn params(req: &Request, versions: bool) -> Option<(u64, Option<Version>)> {
+pub(super) fn params(req: &Request, versions: bool) -> Option<(u64, Option<Version>)> {
     let mut page = None;
     let mut version = None;
     if let Some(q) = req.uri().query() {
@@ -256,7 +256,41 @@ struct Row {
     source_id: Option<SourceId>,
     input_id: Option<InputId>,
     version: Option<Version>,
+    incomplete: Option<bool>,
     observation: Option<Document>,
+    selection: Option<Document>,
+}
+fn incomplete() -> Result<db::Expr> {
+    let capture = pg::json_value(ArchiveItem::metadata, "stashd.custody.capture")?;
+    let terminal = pg::json_value(capture.clone(), "terminal")?;
+    Ok(
+        (pg::json_field(capture, "contract")?.eq(pg::text_literal("stashd:plugin@0.20.0")?)
+            & pg::json_field(terminal, "outcome")?.is_distinct_from(pg::text_literal("complete")?))
+        .into_expr(),
+    )
+}
+fn selection() -> Result<db::Expr> {
+    use crate::integration::models::AcquisitionRow;
+    Ok(DiscoveryItem::query()
+        .join("discovery_runs", DiscoveryRun::id.eq(DiscoveryItem::run_id))
+        .left_join(
+            "acquisitions",
+            AcquisitionRow::run_id.eq(DiscoveryItem::run_id)
+                & AcquisitionRow::source_id.eq(DiscoveryItem::source_id),
+        )
+        .filter(
+            DiscoveryItem::input_id.eq(CatalogueSource::input_id)
+                & DiscoveryItem::source_id.eq(CatalogueSource::source_id),
+        )
+        .filter(DiscoveryRun::abandoned_at.is_null() & DiscoveryRun::coverage.is_not_null())
+        .order_by(DiscoveryItem::model_id.desc())
+        .limit(1)
+        .select_column(pg::json_object([
+            ("observation", DiscoveryItem::model_id.expr()),
+            ("assignment", AcquisitionRow::assignment_id.expr()),
+            ("run", DiscoveryItem::run_id.expr()),
+        ])?)
+        .into_expr())
 }
 fn observation() -> db::Expr {
     DiscoveryItem::query()
@@ -274,7 +308,7 @@ impl Row {
         let object = item_id(&self.uri)?;
         let id = canonical_uuid(&self.uri).unwrap_or(&object);
         Ok(
-            json!({"id":id,"input_id":self.input_id,"source_id":self.source_id,"observation":evidence::observation(self.observation.as_ref()),"version":self.version}),
+            json!({"id":id,"input_id":self.input_id,"source_id":self.source_id,"incomplete":self.incomplete.unwrap_or(false),"selection":self.selection.as_ref().map(|d|&d.0),"observation":evidence::observation(self.observation.as_ref()),"version":self.version}),
         )
     }
 }
@@ -332,7 +366,9 @@ async fn catalogue(config: Section<BrowserConfig>, req: Request) -> Result<Respo
             CatalogueSource::source_id,
             CatalogueSource::input_id,
             ArchiveItem::version,
+            incomplete()?.alias("incomplete"),
             observation().alias("observation"),
+            selection()?.alias("selection"),
         ));
     list(
         pg::compile(&q)?.query()?.select_as().await?,
@@ -360,7 +396,9 @@ async fn vault(config: Section<BrowserConfig>, req: Request) -> Result<Response>
             CatalogueSource::source_id,
             CatalogueSource::input_id,
             ArchiveItem::version,
+            incomplete()?.alias("incomplete"),
             observation().alias("observation"),
+            selection()?.alias("selection"),
         ));
     list(
         pg::compile(&q)?.query()?.select_as().await?,
@@ -408,7 +446,9 @@ async fn detail(config: Section<BrowserConfig>, req: Request) -> Result<Response
             CatalogueSource::source_id,
             CatalogueSource::input_id,
             pg::null().alias("version"),
+            pg::null().alias("incomplete"),
             observation().alias("observation"),
+            selection()?.alias("selection"),
         ));
     let source = pg::compile(&q)?.query()?.select_as::<Row>().await?.pop();
     if source.is_none() && head.is_none() {
@@ -419,9 +459,19 @@ async fn detail(config: Section<BrowserConfig>, req: Request) -> Result<Response
         source_id: None,
         input_id: None,
         version: None,
+        incomplete: None,
         observation: None,
+        selection: None,
     });
     row.version = head.as_ref().map(|h| h.version);
+    if let Some(head) = &head {
+        let metadata: Value = serde_json::from_str(head.metadata.0.get())?;
+        let capture = &metadata["stashd.custody.capture"];
+        row.incomplete = Some(
+            capture["contract"] == "stashd:plugin@0.20.0"
+                && capture["terminal"]["outcome"] != "complete",
+        );
+    }
     let q = history
         .clone()
         .order_by(ArchiveItem::ordinal.desc())

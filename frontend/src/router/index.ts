@@ -13,6 +13,8 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/stashes' },
     { path: '/login', name: 'login', component: LoginPage },
+    { path: '/status', component: () => import('../pages/StatusPage.vue') },
+    { path: '/status/:id', component: () => import('../pages/OperationPage.vue') },
     { path: '/stashes', component: StashesPage },
     { path: '/stashes/:id', component: StashDetailPage },
     { path: '/vault', component: VaultPage },

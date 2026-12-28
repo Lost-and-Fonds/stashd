@@ -1,9 +1,17 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { identity, preservation, title, usePage } from '../api/browser'
+import { identity, preservation, title, usePage, useWork } from '../api/browser'
 import ReadState from '../components/ReadState.vue'
 const { data, page, retry, error } = usePage('Detail')
 const record = computed(() => data.value?.record)
+const { pending, problem, submit } = useWork()
+function acquire() {
+  const item = data.value?.item
+  if (!item?.selection || !item.input_id || item.selection.assignment) return
+  if (confirm(`Acquire ${title(item)} from the selected observation? This may transfer media and publish a new version.`)) {
+    void submit({action:'acquire',input:item.input_id,observations:[item.selection.observation]})
+  }
+}
 </script>
 
 <template>
@@ -12,8 +20,17 @@ const record = computed(() => data.value?.record)
       <template v-if="data">
         <header class="space-y-2">
           <h1 class="font-mono text-2xl leading-tight text-highlighted">{{ title(data.item) }}</h1>
-          <p class="text-sm text-muted">{{ record ? `Preserved · viewing ${record.version} · latest indexed ${data.item.version}` : preservation(data.item,data.snapshot) }}</p>
+          <p class="text-sm text-muted">{{ record ? `${record.contract === 'stashd:plugin@0.20.0' && record.outcome !== 'complete' ? 'Partially preserved' : 'Preserved'} · viewing ${record.version} · latest indexed ${data.item.version}` : preservation(data.item,data.snapshot) }}</p>
         </header>
+        <section v-if="data.item.selection" class="space-y-2 text-sm">
+          <template v-if="data.item.selection.assignment">
+            <UButton label="View acquisition" :to="`/status/${data.item.selection.assignment}`" />
+            <p class="text-xs text-muted">This observation already has work. Check its recovery options or discover a new observation before re-acquiring.</p>
+          </template>
+          <UButton v-else :label="data.item.version ? 'Re-acquire' : 'Acquire'" :loading="pending" @click="acquire" />
+          <p class="font-mono text-xs text-muted">Source Run {{ data.item.selection.run }}</p>
+          <p v-if="problem" role="alert" class="text-error">{{ problem }}</p>
+        </section>
         <details class="space-y-2 rounded-md bg-muted p-3 text-sm">
           <summary class="cursor-pointer">Identity and source observations</summary>
           <p>Item <span class="font-mono">{{ identity(data.item) }}</span></p>

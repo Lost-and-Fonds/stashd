@@ -14,7 +14,7 @@ boundary being changed:
 | How are work, cancellation and resources controlled? | [Operations resources](operations-resources.md), [custody/Operations integration](custody-operations.md) and the current Input profile. |
 | Which outcomes are implemented, evidenced or still open? | [Coverage matrix](coverage.md), [verification journal](verification.md), [Input evidence](acquisition-v020.md#reproduce-the-proof) and [CI gates](acquisition-ci.md). |
 | Can a deployment or existing installation use this? | [Storage capabilities](storage.md), [custody qualification](acquisition-cutover.md#deployment-limits-and-qualification) and [migration readiness](migration.md). |
-| How should the browser application and HTTP API be integrated? | [Frontend reconciliation and application API direction](frontend-reconciliation.md): ratified decisions, source mapping and first browser milestone. |
+| How should the browser application and HTTP API be integrated? | [Frontend reconciliation and application API direction](frontend-reconciliation.md): ratified decisions and source mapping. [Browser runbook](browser.md): authenticated browsing, live Status, discovery and selected acquisition. |
 | What is the plugin's contract rather than this host's coverage? | The exact [Plugin API release](https://github.com/Lost-and-Fonds/plugin-api/releases/tag/v0.20.0), its normative protocol and conformance vectors. |
 
 Product decisions and ratified contracts describe intended behavior. Code

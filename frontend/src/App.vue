@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import { startLiveUpdates } from './live/operations'
 import { logout } from './api/browser'
 
 const open = ref(false)
@@ -8,6 +9,9 @@ const failed = ref(false)
 
 const route = useRoute()
 const router = useRouter()
+watch(() => route.matched.length > 0 && route.name !== 'login', (enabled, _, cleanup) => {
+  if (enabled) cleanup(startLiveUpdates())
+}, { immediate: true })
 
 async function signOut(): Promise<void> {
   open.value = false
@@ -22,7 +26,8 @@ async function signOut(): Promise<void> {
 
 const primaryLinks = [
   { label: 'Stashes', icon: 'i-lucide-inbox', to: '/stashes' },
-  { label: 'Vault', icon: 'i-lucide-archive', to: '/vault' }
+  { label: 'Vault', icon: 'i-lucide-archive', to: '/vault' },
+  { label: 'Status', icon: 'i-lucide-activity', to: '/status' }
 ]
 
 </script>

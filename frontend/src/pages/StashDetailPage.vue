@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { usePage } from '../api/browser'
+import { usePage, useWork } from '../api/browser'
 import ItemTable from '../components/ItemTable.vue'
 import ReadState from '../components/ReadState.vue'
 import MetaLine from '../components/MetaLine.vue'
 const { data, page, retry, error } = usePage('Inventory')
+const { pending, problem, submit } = useWork()
 </script>
 
 <template>
@@ -23,13 +24,19 @@ const { data, page, retry, error } = usePage('Inventory')
               <span class="font-mono text-highlighted">{{ input.plugin ?? input.component }} {{ input.entry }}</span>
               <span class="mt-1 block text-xs text-muted">{{ runs[0] ? `Latest ${runs[0].intent} · ${runs[0].state} · ${runs[0].coverage ?? 'coverage unknown'}` : 'No discovery Runs' }} · Input details</span>
             </summary>
+            <div class="flex flex-wrap gap-2">
+              <UButton v-if="input.component === 'external'" label="Refresh" :disabled="pending" @click="submit({action:'refresh', input:input.id})" />
+              <UButton label="Complete discovery" variant="outline" :disabled="pending" @click="submit({action:'complete', input:input.id})" />
+            </div>
+            <p class="text-xs text-muted"><template v-if="input.component === 'external'">Refresh checks recent changes. </template>Complete discovery enumerates the source. Neither acquires media.</p>
+            <p v-if="problem" role="alert" class="text-error">{{ problem }}</p>
             <p>Input <span class="font-mono">{{ input.id }}</span></p>
             <p v-if="input.revision">Package revision <span class="font-mono">{{ input.revision }}</span></p>
             <h3 class="font-medium">Recent discovery Runs · up to 10</h3>
             <div v-for="run in runs" :key="run.id" class="space-y-1 border-t border-default pt-2">
               <p>{{ run.intent === 'complete' ? 'Complete enumeration' : 'Refresh' }} · {{ run.state }} · {{ run.coverage ?? 'coverage unknown' }}</p>
               <p class="text-xs text-muted">{{ new Date(run.admitted_at).toLocaleString() }} · {{ run.items }} observed · {{ run.batches }} {{ run.batches === 1 ? 'batch' : 'batches' }}</p>
-              <p class="font-mono text-xs text-muted">Run {{ run.id }} · Assignment {{ run.assignment }}</p>
+              <p class="font-mono text-xs text-muted">Run {{ run.id }} · <RouterLink class="underline" :to="`/status/${run.assignment}`">Assignment {{ run.assignment }}</RouterLink></p>
             </div>
           </details>
         </section>

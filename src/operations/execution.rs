@@ -364,6 +364,7 @@ pub(crate) async fn checkpoint<T>(
         Ok(result)
     })
     .await
+    .inspect(|_| telemetry::changed())
 }
 
 /// Supervise an invocation independently of its callback rate.
