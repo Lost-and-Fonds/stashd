@@ -21,7 +21,7 @@ use super::{TransitionError, WorkKey};
     Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, laravel::Enum,
 )]
 #[serde(rename_all = "snake_case")]
-enum Phase {
+pub(crate) enum Phase {
     Cancelled,
     Cancelling,
     Failed,

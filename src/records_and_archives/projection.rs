@@ -19,29 +19,42 @@ use super::{
     is_urn, object_path, read_small,
 };
 
-uuid_ids!(ArchiveItemId, ArchivePinId, ArchiveIncidentId);
+uuid_ids!(pub(crate), pub(super), ArchiveItemId, ArchivePinId, ArchiveIncidentId);
+
+#[model(table = "archive_snapshots")]
+pub(crate) struct ArchiveSnapshot {
+    #[key]
+    pub vault_id: VaultId,
+    pub indexed_at: laravel::time::Timestamp,
+    pub versions: i64,
+    pub incidents: i64,
+}
 
 #[model(table = "archive_items")]
-struct ArchiveItem {
+pub(crate) struct ArchiveItem {
     #[key]
     model_id: ArchiveItemId,
-    vault_id: VaultId,
-    object_id: ItemObjectId,
-    version: Version,
-    uri: String,
-    metadata: Document,
+    pub vault_id: VaultId,
+    pub object_id: ItemObjectId,
+    pub version: Version,
+    pub uri: String,
+    pub metadata: Document,
+    pub head: bool,
+    pub ordinal: i64,
+    pub transaction_id: Option<String>,
 }
 
 #[model(table = "archive_pins")]
-struct ArchivePin {
+pub(crate) struct ArchivePin {
     #[key]
     model_id: ArchivePinId,
     // The owner is referenced by the Vault, Item and version together.
-    vault_id: VaultId,
-    item_id: ItemObjectId,
-    item_version: Version,
-    asset_id: AssetObjectId,
-    asset_version: Version,
+    pub vault_id: VaultId,
+    pub item_id: ItemObjectId,
+    pub item_version: Version,
+    pub asset_id: AssetObjectId,
+    pub asset_version: Version,
+    pub files: Option<Document>,
 }
 
 #[model(table = "archive_incidents")]
@@ -71,6 +84,9 @@ struct Item {
     uri: String,
     metadata: Box<RawValue>,
     pins: Vec<Pin>,
+    head: bool,
+    transaction_id: Option<String>,
+    files: BTreeMap<String, String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -127,6 +143,18 @@ pub async fn rebuild_projection(root: PathBuf) -> Result<Report> {
         }
         // A local spool error or reader panic must abort the same transaction.
         reader.await??;
+        ArchiveSnapshot::query()
+            .filter(ArchiveSnapshot::vault_id.eq(vault_id))
+            .delete()
+            .await?;
+        Insert::new()
+            .value(ArchiveSnapshot::vault_id, vault_id)
+            .value(ArchiveSnapshot::versions, i64::try_from(report.items)?)
+            .value(ArchiveSnapshot::incidents, i64::try_from(report.incidents)?)
+            .statement()?
+            .on(tx)?
+            .insert()
+            .await?;
         Ok(())
     })
     .await;
@@ -148,6 +176,8 @@ async fn write_projection(
                 .value(ArchiveItem::object_id, &object_id)
                 .value(ArchiveItem::version, item.version)
                 .value(ArchiveItem::uri, item.uri)
+                .value(ArchiveItem::head, item.head)
+                .value(ArchiveItem::transaction_id, item.transaction_id)
                 .expression(
                     ArchiveItem::metadata,
                     pg::json_text(Some(item.metadata.get())),
@@ -165,6 +195,10 @@ async fn write_projection(
                         .value(ArchivePin::item_version, item.version)
                         .value(ArchivePin::asset_id, AssetObjectId(pin.object_id.clone()))
                         .value(ArchivePin::asset_version, pin.version)
+                        .expression(
+                            ArchivePin::files,
+                            pg::json_text(item.files.get(&pin.object_id).map(String::as_str)),
+                        )
                 });
                 if let Some(batch) = Insert::batch(rows)? {
                     batch.statement()?.on(tx)?.insert().await?;
@@ -420,6 +454,7 @@ fn item_history(vault: &Vault, id: &str, witness: &mut Incident) -> Result<Vec<I
         witness.dependency_id = None;
         witness.dependency_version = None;
         let (_, record) = vault.read_item(id, Some(version))?;
+        let mut files = BTreeMap::new();
         for pin in &record.pins {
             witness.dependency_id = Some(pin.object_id.clone());
             witness.dependency_version = Some(pin.version);
@@ -432,14 +467,21 @@ fn item_history(vault: &Vault, id: &str, witness: &mut Incident) -> Result<Vec<I
             if asset.item_uri != record.uri || asset.item_object_id != id {
                 return Err(Error::msg("Pinned Asset belongs to a different Item"));
             }
+            files.insert(pin.object_id.clone(), serde_json::to_string(&asset.files)?);
         }
         rows.push(Item {
+            files,
+            transaction_id: record.transaction.map(|binding| binding.id),
+            head: false,
             object_id: id.into(),
             version,
             uri: record.uri,
             metadata: serde_json::value::to_raw_value(&record.metadata)?,
             pins: record.pins,
         });
+    }
+    if let Some(head) = rows.iter_mut().max_by_key(|row| row.version) {
+        head.head = true;
     }
     Ok(rows)
 }

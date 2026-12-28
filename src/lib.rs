@@ -1,4 +1,5 @@
 mod app;
+mod browser;
 mod catalogue;
 mod console;
 mod event_management;

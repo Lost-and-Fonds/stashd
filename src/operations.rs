@@ -27,7 +27,7 @@ pub(crate) use execution::{custody_offer, finish_published};
 pub(crate) use models::WorkerId;
 use models::{Assignment, AttemptRecord, Demand, JobType, Pause};
 pub use models::{AssignmentId, Priority};
-pub(crate) use status::{assignment_status, summary};
+pub(crate) use status::{Phase, assignment_status, summary};
 pub(crate) use workers::{register_worker, stop_worker};
 
 pub(crate) const ATTEMPT_LEASE: Duration = Duration::from_secs(30);
