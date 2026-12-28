@@ -1,9 +1,12 @@
 # Stashd
 
 Stashd Core is the primary Stashd application, built with Rust and Laravel Rust.
-It is in active development. The maintained
-[PHP reference](https://github.com/Lost-and-Fonds/stashd-core-php) remains the
-application for existing PHP installations.
+It is in active development. The deprecated
+[PHP application](https://github.com/Lost-and-Fonds/stashd-core-php) remains a
+behavioural/interoperability reference and the application for existing PHP
+installations. The existing Vue frontend is to be integrated into Rust Core;
+see [frontend reconciliation](docs/frontend-reconciliation.md) for the
+ratified direction and first browser milestone.
 Rust is not a drop-in upgrade for those installations.
 
 Start with the [implementation brief](docs/implementation.md), then consult
