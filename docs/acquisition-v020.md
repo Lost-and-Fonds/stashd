@@ -111,6 +111,15 @@ A separate `sparse_memory_filter` opt-in accommodates a trusted runtime's
 large virtual reservations, not additional resident memory. Only the exact
 reviewed filter command can use this profile; see [grant limits](storage.md#plugin-http-grants).
 
+A separate [complete discovery key](storage.md#plugin-http-grants) can bind
+an optional credential to a pinned HTTPS API origin. It is not a playback
+credential. The [installed history test](https://github.com/Lost-and-Fonds/youtube/blob/2241bfcb548f5f24c83f35ea3e2875a408dd7d9d/native/tests/history.py)
+exercises this with synthetic credentials, the anonymous alternative and
+continuation recovery. The live 225-Item catalogue used anonymous enumeration;
+it did not exercise a real API key or admit acquisition. See the
+[publication profile](storage.md#synchronous-ocfl-publication-profile-28-december-2026-nzdt)
+for the later removal of the erased-reader copy bottleneck.
+
 ### Staging invariants
 
 - **Enforced by Rust:** Each staging registry accepts a single generated
