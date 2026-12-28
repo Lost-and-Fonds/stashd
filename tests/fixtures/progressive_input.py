@@ -506,6 +506,9 @@ def acquire(item, request):
         receipt = callback(RESERVATION + "checkpoint", self=reservation,
                            artifact=artifact, continuation=continuation)["ok"]
         assert receipt["key"] == slot and receipt["size-bytes"] == str(len(data))
+        if name == "primary" and request["intent"] == "new" and mode == "hold":
+            # Let an operator stop the scope after one durable component.
+            time.sleep(12)
         if name == "primary" and request["intent"] == "new" and mode in ("interrupt", "incompatible"):
             os._exit(33)
         assert callback(RESERVATION + "checkpoint", self=reservation,

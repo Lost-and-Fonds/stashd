@@ -19,6 +19,11 @@ use an external CDN for its assets.
 files are historical reference material, not statements of current Rust Core
 capabilities.
 
+For authenticated Status, SSE, discovery and selected acquisition use the
+[Core runbook](../docs/browser.md). `e2e/operations.spec.ts` needs the real
+supervised fixture in `tests/browser_operations.sh`; the browse-only suite
+intentionally skips it. Never run the write workflow against a live archive.
+
 ## Build and development
 
 Run these commands from `frontend/`:

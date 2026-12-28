@@ -1,18 +1,18 @@
 """Real Core HTTP, disposable PostgreSQL/Vault and imported browser smoke tests."""
 
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import secrets
 import socket
 import subprocess
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener, HTTPCookieProcessor
-from urllib.parse import unquote
+from contextlib import contextmanager
 from http.cookiejar import CookieJar
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import unquote
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from acceptance import BIN, PROJECT, application, cli, database, reply, snapshot
 
@@ -53,6 +53,19 @@ class Client:
         self.cookies = CookieJar()
         self.client = build_opener(HTTPCookieProcessor(self.cookies))
         self.examples = []
+
+    def event(self):
+        with self.client.open(
+            Request(
+                self.base + "/api/v1/events", headers={"Accept": "text/event-stream"}
+            ),
+            timeout=6,
+        ) as response:
+            assert response.headers.get_content_type() == "text/event-stream"
+            assert "no-store" in response.headers["Cache-Control"]
+            assert response.readline().strip().replace(b" ", b"") == b"event:update"
+            assert response.readline().strip().replace(b" ", b"") == b"data:reconcile"
+            self.examples.append(["/api/v1/events", 200, "reconcile"])
 
     def request(self, path, status=200, data=None, csrf=True, origin=None):
         headers = {"Accept": "application/json"}
@@ -143,7 +156,7 @@ def main():
         env["STASHD_BROWSER_VAULT"] = reply(env, "vault:init")["identifier"]
         cli(env, "migrate", "--force")
         password = secrets.token_urlsafe(24)
-        credentials = dict(username="owner", password=password)
+        credentials = {"username": "owner", "password": password}
         subprocess.run(
             [BIN, "browser:create-owner", "owner"],
             env=env,
@@ -175,6 +188,9 @@ def main():
             login = "/api/v1/auth/login"
             for path in [
                 "auth/me",
+                "status",
+                "events",
+                "operations/" + stash,
                 "stashes",
                 "stashes/" + stash,
                 "items/" + uri[9:],
@@ -197,6 +213,21 @@ def main():
                 get(login, 200, credentials)
                 == get("/api/v1/auth/me")
                 == {"username": "owner"}
+            )
+            c.event()
+            status = get("/api/v1/status")
+            assert status["worker"] is None and status["operations"]
+            op = status["operations"][0]
+            assert not op["actions"]
+            assert get("/api/v1/operations/" + op["job"]["id"])["operation"] == op
+            command = {"action": "complete", "input": stash}
+            get("/api/v1/work", 419, command, csrf=False)
+            get("/api/v1/work", 403, command, origin="https://other.example")
+            get("/api/v1/work", 503, command)
+            get(
+                "/api/v1/work",
+                400,
+                {"action": "acquire", "input": stash, "observations": []},
             )
             assert get("/api/v1/vault")["snapshot"]["state"] == "missing"
             assert get("/api/v1/items/" + uri[9:])["record"] is None
@@ -248,6 +279,8 @@ def main():
             assert get("/api/v1/vault")["snapshot"]["state"] == "stale"
             get("/api/v1/auth/logout", 204, {})
             get("/api/v1/auth/me", 401)
+            get("/api/v1/events", 401)
+            get("/api/v1/work", 401, command)
             subprocess.run(
                 ["node", "contract/verify.mjs"],
                 cwd=PROJECT / "frontend",

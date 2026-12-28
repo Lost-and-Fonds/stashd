@@ -5,7 +5,8 @@ It is in active development. The deprecated
 [PHP application](https://github.com/Lost-and-Fonds/stashd-core-php) remains a
 behavioural/interoperability reference and the application for existing PHP
 installations. Rust Core now hosts the [Vue browser](docs/browser.md) for
-private authenticated Catalogue and Vault browsing. See the [application
+private authenticated Catalogue and Vault browsing, discovery, selected
+acquisition and live Operations status. See the [application
 API](docs/openapi.yaml) and [ratified direction](docs/frontend-reconciliation.md).
 Rust is not a drop-in upgrade for those installations.
 

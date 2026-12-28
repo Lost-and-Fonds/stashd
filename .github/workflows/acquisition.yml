@@ -66,6 +66,12 @@ jobs:
       - name: Build the release process-crash binary
         timeout-minutes: 25
         run: cargo build --release --locked --features custody-fault-injection
+      - name: Supervised browser discovery, acquisition, custody and recovery
+        if: env.ACQUISITION_SUITE != 'endurance'
+        timeout-minutes: 10
+        run: |
+          (cd frontend && npm ci && npm ci --prefix contract && npm run build && npx playwright install --with-deps --only-shell chromium)
+          bash tests/browser_operations.sh /mnt/stashd-ci-vault target/release/stashd-core
       - name: Run ${{ env.ACQUISITION_SUITE }} acquisition suite
         timeout-minutes: ${{ env.ACQUISITION_SUITE == 'pr' && 5 || 120 }}
         run: |

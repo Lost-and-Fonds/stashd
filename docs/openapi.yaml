@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Stashd browser application
-  version: 1.0.0
+  version: 1.1.0
   description: >-
     Same-origin single-owner application, not the plugin protocol. Load /login for
     the session and XSRF-TOKEN cookies before posting. Send the decoded XSRF-TOKEN
@@ -10,6 +10,52 @@ info:
     not a new fixity check. A null version never proves archival absence.
 security: [{ owner: [] }]
 paths:
+  /api/v1/events:
+    get:
+      responses:
+        '200':
+          description: Authenticated SSE. Each update carries reconcile or resources. Re-read authoritative views on connect and reconcile; no event log or replay cursor.
+          content:
+            text/event-stream:
+              schema: { type: string, enum: [reconcile, resources] }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/status:
+    get:
+      parameters: [ { $ref: '#/components/parameters/Page' } ]
+      responses:
+        '200':
+          description: Active first, newest Assignment first within each group. Worker observations can be unavailable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/operations/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/Page' }
+      responses:
+        '200':
+          description: Assignment, latest 25 Demands and paginated Attempts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationDetail' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/work:
+    post:
+      parameters: [ { $ref: '#/components/parameters/Csrf' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Command' }
+      responses:
+        '202':
+          description: Request processed, not proof of publication. Exact selections admitted independently; null Assignment means not confirmed. Reconcile before repeating.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Receipt' }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/auth/login:
     post:
       security: []
@@ -179,15 +225,217 @@ components:
               coverage: { enum: [indeterminate, partial, exhaustive, null] }
               items: *count
               batches: *count
+    Control: { type: string, enum: [cancel, pause, resume, retry, reconcile, resume_capture, retry_missing] }
+    Command:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [action, input]
+          properties:
+            action: { enum: [refresh, complete] }
+            input: &uuid { type: string, format: uuid }
+        - type: object
+          additionalProperties: false
+          required: [action, input, observations]
+          properties:
+            action: { const: acquire }
+            input: *uuid
+            observations: { type: array, uniqueItems: true, minItems: 1, maxItems: 10, items: *uuid }
+        - type: object
+          additionalProperties: false
+          required: [action, assignment]
+          properties:
+            action: { $ref: '#/components/schemas/Control' }
+            assignment: *uuid
+    Receipt:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [assignment_id]
+          properties:
+            assignment_id: *uuid
+            run_id: *uuid
+        - type: object
+          additionalProperties: false
+          required: [selections]
+          properties:
+            selections:
+              type: array
+              minItems: 1
+              maxItems: 10
+              items:
+                type: object
+                additionalProperties: false
+                required: [observation, assignment_id]
+                properties:
+                  observation: *uuid
+                  assignment_id: *optional
+    Worker:
+      type: [object, 'null']
+      additionalProperties: false
+      required: [custody, quarantined, pending, sampled_at, resources, capacity, staged, workloads]
+      properties:
+        custody: { type: boolean }
+        quarantined: *count
+        pending: *count
+        sampled_at: *optional
+        staged: &maybeCount { type: [integer, 'null'], minimum: 0 }
+        workloads: { type: object }
+        resources:
+          type: [object, 'null']
+          properties:
+            host_cpu_busy_percent: { type: [number, 'null'] }
+            host_available_memory_bytes: *maybeCount
+            vault_storage:
+              type: [object, 'null']
+              properties:
+                available_bytes: *count
+                total_bytes: *count
+            cgroup:
+              type: [object, 'null']
+              properties:
+                cpu_used_millicores: { type: [number, 'null'] }
+                memory_current_bytes: *maybeCount
+                io_rate: &rate
+                  type: [object, 'null']
+                  properties:
+                    input_bytes_per_second: { type: number }
+                    output_bytes_per_second: { type: number }
+            network_namespace_rate: *rate
+        capacity:
+          type: [object, 'null']
+          properties:
+            active: *count
+            target: *count
+            reason: { type: string }
+            plugin_containment: { type: boolean }
+            excluded_workloads: { type: object, additionalProperties: { type: string } }
+    Status:
+      type: object
+      additionalProperties: false
+      required: [ledger, worker, operations, more]
+      properties:
+        ledger:
+          type: object
+          additionalProperties: false
+          required: [assignments, leased_attempts, expired_attempts]
+          properties:
+            assignments: { type: object, additionalProperties: *count }
+            leased_attempts: *count
+            expired_attempts: *count
+        worker: { $ref: '#/components/schemas/Worker' }
+        operations: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/Operation' } }
+        more: { type: boolean }
+    Operation:
+      type: object
+      additionalProperties: false
+      required: [job, progress, actions, item]
+      properties:
+        item: *optional
+        actions: { type: array, items: { $ref: '#/components/schemas/Control' } }
+        job:
+          type: object
+          additionalProperties: false
+          required: [id, job_type, phase, admitted_at, ended_at, predecessor, total, processed, discovered, batches, intent, coverage, publication]
+          properties:
+            id: *uuid
+            job_type: { type: string }
+            input: *optional
+            phase: { enum: [queued, running, paused, pausing, blocked, cancelling, cancelled, completed, failed, needs_attention, waiting_capacity, waiting_provider, retry_delayed] }
+            admitted_at: { type: string }
+            ended_at: *optional
+            predecessor: *optional
+            total: *count
+            processed: *count
+            discovered: *maybeCount
+            batches: *maybeCount
+            intent: { enum: [refresh, complete, null] }
+            coverage: *optional
+            publication: *optional
+        progress:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [assignment, transferred, custody]
+          properties:
+            assignment: *uuid
+            transferred: *maybeCount
+            custody:
+              type: [object, 'null']
+              additionalProperties: false
+              required: [scope, accepted, bytes, stopped, terminal, released, published, status, resumable, retry_missing]
+              properties:
+                scope: *uuid
+                accepted: *count
+                bytes: *count
+                stopped: { type: boolean }
+                terminal: { type: boolean }
+                released: { type: boolean }
+                published:
+                  type: [object, 'null']
+                  required: [object_id, version]
+                  properties:
+                    object_id: { type: string }
+                    version: { $ref: '#/components/schemas/Version' }
+                status: *optional
+                resumable: { type: boolean }
+                retry_missing: { type: boolean }
+    OperationDetail:
+      type: object
+      additionalProperties: false
+      required: [operation, demands, attempts, more]
+      properties:
+        operation: { $ref: '#/components/schemas/Operation' }
+        more: { type: boolean }
+        demands:
+          type: array
+          maxItems: 25
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, available_at, finished_at, retry_failures, cancelled_at, failed, attempts]
+            properties:
+              id: *uuid
+              available_at: { type: string }
+              finished_at: *optional
+              retry_failures: *count
+              cancelled_at: *optional
+              failed: { type: boolean }
+              attempts: *count
+        attempts:
+          type: array
+          maxItems: 25
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, demand_id, started_at, lease_until, ended_at, failure_kind, failure, outcome, expired]
+            properties:
+              id: *uuid
+              demand_id: *uuid
+              started_at: { type: string }
+              lease_until: { type: string }
+              ended_at: *optional
+              failure_kind: *optional
+              failure: *optional
+              outcome: *optional
+              expired: { type: boolean }
     Version: { type: string, pattern: '^v[1-9][0-9]*$' }
     Item:
       type: object
       additionalProperties: false
-      required: [id, input_id, source_id, version, observation]
+      required: [id, input_id, source_id, version, observation, selection, incomplete]
       properties:
         id: { type: string }
         input_id: *optional
         source_id: *optional
+        incomplete: { type: boolean, description: A progressive head without a complete terminal outcome. False does not establish completeness. }
+        selection:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [observation, run, assignment]
+          properties:
+            observation: { type: string }
+            run: { type: string }
+            assignment: *optional
         version: { anyOf: [ { $ref: '#/components/schemas/Version' }, { type: 'null' } ] }
         observation:
           type: [object, 'null']
