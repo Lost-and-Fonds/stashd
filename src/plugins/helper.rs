@@ -16,13 +16,13 @@ use stashd_protocol::input_world::io_host::{
     HelperTerminal, StartHelperParams, StartHelperReply,
 };
 use stashd_protocol::rpc::{DecimalU64, Outcome, Payload};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 mod broker;
-use super::http::SharedHttp;
+use super::http::{SessionStamp, SharedHttp};
 use super::progressive::Session;
 use super::rpc::{TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace};
 use super::staging::{Staging, Stream, TransferredWriter};
@@ -174,9 +174,11 @@ impl Helpers {
             .transpose()?;
         let config = laravel::config();
         let approved = config.section::<HelperConfig>();
-        if !params.credentials.is_empty() {
-            return Ok(Outcome::Error(HelperError::CredentialDenied));
-        }
+        let requested = match params.credentials.as_slice() {
+            [] => None,
+            [binding] if writer.is_none() && self.http.is_some() => Some(binding),
+            _ => return Ok(Outcome::Error(HelperError::CredentialDenied)),
+        };
         if !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_+-".contains(&byte))
@@ -241,12 +243,35 @@ impl Helpers {
         let (status, report) = UnixStream::pair()?;
         status.set_nonblocking(true)?;
         let mut status = tokio::net::UnixStream::from_std(status)?;
+        let mut launch_data = Vec::new();
         let (broker, endpoint) = if let (Some(http), Some(disk)) =
             (&self.http, &session.staging.disk)
-            && http.lock().await.permits_helper(name)
-        {
-            let (service, endpoint) = broker::Broker::pair(http.clone(), disk.clone())?;
+            && {
+                let grant = http.lock().await;
+                grant.permits_helper(name)
+            } {
+            let stamp = if let Some(binding) = requested {
+                let environment = match http
+                    .lock()
+                    .await
+                    .helper_environment(name, &params.args, binding)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => return Ok(Outcome::Error(error)),
+                };
+                launch_data = serde_json::to_vec(&environment)?;
+                if launch_data.len() >= 128 * 1024 {
+                    return Ok(Outcome::Error(HelperError::CredentialUnavailable));
+                }
+                Some(SessionStamp::new(&environment.value))
+            } else {
+                None
+            };
+            let (service, endpoint) = broker::Broker::pair(http.clone(), disk.clone(), stamp)?;
             (Some(service), Some(endpoint))
+        } else if requested.is_some() {
+            return Ok(Outcome::Error(HelperError::CredentialDenied));
         } else {
             (None, None)
         };
@@ -279,8 +304,13 @@ impl Helpers {
                 }
             };
         drop(ready);
+        let handshake = async {
+            status.write_all(&launch_data).await?;
+            status.shutdown().await?;
+            status.read_u8().await
+        };
         if !matches!(
-            tokio::time::timeout(DRAIN_TIMEOUT, status.read_u8()).await,
+            tokio::time::timeout(DRAIN_TIMEOUT, handshake).await,
             Ok(Ok(STARTED))
         ) {
             stop_namespace(&namespace, &mut child).await?;

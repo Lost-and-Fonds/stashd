@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::helper_supervisor::{Environment, credential_name};
 use laravel::config::Section;
 use laravel::db::{excluded, expr};
 use laravel::model::model;
@@ -15,9 +16,10 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_A
 use reqwest::{Method, Url};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use stashd_protocol::input_world::{
     http_host::{HttpError, HttpHeader, HttpRequest},
-    io_host::{CredentialBinding, CredentialReference},
+    io_host::{CredentialBinding, CredentialReference, HelperError},
 };
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -42,6 +44,7 @@ struct Policy {
     address: IpAddr,
     ca_pem: Option<String>,
     credential: Option<Binding>,
+    helper_credential: Option<HelperBinding>,
     #[serde(default)]
     maximum_transfer_bytes: Option<u64>,
     #[serde(default)]
@@ -56,8 +59,16 @@ impl Policy {
             && (!progressive || self.credential.is_some() || !self.origin.0.starts_with("https://"))
         {
             return Err(Error::msg(
-                "Helper HTTP requires anonymous progressive HTTPS",
+                "Helper HTTP requires progressive HTTPS without a bearer binding",
             ));
+        }
+        if let Some(binding) = &self.helper_credential
+            && (!self.helper_http.contains(&binding.program)
+                || !credential_name(&binding.environment)
+                || binding.id.is_empty()
+                || binding.args.is_empty())
+        {
+            return Err(Error::msg("Invalid helper credential grant"));
         }
         if self.downloads.is_empty() {
             return Ok(());
@@ -96,6 +107,7 @@ impl Policy {
             || url.scheme() != "https"
             || request.method != Method::GET
             || request.credential.is_some()
+            || request.session.is_some()
             || body
             || !(request.headers.is_empty() || request.single_helper_range())
         {
@@ -132,6 +144,42 @@ struct Binding {
     id: String,
 }
 
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct HelperBinding {
+    slot: String,
+    id: String,
+    program: String,
+    args: Vec<String>,
+    environment: String,
+}
+
+impl HelperBinding {
+    fn matches(&self, program: &str, args: &[String], requested: &CredentialBinding) -> bool {
+        self.program == program
+            && self.args == args
+            && self.environment == requested.name
+            && self.id == requested.reference.id
+    }
+
+    fn read(directory: &Path, slot: &str) -> Option<String> {
+        let bytes = read_private(&directory.join(format!("{slot}.helper")), 32768).ok()??;
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|v| !v.is_empty() && !v.contains('\0'))
+    }
+}
+
+// Only the host can associate a request with the granted helper launch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SessionStamp([u8; 32]);
+
+impl SessionStamp {
+    pub(super) fn new(value: &str) -> Self {
+        Self(Sha256::digest(value.as_bytes()).into())
+    }
+}
+
 pub(super) type SharedHttp = Arc<tokio::sync::Mutex<Http>>;
 
 pub(super) struct Http {
@@ -151,11 +199,12 @@ pub(super) struct Request {
     credential: Option<String>,
     forbidden: bool,
     helper: bool,
+    session: Option<SessionStamp>,
 }
 
 impl Request {
-    pub(super) fn from_helper(request: HttpRequest) -> Result<Self> {
-        let mut parsed = Self::parse(request)?;
+    pub(super) fn from_helper(request: HttpRequest, session: Option<SessionStamp>) -> Result<Self> {
+        let mut parsed = Self::parse_with_session(request, session)?;
         parsed.helper = true;
         Ok(parsed)
     }
@@ -179,18 +228,24 @@ impl Request {
                 })
     }
     pub fn parse(request: HttpRequest) -> Result<Self> {
+        Self::parse_with_session(request, None)
+    }
+
+    fn parse_with_session(request: HttpRequest, session: Option<SessionStamp>) -> Result<Self> {
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| Error::msg("Invalid HTTP method token"))?;
         let mut headers = HeaderMap::new();
         let mut forbidden = method.as_str().eq_ignore_ascii_case("CONNECT");
         for header in request.headers {
             let name = HeaderName::from_bytes(header.name.as_bytes())?;
-            let value = HeaderValue::from_str(&header.value)?;
+            let mut value = HeaderValue::from_str(&header.value)?;
+            if matches!(name.as_str(), "authorization" | "cookie") {
+                forbidden |= session.is_none() || headers.contains_key(&name);
+                value.set_sensitive(true);
+            }
             forbidden |= matches!(
                 name.as_str(),
                 "host"
-                    | "authorization"
-                    | "cookie"
                     | "content-length"
                     | "transfer-encoding"
                     | "connection"
@@ -209,6 +264,7 @@ impl Request {
             credential: request.credential.map(|reference| reference.id),
             forbidden,
             helper: false,
+            session,
         })
     }
 }
@@ -263,6 +319,16 @@ impl HttpConfig {
         }) {
             return Err(Error::msg(
                 "HTTP credential must bind an exact declared component slot",
+            ));
+        }
+        if let Some(helper) = policy.as_ref().and_then(|p| p.helper_credential.as_ref())
+            && !input
+                .credential_slots
+                .get(&helper.slot)
+                .is_some_and(|slot| !slot.required)
+        {
+            return Err(Error::msg(
+                "Helper credential requires a declared optional slot",
             ));
         }
         if input.credential_slots.iter().any(|(slot, declaration)| {
@@ -322,17 +388,49 @@ impl Http {
         self.policy.helper_http.contains(name)
     }
 
-    pub fn credentials(&self) -> Vec<CredentialBinding> {
-        self.policy
-            .credential
-            .iter()
-            .map(|binding| CredentialBinding {
-                name: binding.slot.clone(),
-                reference: CredentialReference {
-                    id: binding.id.clone(),
-                },
+    pub fn credentials(&self, acquisition: bool) -> Vec<CredentialBinding> {
+        let binding = match (&self.policy.credential, &self.policy.helper_credential) {
+            (Some(b), _) => Some((&b.slot, &b.id)),
+            (_, Some(b)) if acquisition => Some((&b.slot, &b.id)),
+            _ => None,
+        };
+        binding
+            .into_iter()
+            .map(|(slot, id)| CredentialBinding {
+                name: slot.clone(),
+                reference: CredentialReference { id: id.clone() },
             })
             .collect()
+    }
+
+    pub(super) async fn helper_environment(
+        &self,
+        program: &str,
+        args: &[String],
+        requested: &CredentialBinding,
+    ) -> Result<Environment, HelperError> {
+        let binding = self
+            .policy
+            .helper_credential
+            .as_ref()
+            .filter(|binding| binding.matches(program, args, requested))
+            .ok_or(HelperError::CredentialDenied)?;
+        let directory = self.directory.clone();
+        let slot = binding.slot.clone();
+        let (policy, value) = task::spawn_blocking(move || {
+            let policy = read_policy(&directory).ok().flatten();
+            let value = HelperBinding::read(&directory, &slot);
+            (policy, value)
+        })
+        .await
+        .map_err(|_| HelperError::CredentialUnavailable)?;
+        if policy.as_ref() != Some(&self.policy) {
+            return Err(HelperError::CredentialDenied);
+        }
+        Ok(Environment {
+            name: binding.environment.clone(),
+            value: value.ok_or(HelperError::CredentialUnavailable)?,
+        })
     }
 
     pub fn charge(&mut self, size: u64) -> bool {
@@ -424,21 +522,39 @@ impl Http {
             };
         let directory = self.directory.clone();
         let slot = credential.map(|binding| binding.slot.clone());
+        let helper_slot = match request.session {
+            Some(_) => Some(
+                self.policy
+                    .helper_credential
+                    .as_ref()
+                    .ok_or(Denied)?
+                    .slot
+                    .clone(),
+            ),
+            None => None,
+        };
         let check = task::spawn_blocking(move || {
             let policy = read_policy(&directory)?;
+            let stamp = helper_slot
+                .and_then(|slot| HelperBinding::read(&directory, &slot))
+                .as_deref()
+                .map(SessionStamp::new);
             let token = slot
                 .map(|slot| read_private(&directory.join(format!("{slot}.token")), 4096))
                 .transpose()?;
-            Ok::<_, Error>((policy, token))
+            Ok::<_, Error>((policy, token, stamp))
         })
         .await;
-        let (current, token) = match check {
+        let (current, token, stamp) = match check {
             Ok(Ok(result)) => result,
             _ if credential.is_some() => return Err(CredentialUnavailable),
             _ => return Err(Denied),
         };
         if current.as_ref() != Some(&self.policy) {
             return Err(Denied);
+        }
+        if stamp != request.session {
+            return Err(CredentialUnavailable);
         }
         let mut headers = request.headers;
         if let Some(token) = token {
@@ -658,7 +774,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn helper_http_is_anonymous_progressive_only() {
+    fn helper_http_requires_progressive_https_without_bearer() {
         let mut policy: Policy = serde_json::from_str(
             r#"{
             "origin":"https://example.org", "address":"192.0.2.1", "helper_http":["tool"]
@@ -675,6 +791,114 @@ mod tests {
         policy.credential = None;
         policy.origin = Origin("http://example.org".into());
         assert!(policy.validate_downloads(true).is_err());
+    }
+
+    #[tokio::test]
+    async fn session_is_scoped_to_one_filter_and_rechecked_at_dispatch() {
+        laravel::Application::configure()
+            .create()
+            .scope(check_session)
+            .await;
+    }
+
+    async fn check_session() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let save = |name: &str, data: &str| {
+            let path = directory.path().join(name);
+            fs::write(&path, data).unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+        };
+        let grant = r#"{
+            "origin":"https://example.org", "address":"192.0.2.1", "helper_http":["tool"],
+            "downloads":{"https://cdn.example":"192.0.2.2"},
+            "helper_credential":{"slot":"session", "id":"opaque", "program":"tool",
+                "args":["extract"], "environment":"STASHD_CREDENTIAL_SESSION"}
+        }"#;
+        save("http.json", grant);
+        let mut http = Http {
+            directory: directory.path().to_owned(),
+            policy: read_policy(directory.path()).unwrap().unwrap(),
+            origin: Url::parse("https://example.org").unwrap(),
+            remaining: 100,
+            progressive: true,
+            managed: false,
+            blocked_until: None,
+        };
+        assert!(http.policy.validate_downloads(true).is_ok());
+        for name in [
+            "PATH",
+            "LD_PRELOAD",
+            "STASHD_HTTP_FD",
+            "STASHD_CREDENTIAL_",
+            "STASHD_CREDENTIAL_X=Y",
+        ] {
+            let policy: Policy =
+                serde_json::from_str(&grant.replace("STASHD_CREDENTIAL_SESSION", name)).unwrap();
+            assert!(policy.validate_downloads(true).is_err());
+        }
+        assert!(http.credentials(false).is_empty());
+        let mut requested = http.credentials(true).pop().unwrap();
+        assert_eq!(requested.name, "session");
+        let args = [String::from("extract")];
+        let denied = |result| assert!(matches!(result, Err(HelperError::CredentialDenied)));
+        denied(http.helper_environment("tool", &args, &requested).await);
+        requested.name = "STASHD_CREDENTIAL_SESSION".into();
+        denied(http.helper_environment("tool", &[], &requested).await);
+        denied(http.helper_environment("other", &args, &requested).await);
+        requested.reference.id = "other".into();
+        denied(http.helper_environment("tool", &args, &requested).await);
+        requested.reference.id = "opaque".into();
+        assert!(matches!(
+            http.helper_environment("tool", &args, &requested).await,
+            Err(HelperError::CredentialUnavailable)
+        ));
+        save("session.helper", "fixture");
+        let environment = http
+            .helper_environment("tool", &args, &requested)
+            .await
+            .unwrap();
+        assert_eq!(environment.value, "fixture");
+        let stamp = Some(SessionStamp::new(&environment.value));
+        let request = || HttpRequest {
+            method: "GET".into(),
+            url: "https://example.org/".into(),
+            credential: None,
+            body: None,
+            headers: ["Cookie", "Authorization"]
+                .map(|name| HttpHeader {
+                    name: name.into(),
+                    value: "value".into(),
+                })
+                .into(),
+        };
+        assert!(Request::parse(request()).unwrap().forbidden);
+        assert!(Request::from_helper(request(), None).unwrap().forbidden);
+        let authorized = Request::from_helper(request(), stamp).unwrap();
+        assert!(
+            !authorized.forbidden && authorized.headers.values().all(HeaderValue::is_sensitive)
+        );
+        let mut plain = request();
+        plain.headers.clear();
+        let cdn = Url::parse("https://cdn.example/file").unwrap();
+        assert!(
+            http.policy
+                .download_address(
+                    &cdn,
+                    &Request::from_helper(plain, stamp).unwrap(),
+                    true,
+                    false
+                )
+                .is_err()
+        );
+        save("session.helper", "rotated");
+        assert!(matches!(
+            http.request(authorized, None, None).await,
+            Err(HttpError::CredentialUnavailable)
+        ));
+        fs::remove_file(directory.path().join("http.json")).unwrap();
+        denied(http.helper_environment("tool", &args, &requested).await);
     }
 
     #[test]
@@ -696,6 +920,7 @@ mod tests {
             credential: None,
             forbidden: false,
             helper: false,
+            session: None,
         };
         let route = |u: &Url, req: &Request, acquiring, body| {
             policy.download_address(u, req, acquiring, body)

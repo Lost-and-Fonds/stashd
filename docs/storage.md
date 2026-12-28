@@ -197,7 +197,7 @@ explicitly configured loopback address. The primary grant is one exact origin
 (scheme, DNS name and port) per revision and component across that
 component's Inputs. An unset or absent policy grants no HTTP requests.
 
-For an anonymous HTTPS v0.20 Input only, an optional `downloads` object maps
+For HTTPS v0.20 Inputs without a bearer binding, an optional `downloads` object maps
 up to 16 additional exact HTTPS origins to literal addresses, for example
 `"downloads": {"https://cdn.example": "192.0.2.25"}`. Core permits only
 bodyless GET without plugin headers to these origins during progressive
@@ -210,8 +210,8 @@ For progressive Acquisition only, `"helper_http": ["tool"]` additionally
 opts an already approved `STASHD_PLUGIN_HELPERS` executable into anonymous
 HTTPS mediation for this exact package revision/component. Approval covers
 **all arguments** the package supplies to that tool (including interpreter
-scripts); review the package and host runtime first. No credentials, raw
-network socket or DNS access. A private connected `STASHD_HTTP_FD` carries
+scripts); review the package and host runtime first. This alone grants no
+credentials, raw network socket or DNS access. A private connected `STASHD_HTTP_FD` carries
 at most 128 sequential GET/POST requests per helper. Core rechecks the grant,
 charges the same invocation transfer budget, observes the actual origin's
 cooldown and spools under custody capacity. On secondary origins only, a
@@ -225,9 +225,44 @@ with a big-endian u32 JSON byte count. Request JSON (≤64 KiB) contains
 `method`, `url`, `headers` (≤64 string pairs), and `length` followed by
 that many raw body bytes (POST only, ≤1 MiB). Reply JSON contains `status`,
 `headers` and `length` followed by exactly that many bytes, or just `error`
-(`denied`, `rate-limited`, `unavailable`). Malformed frames fail the channel.
+(`denied`, `rate-limited`, `unavailable`, or for session helpers
+`credential-denied` / `credential-unavailable`). Malformed frames fail the channel.
 
-Omit `credential` for anonymous access. For a bearer credential, the
+For a **trusted filter only**, an additional `http.json` member may bind one
+optional manifest slot to one exact helper command. For example:
+
+```json
+"helper_credential": {
+  "slot": "session", "id": "opaque-reference", "program": "tool",
+  "args": ["extract"], "environment": "STASHD_CREDENTIAL_SESSION"
+}
+```
+
+Use this only with `helper_http` for that executable, **without** a bearer
+`credential`. Store the nonempty UTF-8 value (no NUL, ≤32 KiB) in a
+service-owned private `<revision>/<component>/<slot>.helper` file (0600).
+Prefer a private temporary filesystem and remove it after use. Do not put
+secret values in the policy, plugin store, invocation options or tool arguments.
+This grant covers every Input on that revision/component. Isolate the worker
+and grant root if only one Input should receive it.
+
+Only Acquisition sees the slot and opaque reference. A helper request must
+match the program, entire argument vector, reference and exact environment
+name (`STASHD_CREDENTIAL_` plus uppercase ASCII, digits or underscores, 96
+characters total at most), without a transferred writer. Core rechecks the
+grant and file at launch, passes the value over the supervisor socket and
+sets it in the tool's environment only. **Trust the exact executable, script,
+dependencies and their descendants with the secret**: they can read it and
+could disclose it via output or requests. The sandbox is not redaction.
+Only this broker channel can send Cookie and Authorization headers to the
+primary HTTPS origin; it cannot access secondary origins, even without
+headers. Other helpers and guest requests stay anonymous. Each dispatch
+rechecks the policy and current file against the launch value. Remove the
+policy and cancel work to revoke; replacing the file invalidates subsequent
+requests from the old session but cannot recall delivered data or prevent
+an in-flight request. No automatic fallback or session write-back.
+
+Omit both bindings for anonymous access. For a bearer credential, the
 component must declare the named slot in its manifest. Store the current
 token in `<revision>/<component>/<slot>.token`, mode `0600`, and replace it
 atomically to rotate. Core sends only the reference to the plugin and only

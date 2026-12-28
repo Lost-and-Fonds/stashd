@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use super::capacity::{Admission, CapacityConfig};
 use super::helper::Helpers;
-use super::http::{Http, HttpConfig, SharedHttp};
+use super::http::{HttpConfig, SharedHttp};
 use super::packages::Packages;
 use super::progressive::Session as Progressive;
 use super::staging::{Adopted, Response, Staging, handle};
@@ -378,7 +378,9 @@ async fn invoke(
     }
     let params = request.encode(
         progressive,
-        http.as_ref().map_or_else(Vec::new, Http::credentials),
+        http.as_ref().map_or_else(Vec::new, |grant| {
+            grant.credentials(method == InputMethod::Acquire)
+        }),
     )?;
     let mut admission = telemetry::measure(
         Activity::PluginAdmission,

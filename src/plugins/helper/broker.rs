@@ -7,7 +7,7 @@ use serde::Deserialize;
 use stashd_protocol::input_world::http_host::{HttpError, HttpHeader, HttpRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::super::http::{Request, SharedHttp};
+use super::super::http::{Request, SessionStamp, SharedHttp};
 use super::super::staging::Disk;
 
 #[derive(Deserialize)]
@@ -23,14 +23,27 @@ pub(super) struct Broker {
     socket: tokio::net::UnixStream,
     http: SharedHttp,
     disk: Disk,
+    session: Option<SessionStamp>,
 }
 
 impl Broker {
-    pub(super) fn pair(http: SharedHttp, disk: Disk) -> io::Result<(Self, UnixStream)> {
+    pub(super) fn pair(
+        http: SharedHttp,
+        disk: Disk,
+        session: Option<SessionStamp>,
+    ) -> io::Result<(Self, UnixStream)> {
         let (host, peer) = UnixStream::pair()?;
         host.set_nonblocking(true)?;
         let socket = tokio::net::UnixStream::from_std(host)?;
-        Ok((Self { socket, http, disk }, peer))
+        Ok((
+            Self {
+                socket,
+                http,
+                disk,
+                session,
+            },
+            peer,
+        ))
     }
 
     async fn reply(&mut self, value: serde_json::Value) -> io::Result<()> {
@@ -60,16 +73,19 @@ impl Broker {
         {
             return Err(invalid());
         }
-        let request = Request::from_helper(HttpRequest {
-            method,
-            url,
-            credential: None,
-            body: None,
-            headers: headers
-                .into_iter()
-                .map(|(name, value)| HttpHeader { name, value })
-                .collect(),
-        })
+        let request = Request::from_helper(
+            HttpRequest {
+                method,
+                url,
+                credential: None,
+                body: None,
+                headers: headers
+                    .into_iter()
+                    .map(|(name, value)| HttpHeader { name, value })
+                    .collect(),
+            },
+            self.session,
+        )
         .map_err(|_| invalid())?;
         let body = if length > 0 {
             let mut body = vec![0; length as usize];
@@ -92,6 +108,8 @@ impl Broker {
             Err(error) => {
                 let kind = match error {
                     HttpError::RateLimited => "rate-limited",
+                    HttpError::Denied if self.session.is_some() => "credential-denied",
+                    HttpError::CredentialUnavailable => "credential-unavailable",
                     HttpError::Denied => "denied",
                     _ => "unavailable",
                 };
