@@ -1,11 +1,10 @@
 # Local storage capabilities
 
-Qualification is per mounted path, under the same user, namespace and
-container security profile as the worker. Filesystem brand alone is not a
-support signal. Test with a disposable directory on each candidate mount.
-The capability table below is not the normal acquisition custody support
-matrix. Custody additionally enforces its current device/filesystem profile
-and requires separate durability evidence; see
+Core checks support under the actual service user and mount namespace.
+Filesystem brand alone is not a support signal. The role-specific capabilities
+below are not the acquisition custody support matrix. Normal custody additionally
+enforces a supported device/filesystem profile and tests the backend at startup.
+Operator durability evidence is optional; see
 [deployment limits and qualification](acquisition-cutover.md#deployment-limits-and-qualification).
 
 | Role | Required behavior |
@@ -26,7 +25,7 @@ atomic Broadcast, or hostile-writer safety.
 | tmpfs | Probe passed on the same kernel. Suitable for disposable input/output tests, not the authoritative durable Vault. |
 | ext4 and XFS | Linux documents `O_TMPFILE`, `RENAME_NOREPLACE` and local `flock` for current implementations. Plausible supported capabilities; complete Stashd acceptance on dedicated ext4/XFS volumes has not run here. |
 | ext4 loop volume in hosted CI | The [acquisition gates](acquisition-ci.md) use a disposable 8 GiB ext4 loop volume with an explicit fault-build opt-in. This is process/fault proof, not qualification of a dedicated ext4 device or permission for normal custody on loop storage. |
-| OpenZFS | Linux support is version-sensitive (for example [OpenZFS #14301](https://github.com/openzfs/zfs/issues/14301)). No ZFS volume was available for an acceptance run. A Vault does not require linkable `O_TMPFILE`; a Broadcast destination does. Test each role on the intended dataset, with no nested dataset between staging and the canonical Object. |
+| OpenZFS | [Experimental local OpenZFS](#experimental-local-openzfs) on one SATA HDD is supported for normal custody. Linux capabilities are version-sensitive ([OpenZFS #14301](https://github.com/openzfs/zfs/issues/14301)). A Vault does not require linkable `O_TMPFILE`; a Broadcast destination does. Test each role separately. |
 | Containers and OverlayFS | Syscall probe passed in one rootless Podman OverlayFS writable layer. Bind mounts follow the volume's actual filesystem. An overlay upper layer can disappear with the container; use persistent volumes for deployed Vaults and retained Broadcast destinations. Different upper/lower pairs, FUSE overlay, seccomp and procfs policies are unqualified. |
 | NFS, SMB/CIFS and other network mounts | Unsupported for Vault or Broadcast writes. Shared `flock`/rename visibility, lease loss and unfenced remote writers need independent guarantees; successful local syscalls alone do not qualify a remote filesystem. `O_TMPFILE`/linkability may also be absent. Input reads have no remote snapshot or failover guarantee. |
 
@@ -50,6 +49,94 @@ new supported deployment. See Linux
 [`openat2(2)`](https://man7.org/linux/man-pages/man2/openat2.2.html),
 [`rename(2)`](https://man7.org/linux/man-pages/man2/rename.2.html) and
 [`flock(2)`](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+## Experimental local OpenZFS
+
+For normal use, create a dedicated, native, writable Linux OpenZFS 2.4
+filesystem using the NAS management interface. Keep the Vault outside all
+shares, legacy volumes and database paths. Do not expose nested mounts below
+the Vault. Use a stable service identity, private writable Vault and an
+already durable parent. Run `vault:init` once for a new Vault, inspect with
+`custody:capabilities`, then run `custody:serve` in that same namespace.
+Wait for `synchronized-local` readiness. No operator crash test is needed.
+The separate PCIe NVMe block-filesystem profile remains unchanged.
+
+The [support policy](../src/records_and_archives/custody/storage/zfs.rs)
+is intentionally narrow. It requires a single healthy normal
+disk leaf, direct PCI AHCI/ATA rotational storage, partition 1, 512/4096-byte
+sectors, write-back cache, `ashift=12`, no additional device classes, no
+multi-host mode and `failmode=continue`. Both pool and leaf ashift are checked.
+The writer binds host, pool/dataset/vdev GUIDs and disk WWID. The full
+mount profile also includes kernel/module, controller path, model, firmware,
+partition extent and cache observations; a kernel update alone does not change
+journal ownership. Use case-sensitive POSIX ACLs, no normalization, 128 KiB
+records, LZ4, atime off, checksum on, redundant metadata all, hidden snapshot
+directory, one copy, no clone, encryption, deduplication or ZFS shares. Keep
+replay and flushes enabled. Set `sync=always` and `logbias=latency` on the
+**dedicated Vault dataset**, not the whole pool. `sync=standard` normally
+honours explicit syncs; excluding it is a support boundary, not a finding of
+data loss. `sync=disabled`
+can defeat the application barriers. See [OpenZFS properties](https://openzfs.github.io/openzfs-docs/man/master/7/zfsprops.7.html).
+
+A trusted `/usr/bin/timeout`, `/usr/sbin/zfs` and
+`/usr/sbin/zpool`, visible `/sys`, `/proc`, device metadata and permission for
+read-only queries are required. Do not grant pool administration or expose
+management devices to plugins. Delegate neither raw disk access nor ZFS
+configuration. Keep the dataset and pool configuration stable while serving;
+quiesce before maintenance. Check NAS middleware shares and effective ACLs,
+not just ZFS share properties. A single disk offers no redundancy. Keep
+independent backups.
+
+### Developer evidence, not installation requirements
+
+Use a fresh 0700 scratch directory as a non-root user in an isolated test
+system. Build into separate destinations:
+
+```sh
+cargo build --locked --no-default-features --bin stashd-core --target-dir target/normal
+cargo build --locked --features custody-fault-injection --bin stashd-core --target-dir target/proof
+python3 -B tests/supported_custody.py target/normal/debug/stashd-core "$SCRATCH"
+python3 -B tests/zfs_custody_acceptance.py --disposable-directory "$SCRATCH" \
+  --binary target/normal/debug/stashd-core --fault-binary target/proof/debug/stashd-core
+```
+
+These tests cover ordinary startup and restart, proof separation, ordering,
+process and simulated sync failures, quarantine and first-Asset publication.
+The normal build also preserved a synthetic Filesystem Input on a TrueNAS
+OpenZFS 2.4.3 dataset. Following a source change, orderly restart of the
+isolated authority and database replayed six decisions in two scopes. The
+original and updated Asset exports matched their respective source bytes. This was not a host restart. Separately, an unprivileged Linux
+6.18.71 / OpenZFS 2.4.5 guest on a virtual SATA disk passed the syscall probe.
+An outside observer stopped that **VM**, reimported the pool on a new boot and
+checked the recovered receipt, decision chain, exact bytes, continuation and
+old-grant fencing. A staged decision was absent; an installed decision (without
+a reply), a pre-reply decision and an acknowledged decision survived. Before
+the directory barrier either complete prefix can be legal; this observation
+is not a promise.
+
+A further acknowledged cut retained a copy of the unimported disk. On a
+read-only import of that copy, only activation was visible. Offline `zdb -iiii`
+showed intent-log renames for decision 2 and that scope's head. Normal import
+of the other copy recovered both decisions with the exact externally observed
+receipt and bytes. This distinguishes a replay exercise from a run in which
+the complete journal had already reached a committed transaction group. It
+does not simulate loss of the physical drive's volatile cache.
+
+Separate first-Asset cuts at staged content, version rename,
+root sidecar rename, object rename and observed success showed no exposed
+partial v1; the exported bytes matched after recovery or retry. These checks
+do not establish multi-object transaction recovery or physical durability.
+
+The probe samples administrative state around requests and latches uncertainty
+on observed drift. It cannot fence concurrent administrators, detect a property
+changed and restored between samples, prove the active vdev from a path alone,
+exclude external TrueNAS shares from dataset properties alone, or prove that a
+controller honours flushes. In a separate guest, injected dropped writes
+stalled acceptance without an observed ACK. ZFS still said ONLINE despite
+write errors; counters cleared on reimport. Monitor NAS alerts independently.
+After an I/O failure, stop admission, investigate the device and reconcile
+journal and content before resuming. No claim of bounded response to hung I/O,
+physical power-loss testing or recovery from rollback is implied.
 
 ## Plugin deployment capacity
 

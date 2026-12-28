@@ -171,8 +171,8 @@ reconciliation, custody cancellation, helpers and the single-host supervisor.
 They retain the limits of that evidence; automatic scheduling, wider
 departmental and public paths, and damaged-evidence coverage are not thereby
 complete. The [storage capabilities](storage.md) and
-[custody qualification](acquisition-cutover.md#deployment-limits-and-qualification)
-describe separate deployment checks. [Migration readiness](migration.md)
+[custody startup](acquisition-cutover.md#deployment-limits-and-qualification)
+distinguish required backend checks from optional physical evidence. [Migration readiness](migration.md)
 identifies state that needs operational export/import rather than Vault
 reconstruction.
 

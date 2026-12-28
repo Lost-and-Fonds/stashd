@@ -122,43 +122,51 @@ types with the same JSON representation as the original format.
 
 ## Storage qualification and evidence
 
-`custody:capabilities` reports an **unqualified** profile and a probe that
-has not run. Startup requires service-account-owned confinement and a
-writable, barrier-enabled Btrfs, ext4 or XFS mount. It must resolve to a
-single native PCIe NVMe device, optionally through a linear dm-crypt stack.
-Multi-device Btrfs, loop, virtual/network storage and unknown device
-topologies are refused. Same-mount confinement is enforced below the Vault.
+`custody:capabilities` inspects the existing Vault without opening a writer.
+A supported candidate reports `storage_support: experimental`, `durability:
+unqualified`, `operator_claim: null` and `backend_probe: not-run`. This does
+not certify the hardware or mean an operator experiment is required. See
+[storage support](storage.md) for the supported local block and OpenZFS stacks.
+Unknown topologies are refused. Same-mount confinement is enforced below the Vault.
 Startup independently tests locking from a second description, non-clobber
 rename, directory installation, file/directory sync and byte readback
 before running replay or serving any request. The probe proves these
 capabilities at runtime, not crash durability.
 
-For a qualified deployment, pass `custody:serve --qualification /absolute/path`
-with private service-account-owned JSON containing the exact version-2
-`profile` from `custody:capabilities` and nonempty operator evidence
-references for `process_crash`, `simulated_storage_failure` and
-`abrupt_host_restart`. There is a separate optional `power_loss` reference.
-The profile binds Vault, host, mount/options and block device identity.
-Evidence references are an operator attestation; Core cannot verify the
-physical experiment from a string. A normal binary labels this mode
-`attested-abrupt-host-restart` or `attested-power-loss` as applicable.
-Single old `restart_evidence` manifests are refused. Qualified mode
-rejects fault-injection binaries, and proof journals cannot be promoted by
-supplying a manifest.
+**Normal installation.** Run `custody:serve` without flags. `synchronized-local`
+means the authority uses the supported filesystem's durability contract:
+with intact storage honouring sync, ordering and atomic rename, an ACK must
+survive process failure and abrupt host restart. The host must not acknowledge
+before both payload and decision are durable. A lost reply is uncertain; read
+the receipt after recovery rather than inferring failure. This is not a
+claim that an individual disk, controller or power supply has been tested.
+`custody:request '{"op":"status"}'` reports the successful backend probe,
+recovery counts, uncertainty, quarantined scopes and any operator claim.
 
-Qualify on disposable data on the actual stack, including its controller,
-cache and flush configuration. For the restart case, interrupt the host
-abruptly at decision boundaries; independently verify exact bytes and
-decisions for every observed acknowledgement, safe treatment of the
-uncertain tail, and refusal of stale grants. Record genuine power
-interruption separately. Changes to the storage stack require qualification
-again; an operator must also invalidate evidence after material changes
-that a mount fingerprint cannot observe.
+**Optional evidence.** Only pass `--qualification /absolute/path` to report
+an actual operator experiment. The private service-owned JSON must contain
+the exact format-3 `profile` captured in the service namespace with its
+configured limits, plus nonempty evidence references for `process_crash`,
+`simulated_storage_failure` and `abrupt_host_restart`. Include `power_loss`
+only with separate evidence. Invalid or mismatched files fail closed. Status
+reports `operator_claim` as `attested-abrupt-host-restart` or
+`attested-power-loss`, otherwise null. These are statements by the operator,
+not facts verified from reference strings. They cannot broaden storage support,
+change ordering or retroactively certify any receipt. Withdraw stale claims.
+
+New normal journals bind host and storage independently of optional evidence.
+For a legacy attested journal, supply the matching original manifest on the
+first startup to transition from the host-only binding. Keep the original
+binary, manifest and backup together; do not alternate writers across this
+change. Proof journals cannot transition to normal operation.
+
+**Developer verification.** Use disposable fixtures for process and storage
+faults, replay and independent byte/decision comparisons. These tests inform
+support policy; they are not installation steps or physical claims.
 
 The feature-gated `--proof` mode uses the same writes and barriers, reports
 `process-crash-proof` on every reply, and cannot be opened later as a
-qualified journal. No host reboot or power-loss trial was run for this
-milestone. No qualified deployment attestation ships with it.
+normal journal. No deployment attestation ships with Core.
 
 ```sh
 mkdir -p .local

@@ -123,14 +123,16 @@ do not automatically promote a contained legacy acquisition.
 
 ## Deployment limits and qualification
 
-Normal custody startup currently accepts a writable, barrier-enabled Btrfs,
-ext4 or XFS mount backed by one native PCIe NVMe device, optionally through
-a linear dm-crypt stack. Other device topologies and filesystems are refused
-by the [storage profile check](../src/records_and_archives/custody/storage.rs).
-A successful syscall capability probe does not override that policy or the
-actual-storage abrupt-restart qualification requirement. The
-[hosted CI loop-volume opt-in](acquisition-ci.md) is confined to fault-proof
-binaries and does not qualify a normal deployment.
+Use `custody:capabilities` under the intended service account, then start a
+normal build with `custody:serve`. Wait for `ready` and `synchronized-local`.
+No interruption, evidence file or separate certification is required. The
+[storage profile check](../src/records_and_archives/custody/storage.rs)
+accepts barrier-enabled Btrfs, ext4 or XFS on one native PCIe NVMe device
+(optionally through linear dm-crypt), or the [experimental single-disk
+OpenZFS profile](storage.md#experimental-local-openzfs). Unsupported stacks
+are refused even with a manifest. Startup independently verifies actual
+storage operations and recovers the journal before acknowledging anything.
+The [hosted CI loop-volume opt-in](acquisition-ci.md) is test-only.
 
 On the authority set `STASHD_CUSTODY_MAX_ENTRIES` (1–8,192, default
 2,048), `STASHD_CUSTODY_MAX_BYTES` (128 KiB–256 GiB, default 64 GiB), and
@@ -156,11 +158,10 @@ service-owned and cannot be group- or world-writable. The custody
 journal, its sockets and its prepared payloads require private permissions.
 Check ownership and permissions on a legacy Vault during quiescence.
 
-The qualification labels describe matching operator attestations, not
-independent confirmation of their experiments. Local tests exercised
-capability probes, process death, injected failures, and real PostgreSQL
-outage. No abrupt host restart, physical I/O failure, or power cut was
-demonstrated by this work.
+Optional [operator evidence](acquisition-custody-authority.md#storage-qualification-and-evidence)
+is reported separately from the acknowledgement contract. Never promote a
+proof journal. Do not use a failed or missing evidence check as a reason to
+ignore a storage fault. Stop admission and reconcile before resuming.
 
 ## Process witnesses
 

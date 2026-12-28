@@ -135,9 +135,9 @@ the sequence below does not identify today's remaining backlog.
    can reclaim accepted copies. Prove faults between custody, candidate
    sealing, OCFL publication, projection and release. Until then, accepted
    copies remain retained and budgeted.
-5. **Enable only after qualification and the new fault proof.** On the
-   exact writable Vault deployment, require real abrupt-host-restart
-   evidence, migrate reconciled history, exercise PostgreSQL outages and
+5. **Original cutover plan (superseded).** Per-installation host interruption
+   is no longer required; see [current storage support](storage.md). The
+   migration and developer checks remain: reconcile history, exercise PostgreSQL outages and
    cutover races, and verify both legacy code paths can no longer install
    new seals. At this stage v0.20 callbacks and source/expectation validation
    were a later integration boundary; their implemented scope and remaining
