@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use super::capacity::{Admission, CapacityConfig};
 use super::helper::Helpers;
-use super::http::{Http, HttpConfig};
+use super::http::{HttpConfig, SharedHttp};
 use super::packages::Packages;
 use super::progressive::Session as Progressive;
 use super::staging::{Adopted, Response, Staging, handle};
@@ -337,6 +337,7 @@ async fn invoke(
     stop: impl Future<Output = Result<()>> + Send,
 ) -> Result<Invocation> {
     let method = request.method();
+    let complete = matches!(&request, InputRequest::Discover(params) if matches!(params.request.intent, stashd_protocol::input_world::input_plugin::DiscoveryIntent::Complete));
     let maximum = match &services {
         Services::Progressive(_) => progressive_invocation_limit(),
         _ => Duration::from_secs(60),
@@ -355,7 +356,7 @@ async fn invoke(
         let http = if method == InputMethod::CanResolve {
             None
         } else {
-            http_config.grant(&input, &selected, &component)?
+            http_config.grant(&input, &selected, &component, complete)?
         };
         Ok::<_, Error>((input, http))
     })
@@ -378,7 +379,9 @@ async fn invoke(
     }
     let params = request.encode(
         progressive,
-        http.as_ref().map_or_else(Vec::new, Http::credentials),
+        http.as_ref().map_or_else(Vec::new, |grant| {
+            grant.credentials(method == InputMethod::Acquire)
+        }),
     )?;
     let mut admission = telemetry::measure(
         Activity::PluginAdmission,
@@ -413,8 +416,10 @@ async fn invoke(
     };
     let root = input.root;
     let exe = Path::new("/plugin").join(input.executable);
+    let http = http.map(|grant| std::sync::Arc::new(tokio::sync::Mutex::new(grant)));
     let mut helpers = Helpers::new(
         root.clone(),
+        http.clone(),
         admission
             .as_ref()
             .map(|admission| admission.placement.try_clone())
@@ -426,6 +431,8 @@ async fn invoke(
         &[],
         admission.as_ref().map(|a| &a.placement),
         None,
+        None,
+        AddressSpace::Standard,
     )?;
     crate::operations::capacity::external_started();
     // The launcher is already a member of the reserved group by the time
@@ -449,7 +456,7 @@ async fn invoke(
     drop(ready);
     let invocation = Uuid::new_v4().simple().to_string();
     let result = tokio::select! {
-        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_mut(), &mut helpers)) => {
+        response = tokio::time::timeout(deadline, exchange(&mut child, method, params, &invocation, services, http.as_ref(), &mut helpers)) => {
             response.map_err(|_| Error::msg("Plugin invocation timed out")).and_then(|value| value)
         }
         _ = async {
@@ -486,7 +493,8 @@ async fn invoke(
     let result = result?;
     if let Outcome::Error(PluginError::RateLimited(detail)) = &result
         && detail.retryable
-        && let Some(until) = http.and_then(|http| http.blocked_until)
+        && let Some(grant) = http
+        && let Some(until) = grant.lock().await.blocked_until
     {
         return Err(ProviderWait(until).into());
     }
@@ -608,12 +616,19 @@ pub(super) async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Chi
     Ok(())
 }
 
+pub(super) enum AddressSpace {
+    Standard,
+    Sparse,
+}
+
 pub(super) fn sandbox(
     root: &Path,
     executable: &Path,
     arguments: &[String],
     placement: Option<&File>,
     helper_status: Option<BorrowedFd<'_>>,
+    helper_http: Option<BorrowedFd<'_>>,
+    memory: AddressSpace,
 ) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
     let (reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
@@ -628,10 +643,19 @@ pub(super) fn sandbox(
         .transpose()?;
     let supervisor_fd = supervisor.as_ref().map(AsRawFd::as_raw_fd);
     let helper_fd = helper_status.map(|fd| fd.as_raw_fd());
+    let http_fd = helper_http.map(|fd| fd.as_raw_fd());
     let mut command = Command::new("/usr/bin/prlimit");
+    match memory {
+        AddressSpace::Standard => command.arg("--as=536870912"),
+        // Some runtimes reserve a large inaccessible arena. Bound the virtual
+        // reservation separately; retain a data limit and cgroup accounting.
+        AddressSpace::Sparse if placement.is_some() && helper_fd.is_some() && http_fd.is_some() => {
+            command.args(["--as=68719476736", "--data=536870912"])
+        }
+        AddressSpace::Sparse => return Err(Error::msg("Sparse memory requires a bounded helper")),
+    };
     command
         .args([
-            "--as=536870912",
             "--cpu=60",
             "--fsize=16777216",
             "--nofile=64",
@@ -692,6 +716,11 @@ pub(super) fn sandbox(
         ]);
     if let (Some(supervisor_fd), Some(helper_fd)) = (supervisor_fd, helper_fd) {
         use crate::helper_supervisor::{ENTRY, PATH};
+        if let Some(fd) = http_fd {
+            command
+                .args(["--setenv", "STASHD_HTTP_FD"])
+                .arg(fd.to_string());
+        }
         command
             .arg("--ro-bind-fd")
             .arg(supervisor_fd.to_string())
@@ -727,9 +756,16 @@ pub(super) fn sandbox(
             }
             // Bubblewrap consumes the launch FDs and passes the status FD to the
             // trusted helper supervisor; it is closed before the tool execs.
-            for fd in [Some(info_fd), Some(gate_fd), supervisor_fd, helper_fd]
-                .into_iter()
-                .flatten()
+            // Only an opted-in helper inherits a socket to the bounded HTTP broker.
+            for fd in [
+                Some(info_fd),
+                Some(gate_fd),
+                supervisor_fd,
+                helper_fd,
+                http_fd,
+            ]
+            .into_iter()
+            .flatten()
             {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
@@ -767,7 +803,7 @@ async fn exchange(
     params: Box<RawValue>,
     invocation: &str,
     mut services: Services<'_, impl CommitDiscovery + Send>,
-    mut http: Option<&mut Http>,
+    http: Option<&SharedHttp>,
     helpers: &mut Helpers,
 ) -> Result<Outcome<InputSuccess, PluginError>> {
     let mut send = child
@@ -1010,9 +1046,7 @@ async fn exchange(
                             }
                             _ => &mut io,
                         };
-                        let result = staging
-                            .call(wire_method, params, bytes_limit, http.as_deref_mut())
-                            .await?;
+                        let result = staging.call(wire_method, params, bytes_limit, http).await?;
                         match result {
                             Response::Encoded(value) => {
                                 write_frame(&mut send, limit, callback(&id, invocation, value))

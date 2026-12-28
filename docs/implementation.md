@@ -41,6 +41,14 @@ verified a bounded YouTube port with an unpublished Rust SDK and mediated
 HTTPS. This was a local interoperability test, not a live provider check,
 an SDK release or deployment qualification.
 
+The later [native Input evidence](https://github.com/Lost-and-Fonds/youtube/blob/aa928440a54f02a4c0ff2d8f752c51af850ac1c1/native/RECONCILIATION.md#accepted-single-video-trial--28-december-2026-nzdt)
+distinguishes two real captures of one video from two metadata-only channel
+enumerations. These use different exact package and SDK revisions. The current
+Input needs post-0.1.0 SDK capabilities pinned in its own lockfile; no SDK is
+loaded from the workspace. See [runtime and archive](acquisition-v020.md#runtime-and-archive)
+for explicit revision transitions and [storage](storage.md) for synchronized
+publication and its measured limits.
+
 ## Mission
 
 Stashd Core is the primary native Rust and Laravel Rust application. The

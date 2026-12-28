@@ -186,12 +186,9 @@ impl Publication<'_> {
         let stage_handle = File::open(stage.path())?;
         let mut state = BTreeMap::<String, Vec<String>>::new();
         for (logical, payload) in files {
-            let (mut input, digest): (Box<dyn io::Read>, String) = match payload {
-                Payload::Acquired { file, evidence } => (Box::new(file), evidence.digest),
-                Payload::Record(bytes) => {
-                    let digest = sha512(&bytes);
-                    (Box::new(io::Cursor::new(bytes)), digest)
-                }
+            let digest = match &payload {
+                Payload::Acquired { evidence, .. } => evidence.digest.clone(),
+                Payload::Record(bytes) => sha512(bytes),
             };
             if let Entry::Vacant(entry) = inventory.manifest.entry(digest.clone()) {
                 let physical = format!("content/{logical}");
@@ -201,7 +198,14 @@ impl Publication<'_> {
                     .write(true)
                     .create_new(true)
                     .open(staged)?;
-                io::copy(&mut input, &mut output)?;
+                match payload {
+                    // Keep both Files concrete so io::copy can use kernel offload.
+                    // Erasing the reader issued a synchronous write per 8 KiB.
+                    Payload::Acquired { mut file, .. } => {
+                        io::copy(&mut file, &mut output)?;
+                    }
+                    Payload::Record(bytes) => output.write_all(&bytes)?,
+                }
                 drop(output);
                 verify_file(&stage_handle, &physical, &digest)?;
                 entry.insert(vec![format!("{version}/{physical}")]);

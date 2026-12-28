@@ -20,6 +20,7 @@ pub(super) async fn admission(
     tx: &mut AnyTransaction<'_>,
     run: RunId,
     vault: &str,
+    selected: Option<&SourceId>,
 ) -> Result<(Admission, Vec<Candidate>)> {
     let input: Admission = Input::query()
         .join("discovery_runs", DiscoveryRun::input_id.eq(Input::id))
@@ -92,8 +93,12 @@ pub(super) async fn admission(
         .await?
         .unwrap_or(0);
     let fresh = (super::MAX_OUTSTANDING - outstanding).max(0) as u64;
-    let rows = with_catalogue(DiscoveryItem::query().filter(DiscoveryItem::run_id.eq(run)))
-        .left_join("acquisitions", observation_join());
+    // Scope both new work and retries, not the run-wide capacity or conflict checks.
+    let mut observations = DiscoveryItem::query().filter(DiscoveryItem::run_id.eq(run));
+    if let Some(source) = selected {
+        observations = observations.filter(DiscoveryItem::source_id.eq(source));
+    }
+    let rows = with_catalogue(observations).left_join("acquisitions", observation_join());
     let retries = rows
         .clone()
         .left_join(
@@ -175,9 +180,16 @@ pub(super) async fn save(
     Ok(())
 }
 
-pub(super) async fn first(tx: &mut AnyTransaction<'_>, run: RunId) -> Result<Option<AssignmentId>> {
-    let query = AcquisitionRow::query()
-        .filter(AcquisitionRow::run_id.eq(run))
+pub(super) async fn first(
+    tx: &mut AnyTransaction<'_>,
+    run: RunId,
+    selected: Option<&SourceId>,
+) -> Result<Option<AssignmentId>> {
+    let mut rows = AcquisitionRow::query().filter(AcquisitionRow::run_id.eq(run));
+    if let Some(source) = selected {
+        rows = rows.filter(AcquisitionRow::source_id.eq(source));
+    }
+    let query = rows
         .order_by(AcquisitionRow::source_id.asc())
         .limit(1)
         .select_column(AcquisitionRow::assignment_id);

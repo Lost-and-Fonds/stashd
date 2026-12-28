@@ -43,14 +43,20 @@ struct Acquisition {
     retry_of: Option<ScopeId>,
 }
 
-pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> Result<Value> {
+pub async fn admit_acquisition(
+    run: &str,
+    root: PathBuf,
+    priority: Priority,
+    source_id: Option<String>,
+) -> Result<Value> {
     let run = RunId(Uuid::parse_str(run)?);
+    let selected = source_id.map(SourceId);
     let vault = task::spawn_blocking(move || {
         Ok::<_, Error>(Vault::open(&root)?.identity().urn().to_owned())
     })
     .await??;
     db::transaction(async |tx| {
-        let (admission, rows) = persistence::admission(tx, run, &vault).await?;
+        let (admission, rows) = persistence::admission(tx, run, &vault, selected.as_ref()).await?;
         let kind = match admission.component { Component::Filesystem => ACQUISITION, Component::External => EXTERNAL_ACQUISITION };
         let mut admitted = 0;
         for row in rows {
@@ -67,7 +73,10 @@ pub async fn admit_acquisition(run: &str, root: PathBuf, priority: Priority) -> 
                 admitted += 1;
             }
         }
-        let first = persistence::first(tx, run).await?;
+        let first = persistence::first(tx, run, selected.as_ref()).await?;
+        if selected.is_some() && first.is_none() {
+            return Err(Error::msg("Source not observed in this Run or no acquisition capacity available"));
+        }
         Ok(json!({"run_id":run,"assignment_id":first,"first_assignment_id":first,"new_sources":admitted}))
     }).await
 }

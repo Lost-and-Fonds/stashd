@@ -38,6 +38,16 @@ the exact saved source selection and observation to the capture scope. Asset
 identity is derived from the Item, producer namespace, and semantic Asset key.
 The component key is scoped to that Asset; neither key is used as a path.
 
+To adopt a reviewed, identity-compatible v0.20 revision **for future Runs**,
+repeat the configuration command with the new revision and `--replace-input INPUT_ID`.
+This is an explicit operator assertion of source-ID compatibility. Core probes and
+resolves the new package, locks the existing Input against admission, requires the
+same plugin, component, non-null producer namespace and exact resolved identity,
+and rejects a conflicting pin or unfinished non-abandoned discovery. A revision
+change clears the opaque refresh baseline but retains the Input and its catalogue.
+Existing Demands retain their immutable package selection; keep the old packages.
+Omitting the option continues to configure revisions independently.
+
 Operations offers work and records Attempts. Vault custody activates the offer,
 orders expectations and confirmation, and decides each acceptance after verifying
 private prepared bytes. A response can be lost after the durable journal write.
@@ -82,6 +92,33 @@ ID. The worker drains stdio independently of polls and bounds diagnostic
 spooling at 16 MiB per stream, using reservation storage for transferred
 stdout. The progressive invocation wall limit is 30 minutes, the helper wall
 limit is 15 minutes, and the existing per-process CPU limit is 60 seconds.
+
+An approved helper remains offline by default. For progressive
+acquisition, an operator can additionally opt a named helper into the
+[private HTTP broker](storage.md#plugin-http-grants) on the exact installed
+revision/component. The helper can then use Core's existing mediated HTTPS
+transport without a routable network namespace. This does not grant helper
+credentials, a discovery helper or an additional plugin RPC capability.
+A separate `helper_credential` policy can bind one optional slot to an exact
+trusted filter command and environment name. Only its broker can dispatch
+authenticated requests, only to the primary origin. No credentialed writer
+helper, bearer combination or additional authenticated origin is supported.
+The broker runs inside the helper lifecycle: teardown drops pending requests
+and response allocations, including when a helper has stopped reading.
+On 28 December 2026 NZDT the [isolated live Input trial](https://github.com/Lost-and-Fonds/youtube/blob/63eb2f0a8933efff55997157c14ebf93253c68aa/native/RECONCILIATION.md#accepted-single-video-trial--28-december-2026-nzdt) exercised Core `179bd9e39ce0103ae08bc1a1734d0ad1ed2f66d0`, SDK `52bbf4e43cbf0c33e7e5fd6d2481d4b482db752a`, Plugin API `b33c7d9cc9ec0c7cd609aff2900c3652f379d323` and YouTube `4a23c561e457265554c8479a588fbd2ca17fa144`, installed revision `b70ccb530b541cc24ae1903d3d051dd571e509f34fa6fb793befe3616d6ea87b`. A normal worker with private host/status counters and then the unmodified worker each acquired one selected source through synchronized custody. Three accepted components per transaction, six byte-checked exports, exact Item and two Asset pins at v1 then v2, unchanged v1 payload paths and released transactions. The repeat downloaded the bytes again. This is not storage qualification. The first publication sample measured 8,519,680 bytes in 1,040 writes over 55 s on synchronous storage. Total acquisition worker times were 662.160 s and 62.722 s, not isolated publication timings.
+
+A separate `sparse_memory_filter` opt-in accommodates a trusted runtime's
+large virtual reservations, not additional resident memory. Only the exact
+reviewed filter command can use this profile; see [grant limits](storage.md#plugin-http-grants).
+
+A separate [complete discovery key](storage.md#plugin-http-grants) can bind
+an optional credential to a pinned HTTPS API origin. It is not a playback
+credential. The [installed history test](https://github.com/Lost-and-Fonds/youtube/blob/2241bfcb548f5f24c83f35ea3e2875a408dd7d9d/native/tests/history.py)
+exercises this with synthetic credentials, the anonymous alternative and
+continuation recovery. The live 225-Item catalogue used anonymous enumeration;
+it did not exercise a real API key or admit acquisition. See the
+[publication profile](storage.md#synchronous-ocfl-publication-profile-28-december-2026-nzdt)
+for the later removal of the erased-reader copy bottleneck.
 
 ### Staging invariants
 
@@ -146,7 +183,7 @@ grants after the public process is cut.
 | Durable verified checkpoint, receipt replay, continuation and settlement ordering | Vault grant, preparation, journal and `validate_terminal`; artifact-free terminal parsing in `src/plugins/progressive.rs` | Public and direct custody suite: worker and peer death, package/SQL absence, lost checkpoint reply, cancellation, complete, partial and indeterminate coverage | Verification: alternate evidence shapes lack dedicated public peers. Host restart survival relies on supported, intact storage honouring syncs; operator-specific experiments are optional. |
 | Recoverable partial preservation, exact archive pins and release | `custody/progressive_publication.rs`, `transactions.rs`, `input:reconcile-acquisition` | Watermark snapshots, later exact pins, independent OCFL inventory and publication fault injection | Limit: archive recovery works without SQL; reconstructing lost Operations history still requires backup. Archive format and scheduler details are Core policy. |
 | Host-mediated HTTP and credentials, owned request/response streams | `src/plugins/{http,staging}.rs`; existing component binding and HTTPS policy | `tests/plugin_http_acceptance.py`: pinned TLS, revocation/rotation, range headers, typed errors and owned upload | Implementation: one primary binding, with optional [anonymous download origins](storage.md#plugin-http-grants) for progressive Acquisition; raw `input-host.open-credential` always denies. Limit: hard 16 MiB buffered upload budget; `maximum_transfer_bytes` can raise the response budget for v0.20. |
-| Helper resources, output writer transfer, terminal events, cancellation observation and credentials | `src/plugins/{helper,rpc,staging}.rs`, private `src/helper_supervisor.rs` and existing sandbox/cgroup placement | Pinned helper event, ownership and lifecycle cases; separate worker-death, launch-failure and signal-vs-exit tests | Implementation: v0.20 acquisition only; helper credentials always deny. Spool and time bounds are host policy. |
+| Helper resources, output writer transfer, terminal events, cancellation observation and credentials | `src/plugins/{helper,rpc,staging}.rs`, private `src/helper_supervisor.rs` and existing sandbox/cgroup placement | Pinned helper event, ownership and lifecycle cases; separate worker-death, launch-failure and signal-vs-exit tests | Implementation: v0.20 acquisition only; one optional helper binding with policy, command and session rechecks (`src/plugins/http.rs` tests). Spool and time bounds are host policy. |
 | Broadcast collection, invocation Asset grants/ranges, reporter, publication and operation | No external `broadcast-plugin` dispatcher; native Broadcast is a separate Core path | `tests/broadcast_acceptance.py` exercises native publication | Architectural gap in external host coverage. Native acceptance does not exercise the Plugin API Broadcast world. |
 | Enrichment capability discovery/configuration and execution, Asset grants and derived-output adoption | No external `enrichment-plugin` dispatcher | API vectors only | Architectural gap in external host coverage. |
 | One-shot Collection Export lifecycle, negotiated frame bounds and host-only artifact limit | No external `collection-export-plugin` dispatcher | API vectors only | Architectural gap in external host coverage. |
@@ -300,7 +337,7 @@ traces, plus the helper vectors. It validates the API's reference artifacts.
 | Lost ACK, compatible/incompatible Resume, kept receipts, partial and indeterminate settlement, publication recovery | Pinned `trace` vectors through real RPC, fault pauses and Vault/OCFL audit |
 | Helper stdout/stderr, arbitrary bytes, frame splitting, zero/nonzero exit, cancel and EOF | Pinned helper event cases, including the 4 KiB frame limit |
 | Helper ownership, activity, writer return, descendant and worker death | Pinned helper ownership, start failure, lifecycle and 1 GiB writer-return cases; separate public lost-start-ACK recovery |
-| Helper interleaving, slow consumer, timeout, stream failure, child crash, late cancellation and credential mediation | Public helper event vectors include terminal failure, cancellation, and timeout; exact one-hour case uses a proof-only deadline; helper credentials remain outside this Core profile |
+| Helper interleaving, slow consumer, timeout, stream failure, child crash, late cancellation and credential mediation | Public helper event vectors include terminal failure, cancellation, and timeout; exact one-hour case uses a proof-only deadline; explicit filter session tested separately from anonymous vectors; other helper credentials denied |
 
 ### Running the canonical vectors against Core
 

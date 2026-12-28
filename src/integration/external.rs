@@ -4,7 +4,7 @@ use std::time::Duration;
 use laravel::db::{self, AnyTransaction, IntoExpr};
 use laravel::model::{BelongsTo, Model, model};
 use laravel::{Error, Result};
-use laravel_postgres::{self as pg, Insert, ProjectExt, Update};
+use laravel_postgres::{self as pg, Insert, ProjectExt, SelectExt, Update, Wait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -72,6 +72,7 @@ pub async fn configure_external(
     component: String,
     reference: String,
     producer_namespace: Option<String>,
+    replace_input: Option<InputId>,
 ) -> Result<Value> {
     let packages = Packages::open(&store)?;
     let progressive = packages.progressive_input(&plugin, &revision, &component)?;
@@ -129,6 +130,15 @@ pub async fn configure_external(
     let identity = EncodedToken::encode(&id)?;
     let key = Sha256::digest(identity.0.as_bytes()).to_vec();
     db::transaction(async |tx| {
+        if let Some(input) = replace_input {
+            Input::query()
+                .filter(Input::id.eq(input))
+                .no_key_update_of(Input::META.table, Wait::Block)?
+                .on(tx)?
+                .select_one_as::<Input>()
+                .await?
+                .ok_or_else(|| Error::msg("Replacement Input not found"))?;
+        }
         pg::share_row_exclusive(&[ExternalInputPin::META.table])?.on(tx)?.statement().await?;
         let saved = ExternalInputPin::query().filter(
             ExternalInputPin::plugin.eq(&plugin) & ExternalInputPin::revision.eq(&revision)
@@ -136,6 +146,60 @@ pub async fn configure_external(
                 & ExternalInputPin::resolved.eq(&identity),
         );
         let saved = pg::compile(&saved)?.on(tx)?.select_one_as::<ExternalInputPin>().await?;
+        if let Some(input) = replace_input {
+            let target = pg::compile(&ExternalInputPin::query().filter(
+                ExternalInputPin::input_id.eq(input),
+            ))?
+                .on(tx)?
+                .select_one_as::<ExternalInputPin>()
+                .await?
+                .ok_or_else(|| Error::msg("Replacement Input pin not found"))?;
+            if target.plugin != plugin
+                || target.component != component
+                || target.resolved.0 != identity.0
+                || target.resolved_key != key
+                || target.producer_namespace != producer_namespace
+                || producer_namespace.is_none()
+            {
+                return Err(Error::msg(
+                    "Replacement Input requires identical plugin, component, resolved identity and producer namespace",
+                ));
+            }
+            if saved.as_ref().is_some_and(|pin| pin.input_id != input) {
+                return Err(Error::msg(
+                    "Another Input is already configured for the new revision",
+                ));
+            }
+            let unfinished = DiscoveryRun::query()
+                .filter(
+                    DiscoveryRun::input_id.eq(input)
+                        & DiscoveryRun::coverage.is_null()
+                        & DiscoveryRun::abandoned_at.is_null(),
+                )
+                .select_column(DiscoveryRun::id)
+                .limit(1);
+            if !pg::compile(&unfinished)?
+                .on(tx)?
+                .select_as::<RunId>()
+                .await?
+                .is_empty()
+            {
+                return Err(Error::msg(
+                    "Finish or abandon Discovery before replacing Input revision",
+                ));
+            }
+            if target.revision != revision {
+                Update::new()
+                    .set(ExternalInputPin::revision, &revision)
+                    .set(ExternalInputPin::refresh_state, &None::<EncodedToken>)
+                    .filter(ExternalInputPin::input_id.eq(input))
+                    .statement()?
+                    .on(tx)?
+                    .update()
+                    .await?;
+            }
+            return Ok(json!({"id":input,"kind":"input","component":"external","plugin":plugin,"revision":revision,"entrypoint":component,"resolved":id,"producer_namespace":producer_namespace}));
+        }
         let input = match saved {
             Some(saved) if saved.producer_namespace == producer_namespace => saved.input_id,
             Some(_) => return Err(Error::msg("Pinned Input already belongs to a different producer namespace")),

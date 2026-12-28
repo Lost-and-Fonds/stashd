@@ -721,10 +721,11 @@ async fn discoveries(
     Ok(())
 }
 
-/// Admit a bounded refill of per-file acquisition work from a finished Run.
+/// Admit a bounded refill, or only the specified source from input:discoveries.
 #[command("input:acquire")]
 async fn acquire_input(
     run: Uuid,
+    #[arg(long)] source_id: Option<String>,
     #[arg(long)] interactive: bool,
     config: Section<ArchiveConfig>,
     console: &mut Console,
@@ -735,9 +736,14 @@ async fn acquire_input(
         Priority::Routine
     };
     console.line(
-        crate::integration::admit_acquisition(&run.to_string(), config.root()?, priority)
-            .await?
-            .to_string(),
+        crate::integration::admit_acquisition(
+            &run.to_string(),
+            config.root()?,
+            priority,
+            source_id,
+        )
+        .await?
+        .to_string(),
     );
     Ok(())
 }
@@ -1014,6 +1020,7 @@ async fn create_external_input(
     component: String,
     reference: String,
     #[arg(long)] producer_namespace: Option<String>,
+    #[arg(long)] replace_input: Option<InputId>,
     config: Section<PluginConfig>,
     console: &mut Console,
 ) -> Result<()> {
@@ -1024,6 +1031,7 @@ async fn create_external_input(
         component,
         reference,
         producer_namespace,
+        replace_input,
     )
     .await?;
     console.line(input.to_string());

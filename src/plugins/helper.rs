@@ -16,13 +16,17 @@ use stashd_protocol::input_world::io_host::{
     HelperTerminal, StartHelperParams, StartHelperReply,
 };
 use stashd_protocol::rpc::{DecimalU64, Outcome, Payload};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
+mod broker;
+use super::http::{SessionStamp, SharedHttp};
 use super::progressive::Session;
-use super::rpc::{TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace};
+use super::rpc::{
+    AddressSpace, TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace,
+};
 use super::staging::{Staging, Stream, TransferredWriter};
 use crate::helper_supervisor::{EXITED, FAILED, STARTED};
 use crate::records_and_archives::custody::StagingAllocation;
@@ -41,6 +45,7 @@ struct HelperConfig {
 pub(super) struct Helpers {
     root: PathBuf,
     placement: Option<File>,
+    http: Option<SharedHttp>,
     live: HashMap<String, Helper>,
 }
 
@@ -77,9 +82,10 @@ enum Terminal {
 }
 
 impl Helpers {
-    pub(super) fn new(root: PathBuf, placement: Option<File>) -> Self {
+    pub(super) fn new(root: PathBuf, http: Option<SharedHttp>, placement: Option<File>) -> Self {
         Self {
             root,
+            http,
             placement,
             live: HashMap::new(),
         }
@@ -170,9 +176,11 @@ impl Helpers {
             .transpose()?;
         let config = laravel::config();
         let approved = config.section::<HelperConfig>();
-        if !params.credentials.is_empty() {
-            return Ok(Outcome::Error(HelperError::CredentialDenied));
-        }
+        let requested = match params.credentials.as_slice() {
+            [] => None,
+            [binding] if writer.is_none() && self.http.is_some() => Some(binding),
+            _ => return Ok(Outcome::Error(HelperError::CredentialDenied)),
+        };
         if !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_+-".contains(&byte))
@@ -237,12 +245,50 @@ impl Helpers {
         let (status, report) = UnixStream::pair()?;
         status.set_nonblocking(true)?;
         let mut status = tokio::net::UnixStream::from_std(status)?;
+        let mut launch_data = Vec::new();
+        let mut memory = AddressSpace::Standard;
+        let (broker, endpoint) = if let (Some(http), Some(disk)) =
+            (&self.http, &session.staging.disk)
+            && {
+                let grant = http.lock().await;
+                grant.permits_helper(name)
+            } {
+            let grant = http.lock().await;
+            if writer.is_none() {
+                memory = match grant.filter_memory(name, &params.args).await {
+                    Ok(profile) => profile,
+                    Err(error) => return Ok(Outcome::Error(error)),
+                };
+            }
+            let stamp = if let Some(binding) = requested {
+                let environment = match grant.helper_environment(name, &params.args, binding).await
+                {
+                    Ok(value) => value,
+                    Err(error) => return Ok(Outcome::Error(error)),
+                };
+                launch_data = serde_json::to_vec(&environment)?;
+                if launch_data.len() >= 128 * 1024 {
+                    return Ok(Outcome::Error(HelperError::CredentialUnavailable));
+                }
+                Some(SessionStamp::new(&environment.value))
+            } else {
+                None
+            };
+            let (service, endpoint) = broker::Broker::pair(http.clone(), disk.clone(), stamp)?;
+            (Some(service), Some(endpoint))
+        } else if requested.is_some() {
+            return Ok(Outcome::Error(HelperError::CredentialDenied));
+        } else {
+            (None, None)
+        };
         let (mut child, info, ready) = match sandbox(
             &self.root,
             &executable,
             &params.args,
             self.placement.as_ref(),
             Some(report.as_fd()),
+            endpoint.as_ref().map(AsFd::as_fd),
+            memory,
         ) {
             Ok(launched) => launched,
             Err(_) => {
@@ -252,6 +298,7 @@ impl Helpers {
             }
         };
         drop(report);
+        drop(endpoint);
         let launcher = child.id().ok_or(TeardownFailed)?;
         let namespace =
             match tokio::time::timeout(DRAIN_TIMEOUT, namespace_pidfd(info, launcher)).await {
@@ -264,8 +311,13 @@ impl Helpers {
                 }
             };
         drop(ready);
+        let handshake = async {
+            status.write_all(&launch_data).await?;
+            status.shutdown().await?;
+            status.read_u8().await
+        };
         if !matches!(
-            tokio::time::timeout(DRAIN_TIMEOUT, status.read_u8()).await,
+            tokio::time::timeout(DRAIN_TIMEOUT, handshake).await,
             Ok(Ok(STARTED))
         ) {
             stop_namespace(&namespace, &mut child).await?;
@@ -277,7 +329,13 @@ impl Helpers {
         let digest = Uuid::new_v4().simple().to_string();
         let capture = output.clone();
         let process = task::spawn(run(
-            child, namespace, status, capture, signal, input, writer,
+            child,
+            namespace,
+            status,
+            capture,
+            signal,
+            (input, writer),
+            broker,
         ));
         self.live.insert(
             digest.clone(),
@@ -398,8 +456,8 @@ async fn run(
     mut status: tokio::net::UnixStream,
     output: Arc<Output>,
     mut cancel: watch::Receiver<bool>,
-    input: Option<Stream>,
-    writer: Option<TransferredWriter>,
+    (input, writer): (Option<Stream>, Option<TransferredWriter>),
+    broker: Option<broker::Broker>,
 ) -> Result<()> {
     let stdin = child.stdin.take().expect("helper stdin");
     let stdout = child.stdout.take().expect("helper stdout");
@@ -449,6 +507,7 @@ async fn run(
         _ = cancel.wait_for(|cancelled| *cancelled) => Err(Terminal::Cancelled),
         _ = failure_signal.wait_for(|failed| *failed) => Err(Terminal::Failed("Helper stream failed")),
         _ = tokio::time::sleep(deadline) => Err(Terminal::TimedOut),
+        _ = broker::serve(broker) => Err(Terminal::Failed("Helper HTTP channel failed")),
     };
     {
         let mut state = output.state.lock().expect("helper output state");

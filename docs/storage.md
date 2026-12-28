@@ -138,6 +138,21 @@ After an I/O failure, stop admission, investigate the device and reconcile
 journal and content before resuming. No claim of bounded response to hung I/O,
 physical power-loss testing or recovery from rollback is implied.
 
+### Synchronous OCFL publication profile (28 December 2026 NZDT)
+
+The [live sample](acquisition-v020.md) reported 8,192 bytes per write at 154,903 bytes/s. In `Publication::write_snapshot`, erasing a `File` behind `Box<dyn Read>` prevented Rust's Linux file-to-file `io::copy` specialization. With `sync=always` the resulting small writes are individually synchronous even without a userspace `fsync` per write. Keeping concrete Files permits kernel offload; generated records use `write_all`. Other filesystems may fall back to buffered copying. We did not change synchronization, no-clobber publication, manifest reuse or post-copy digest verification.
+
+Reproduce with `python3 -B tests/publication_profile.py /absolute/normal/stashd-core /private/disposable` as a non-root service user on supported storage. This creates fresh Vaults and deterministic pseudo-random bytes; it times only the settled progressive `publish` request through its reply, independently checks both inventories and payload fixity, replays publication and checks release. Use a separate `--samples 1` under `strace -f -y -s 0 -e trace=write,writev,sendfile,copy_file_range,fsync,fdatasync,syncfs,rename,renameat2` on `custody:serve` (include all threads; do not time the traced run). Identify the target by its `content/component-…` path.
+
+Matched release builds (Rust 1.100.1), identical disposable disk images, no network, 3 vCPU/3 GiB KVM, AHCI `cache=none`, Linux 6.18.71, OpenZFS 2.4.5, ashift 12, 128 KiB records, LZ4, latency bias and `sync=always`. One 77,732,584-byte synthetic component per fresh Vault:
+
+| Core | Untraced publication seconds (three samples) | Component trace |
+| --- | --- | --- |
+| `179bd9e` | 19.985, 20.680, 22.995 | 9,488 × 8,192 + 6,888 bytes via `write` |
+| Same source with concrete File copy | 1.762, 1.781, 1.856 | one 77,732,584-byte `copy_file_range` plus EOF |
+
+Both traces showed a separate single data-bearing `copy_file_range` to `custody-0`, 61 `fsync`, 16 `syncfs`, 24 `renameat2` across the authority lifetime. Median improved 11.6× **in this VM**, not a prediction for the live HDD or evidence of physical durability. A kernel copy can still do internal I/O. Neither download nor export latency is measured here.
+
 ## Plugin deployment capacity
 
 For the bounded single-host profile, set `STASHD_PLUGIN_CGROUP` in **every**
@@ -197,7 +212,7 @@ explicitly configured loopback address. The primary grant is one exact origin
 (scheme, DNS name and port) per revision and component across that
 component's Inputs. An unset or absent policy grants no HTTP requests.
 
-For an anonymous HTTPS v0.20 Input only, an optional `downloads` object maps
+For HTTPS v0.20 Inputs without a bearer binding, an optional `downloads` object maps
 up to 16 additional exact HTTPS origins to literal addresses, for example
 `"downloads": {"https://cdn.example": "192.0.2.25"}`. Core permits only
 bodyless GET without plugin headers to these origins during progressive
@@ -206,7 +221,97 @@ URL does not grant its own origin, redirect following or DNS lookup. A new
 origin or address requires an explicit operator grant; do not grant wildcard
 names. No change to helper or guest network isolation is involved.
 
-Omit `credential` for anonymous access. For a bearer credential, the
+For progressive Acquisition only, `"helper_http": ["tool"]` additionally
+opts an already approved `STASHD_PLUGIN_HELPERS` executable into anonymous
+HTTPS mediation for this exact package revision/component. Approval covers
+**all arguments** the package supplies to that tool (including interpreter
+scripts); review the package and host runtime first. This alone grants no
+credentials, raw network socket or DNS access. A private connected `STASHD_HTTP_FD` carries
+at most 128 sequential GET/POST requests per helper. Core rechecks the grant,
+charges the same invocation transfer budget, observes the actual origin's
+cooldown and spools under custody capacity. On secondary origins only, a
+helper GET may also supply one numeric `Range: bytes=start-end` (end optional).
+No other secondary headers. Helper responses exclude Set-Cookie. The helper
+and guest remain in separate offline namespaces. Removing the grant denies
+subsequent dispatches; cancel work to stop an in-flight transfer.
+
+This is a Core runtime adapter, not a new plugin RPC method. Frames start
+with a big-endian u32 JSON byte count. Request JSON (≤64 KiB) contains
+`method`, `url`, `headers` (≤64 string pairs), and `length` followed by
+that many raw body bytes (POST only, ≤1 MiB). Reply JSON contains `status`,
+`headers` and `length` followed by exactly that many bytes, or just `error`
+(`denied`, `rate-limited`, `unavailable`, or for session helpers
+`credential-denied` / `credential-unavailable`). Malformed frames fail the channel.
+
+A runtime that reserves a sparse virtual arena may need more than the default
+512 MiB per-process address space even for a small workload. Only for that
+reviewed command, set `"sparse_memory_filter": {"program":"tool",
+"args":["extract"]}` in the same private policy. This is opt-in for one
+exact `helper_http` command, including its full nonempty argument vector;
+Core rechecks the policy at launch. It grants neither credentials nor network
+access. A filter without a reservation writer can then reserve up to 64 GiB
+of **virtual address space** per process, with a 512 MiB data-segment limit.
+This is not 64 GiB of RAM: Linux `RLIMIT_DATA` does not cover every mapping,
+so finite cgroup `memory.max` remains the aggregate memory boundary. CPU,
+process, file, descriptor and namespace limits are unchanged. Guest processes,
+writer helpers and other commands retain the 512 MiB address-space limit.
+
+For a **trusted filter only**, an additional `http.json` member may bind one
+optional manifest slot to one exact helper command. For example:
+
+```json
+"helper_credential": {
+  "slot": "session", "id": "opaque-reference", "program": "tool",
+  "args": ["extract"], "environment": "STASHD_CREDENTIAL_SESSION"
+}
+```
+
+Use this only with `helper_http` for that executable, **without** a bearer
+`credential`. Store the nonempty UTF-8 value (no NUL, ≤32 KiB) in a
+service-owned private `<revision>/<component>/<slot>.helper` file (0600).
+Prefer a private temporary filesystem and remove it after use. Do not put
+secret values in the policy, plugin store, invocation options or tool arguments.
+This grant covers every Input on that revision/component. Isolate the worker
+and grant root if only one Input should receive it.
+
+Only Acquisition sees the slot and opaque reference. A helper request must
+match the program, entire argument vector, reference and exact environment
+name (`STASHD_CREDENTIAL_` plus uppercase ASCII, digits or underscores, 96
+characters total at most), without a transferred writer. Core rechecks the
+grant and file at launch, passes the value over the supervisor socket and
+sets it in the tool's environment only. **Trust the exact executable, script,
+dependencies and their descendants with the secret**: they can read it and
+could disclose it via output or requests. The sandbox is not redaction.
+Only this broker channel can send Cookie and Authorization headers to the
+primary HTTPS origin; it cannot access secondary origins, even without
+headers. Other helpers and guest requests stay anonymous. Each dispatch
+rechecks the policy and current file against the launch value. Remove the
+policy and cancel work to revoke; replacing the file invalidates subsequent
+requests from the old session but cannot recall delivered data or prevent
+an in-flight request. No automatic fallback or session write-back.
+
+For v0.20 **complete discovery only**, an optional `complete_key` in `http.json`
+selects a separate exact HTTPS origin instead of the primary. Example:
+
+```json
+"complete_key": {
+  "origin": "https://api.example.org", "address": "192.0.2.1",
+  "header": "x-service-key", "binding": {"slot": "listing", "id": "catalogue"}
+}
+```
+
+Use an optional declared slot, distinct from any helper slot. No bearer may be
+configured alongside it. Install the private `<slot>.token` as the service user
+(mode 0600, ≤4096 bytes, printable non-whitespace ASCII with optional trailing
+newline). Only GET without body or guest headers, with the exact reference and
+origin, is permitted. Core adds the sensitive `x-…-key` header, not a query
+parameter. It checks policy and file on each dispatch. Rotation/removal fails
+closed; bind a new invocation to the new value. Resolve, refresh, acquisition,
+helpers and download origins do not receive this key. The separate API origin
+has its own cooldown and shares the configured trust roots. A missing token is
+not a request for anonymous fallback.
+
+Omit all bindings for anonymous access. For a bearer credential, the
 component must declare the named slot in its manifest. Store the current
 token in `<revision>/<component>/<slot>.token`, mode `0600`, and replace it
 atomically to rotate. Core sends only the reference to the plugin and only
