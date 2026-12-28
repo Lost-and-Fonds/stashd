@@ -138,6 +138,21 @@ After an I/O failure, stop admission, investigate the device and reconcile
 journal and content before resuming. No claim of bounded response to hung I/O,
 physical power-loss testing or recovery from rollback is implied.
 
+### Synchronous OCFL publication profile (28 December 2026 NZDT)
+
+The [live sample](acquisition-v020.md) reported 8,192 bytes per write at 154,903 bytes/s. In `Publication::write_snapshot`, erasing a `File` behind `Box<dyn Read>` prevented Rust's Linux file-to-file `io::copy` specialization. With `sync=always` the resulting small writes are individually synchronous even without a userspace `fsync` per write. Keeping concrete Files permits kernel offload; generated records use `write_all`. Other filesystems may fall back to buffered copying. We did not change synchronization, no-clobber publication, manifest reuse or post-copy digest verification.
+
+Reproduce with `python3 -B tests/publication_profile.py /absolute/normal/stashd-core /private/disposable` as a non-root service user on supported storage. This creates fresh Vaults and deterministic pseudo-random bytes; it times only the settled progressive `publish` request through its reply, independently checks both inventories and payload fixity, replays publication and checks release. Use a separate `--samples 1` under `strace -f -y -s 0 -e trace=write,writev,sendfile,copy_file_range,fsync,fdatasync,syncfs,rename,renameat2` on `custody:serve` (include all threads; do not time the traced run). Identify the target by its `content/component-…` path.
+
+Matched release builds (Rust 1.100.1), identical disposable disk images, no network, 3 vCPU/3 GiB KVM, AHCI `cache=none`, Linux 6.18.71, OpenZFS 2.4.5, ashift 12, 128 KiB records, LZ4, latency bias and `sync=always`. One 77,732,584-byte synthetic component per fresh Vault:
+
+| Core | Untraced publication seconds (three samples) | Component trace |
+| --- | --- | --- |
+| `179bd9e` | 19.985, 20.680, 22.995 | 9,488 × 8,192 + 6,888 bytes via `write` |
+| Same source with concrete File copy | 1.762, 1.781, 1.856 | one 77,732,584-byte `copy_file_range` plus EOF |
+
+Both traces showed a separate single data-bearing `copy_file_range` to `custody-0`, 61 `fsync`, 16 `syncfs`, 24 `renameat2` across the authority lifetime. Median improved 11.6× **in this VM**, not a prediction for the live HDD or evidence of physical durability. A kernel copy can still do internal I/O. Neither download nor export latency is measured here.
+
 ## Plugin deployment capacity
 
 For the bounded single-host profile, set `STASHD_PLUGIN_CGROUP` in **every**
