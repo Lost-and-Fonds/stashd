@@ -95,6 +95,8 @@ authenticated requests, only to the primary origin. No credentialed writer
 helper, bearer combination or additional authenticated origin is supported.
 The broker runs inside the helper lifecycle: teardown drops pending requests
 and response allocations, including when a helper has stopped reading.
+On 28 December 2026 NZDT the [isolated live Input trial](https://github.com/Lost-and-Fonds/youtube/blob/63eb2f0a8933efff55997157c14ebf93253c68aa/native/RECONCILIATION.md#accepted-single-video-trial--28-december-2026-nzdt) exercised Core `179bd9e39ce0103ae08bc1a1734d0ad1ed2f66d0`, SDK `52bbf4e43cbf0c33e7e5fd6d2481d4b482db752a`, Plugin API `b33c7d9cc9ec0c7cd609aff2900c3652f379d323` and YouTube `4a23c561e457265554c8479a588fbd2ca17fa144`, installed revision `b70ccb530b541cc24ae1903d3d051dd571e509f34fa6fb793befe3616d6ea87b`. A normal worker with private host/status counters and then the unmodified worker each acquired one selected source through synchronized custody. Three accepted components per transaction, six byte-checked exports, exact Item and two Asset pins at v1 then v2, unchanged v1 payload paths and released transactions. The repeat downloaded the bytes again. This is not storage qualification. The first publication sample measured 8,519,680 bytes in 1,040 writes over 55 s on synchronous storage. Total acquisition worker times were 662.160 s and 62.722 s, not isolated publication timings.
+
 A separate `sparse_memory_filter` opt-in accommodates a trusted runtime's
 large virtual reservations, not additional resident memory. Only the exact
 reviewed filter command can use this profile; see [grant limits](storage.md#plugin-http-grants).
