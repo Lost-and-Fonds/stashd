@@ -95,6 +95,9 @@ authenticated requests, only to the primary origin. No credentialed writer
 helper, bearer combination or additional authenticated origin is supported.
 The broker runs inside the helper lifecycle: teardown drops pending requests
 and response allocations, including when a helper has stopped reading.
+A separate `sparse_memory_filter` opt-in accommodates a trusted runtime's
+large virtual reservations, not additional resident memory. Only the exact
+reviewed filter command can use this profile; see [grant limits](storage.md#plugin-http-grants).
 
 ### Staging invariants
 

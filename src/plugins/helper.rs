@@ -24,7 +24,9 @@ use uuid::Uuid;
 mod broker;
 use super::http::{SessionStamp, SharedHttp};
 use super::progressive::Session;
-use super::rpc::{TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace};
+use super::rpc::{
+    AddressSpace, TeardownFailed, namespace_pidfd, sandbox, stop_launcher, stop_namespace,
+};
 use super::staging::{Staging, Stream, TransferredWriter};
 use crate::helper_supervisor::{EXITED, FAILED, STARTED};
 use crate::records_and_archives::custody::StagingAllocation;
@@ -244,18 +246,22 @@ impl Helpers {
         status.set_nonblocking(true)?;
         let mut status = tokio::net::UnixStream::from_std(status)?;
         let mut launch_data = Vec::new();
+        let mut memory = AddressSpace::Standard;
         let (broker, endpoint) = if let (Some(http), Some(disk)) =
             (&self.http, &session.staging.disk)
             && {
                 let grant = http.lock().await;
                 grant.permits_helper(name)
             } {
+            let grant = http.lock().await;
+            if writer.is_none() {
+                memory = match grant.filter_memory(name, &params.args).await {
+                    Ok(profile) => profile,
+                    Err(error) => return Ok(Outcome::Error(error)),
+                };
+            }
             let stamp = if let Some(binding) = requested {
-                let environment = match http
-                    .lock()
-                    .await
-                    .helper_environment(name, &params.args, binding)
-                    .await
+                let environment = match grant.helper_environment(name, &params.args, binding).await
                 {
                     Ok(value) => value,
                     Err(error) => return Ok(Outcome::Error(error)),
@@ -282,6 +288,7 @@ impl Helpers {
             self.placement.as_ref(),
             Some(report.as_fd()),
             endpoint.as_ref().map(AsFd::as_fd),
+            memory,
         ) {
             Ok(launched) => launched,
             Err(_) => {

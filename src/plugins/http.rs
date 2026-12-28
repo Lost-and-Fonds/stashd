@@ -45,6 +45,7 @@ struct Policy {
     ca_pem: Option<String>,
     credential: Option<Binding>,
     helper_credential: Option<HelperBinding>,
+    sparse_memory_filter: Option<FilterCommand>,
     #[serde(default)]
     maximum_transfer_bytes: Option<u64>,
     #[serde(default)]
@@ -60,6 +61,13 @@ impl Policy {
         {
             return Err(Error::msg(
                 "Helper HTTP requires progressive HTTPS without a bearer binding",
+            ));
+        }
+        if let Some(filter) = &self.sparse_memory_filter
+            && (!self.helper_http.contains(&filter.program) || filter.args.is_empty())
+        {
+            return Err(Error::msg(
+                "Sparse memory requires an exact HTTP helper command",
             ));
         }
         if let Some(binding) = &self.helper_credential
@@ -142,6 +150,13 @@ struct ProviderCooldown {
 struct Binding {
     slot: String,
     id: String,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct FilterCommand {
+    program: String,
+    args: Vec<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -386,6 +401,28 @@ impl HttpConfig {
 impl Http {
     pub(super) fn permits_helper(&self, name: &str) -> bool {
         self.policy.helper_http.contains(name)
+    }
+
+    pub(super) async fn filter_memory(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<super::rpc::AddressSpace, HelperError> {
+        use super::rpc::AddressSpace;
+        if !self
+            .policy
+            .sparse_memory_filter
+            .as_ref()
+            .is_some_and(|filter| filter.program == program && filter.args == args)
+        {
+            return Ok(AddressSpace::Standard);
+        }
+        let directory = self.directory.clone();
+        let current = task::spawn_blocking(move || read_policy(&directory)).await;
+        if !matches!(current, Ok(Ok(Some(ref policy))) if policy == &self.policy) {
+            return Err(HelperError::Denied);
+        }
+        Ok(AddressSpace::Sparse)
     }
 
     pub fn credentials(&self, acquisition: bool) -> Vec<CredentialBinding> {
@@ -813,6 +850,7 @@ mod tests {
         let grant = r#"{
             "origin":"https://example.org", "address":"192.0.2.1", "helper_http":["tool"],
             "downloads":{"https://cdn.example":"192.0.2.2"},
+            "sparse_memory_filter":{"program":"tool","args":["extract"]},
             "helper_credential":{"slot":"session", "id":"opaque", "program":"tool",
                 "args":["extract"], "environment":"STASHD_CREDENTIAL_SESSION"}
         }"#;
@@ -842,6 +880,17 @@ mod tests {
         let mut requested = http.credentials(true).pop().unwrap();
         assert_eq!(requested.name, "session");
         let args = [String::from("extract")];
+        use crate::plugins::rpc::AddressSpace;
+        assert!(matches!(
+            http.filter_memory("tool", &args).await,
+            Ok(AddressSpace::Sparse)
+        ));
+        for (program, argv) in [("tool", vec!["download".into()]), ("other", args.to_vec())] {
+            assert!(matches!(
+                http.filter_memory(program, &argv).await,
+                Ok(AddressSpace::Standard)
+            ));
+        }
         let denied = |result| assert!(matches!(result, Err(HelperError::CredentialDenied)));
         denied(http.helper_environment("tool", &args, &requested).await);
         requested.name = "STASHD_CREDENTIAL_SESSION".into();
@@ -898,6 +947,10 @@ mod tests {
             Err(HttpError::CredentialUnavailable)
         ));
         fs::remove_file(directory.path().join("http.json")).unwrap();
+        assert!(matches!(
+            http.filter_memory("tool", &args).await,
+            Err(HelperError::Denied)
+        ));
         denied(http.helper_environment("tool", &args, &requested).await);
     }
 

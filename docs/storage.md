@@ -228,6 +228,19 @@ that many raw body bytes (POST only, ≤1 MiB). Reply JSON contains `status`,
 (`denied`, `rate-limited`, `unavailable`, or for session helpers
 `credential-denied` / `credential-unavailable`). Malformed frames fail the channel.
 
+A runtime that reserves a sparse virtual arena may need more than the default
+512 MiB per-process address space even for a small workload. Only for that
+reviewed command, set `"sparse_memory_filter": {"program":"tool",
+"args":["extract"]}` in the same private policy. This is opt-in for one
+exact `helper_http` command, including its full nonempty argument vector;
+Core rechecks the policy at launch. It grants neither credentials nor network
+access. A filter without a reservation writer can then reserve up to 64 GiB
+of **virtual address space** per process, with a 512 MiB data-segment limit.
+This is not 64 GiB of RAM: Linux `RLIMIT_DATA` does not cover every mapping,
+so finite cgroup `memory.max` remains the aggregate memory boundary. CPU,
+process, file, descriptor and namespace limits are unchanged. Guest processes,
+writer helpers and other commands retain the 512 MiB address-space limit.
+
 For a **trusted filter only**, an additional `http.json` member may bind one
 optional manifest slot to one exact helper command. For example:
 

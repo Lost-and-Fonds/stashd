@@ -431,6 +431,7 @@ async fn invoke(
         admission.as_ref().map(|a| &a.placement),
         None,
         None,
+        AddressSpace::Standard,
     )?;
     crate::operations::capacity::external_started();
     // The launcher is already a member of the reserved group by the time
@@ -614,6 +615,11 @@ pub(super) async fn stop_namespace(namespace: &AsyncFd<OwnedFd>, child: &mut Chi
     Ok(())
 }
 
+pub(super) enum AddressSpace {
+    Standard,
+    Sparse,
+}
+
 pub(super) fn sandbox(
     root: &Path,
     executable: &Path,
@@ -621,6 +627,7 @@ pub(super) fn sandbox(
     placement: Option<&File>,
     helper_status: Option<BorrowedFd<'_>>,
     helper_http: Option<BorrowedFd<'_>>,
+    memory: AddressSpace,
 ) -> Result<(Child, tokio::net::UnixStream, UnixStream)> {
     let (reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
@@ -637,9 +644,17 @@ pub(super) fn sandbox(
     let helper_fd = helper_status.map(|fd| fd.as_raw_fd());
     let http_fd = helper_http.map(|fd| fd.as_raw_fd());
     let mut command = Command::new("/usr/bin/prlimit");
+    match memory {
+        AddressSpace::Standard => command.arg("--as=536870912"),
+        // Some runtimes reserve a large inaccessible arena. Bound the virtual
+        // reservation separately; retain a data limit and cgroup accounting.
+        AddressSpace::Sparse if placement.is_some() && helper_fd.is_some() && http_fd.is_some() => {
+            command.args(["--as=68719476736", "--data=536870912"])
+        }
+        AddressSpace::Sparse => return Err(Error::msg("Sparse memory requires a bounded helper")),
+    };
     command
         .args([
-            "--as=536870912",
             "--cpu=60",
             "--fsize=16777216",
             "--nofile=64",
