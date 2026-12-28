@@ -153,6 +153,22 @@ def main():
             check=True,
         )
         stash, uri, rows = fixture(env, root)
+        # Disposable-only hostile observation at the read boundary. The real
+        # filesystem discovery above has no plugin metadata facets of its own.
+        sql("""
+            update discovery_items set observation = json_build_object(
+                'id', 'untrusted', 'reference', 'https://signed.example/?private-secret',
+                'metadata', json_build_array(
+                    json_build_object('schema', 'urn:stashd:youtube:atom:1', 'json',
+                        json_build_object('title', '<img onerror=alert(1)> observed',
+                                          'extra', 'private-secret')::text),
+                    json_build_object('schema', 'urn:example:unknown', 'json',
+                        json_build_object('title', 'https://signed.example/?private-secret',
+                                          'channel', '/tmp/private-secret')::text)))
+            where source_id = (
+                select source_id from catalogue_sources order by item_uri desc limit 1
+            )
+        """)
         with server(root, env) as base:
             c = Client(base)
             get = c.request
@@ -225,6 +241,9 @@ def main():
                         and detail["record"]["assets"][0]["version"] == v
                     )
             assert get("/api/v1/items/" + second["items"][0]["id"])["record"] is None
+            facets = second["items"][-1]["observation"]["facets"]
+            assert facets[0]["title"] == "<img onerror=alert(1)> observed"
+            assert facets[1]["title"] is None and facets[1]["channel"] is None
             sql("update archive_snapshots set indexed_at=now()-interval '2 days'")
             assert get("/api/v1/vault")["snapshot"]["state"] == "stale"
             get("/api/v1/auth/logout", 204, {})
