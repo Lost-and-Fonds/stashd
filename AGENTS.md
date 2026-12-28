@@ -4,7 +4,11 @@
 
 Start with the [implementation brief](docs/implementation.md) and its current
 source map. Read the applicable runtime profile and acceptance evidence before
-changing a boundary. The early milestones, custody plans and superseded parts
+changing a boundary. For frontend or application HTTP API work, read the
+[frontend reconciliation](docs/frontend-reconciliation.md) before introducing
+UI or API functionality. Reuse the existing frontend and implement the
+Rust-native application contract; PHP is a deprecated reference, not a second
+actively developed frontend. The early milestones, custody plans and superseded parts
 of [the decisions record](docs/decisions.md) retain historical evidence; they
 do not override the ratified architecture, the published Plugin API or these
 model-first persistence rules.
