@@ -153,6 +153,28 @@ Matched release builds (Rust 1.100.1), identical disposable disk images, no netw
 
 Both traces showed a separate single data-bearing `copy_file_range` to `custody-0`, 61 `fsync`, 16 `syncfs`, 24 `renameat2` across the authority lifetime. Median improved 11.6× **in this VM**, not a prediction for the live HDD or evidence of physical durability. A kernel copy can still do internal I/O. Neither download nor export latency is measured here.
 
+#### Isolated physical-storage comparison (28 December 2026 NZDT)
+
+The same harness ran on a single rotational SATA disk, OpenZFS 2.4.3,
+128 KiB records, LZ4, latency bias and `sync=always`. Each invocation used
+`--samples 1` with the same 77,732,584-byte synthetic payload in a fresh
+private Vault, separate from the archive and without database or network
+access. Both normal binaries ran under the same 80% CPU and 640 MiB limits.
+No pool or dataset properties changed.
+
+| Installed Core | Publication seconds |
+| --- | --- |
+| Previous `baa65bd` | 727.131 |
+| Integrated `029b658`, including `d937897` | 8.911, 11.005, 12.339 |
+
+All four runs passed receipt digest, replay, inventory, payload and release
+checks. The previous run took **66.1× as long as the new median**. This is
+one baseline sample versus three later samples, not a controlled estimate
+of variance or attribution to one commit. Cache state and competing disk
+activity were not controlled. The matched VM traces above isolate the copy
+change. These are publication times, not total ingestion, PHP comparisons
+or physical fault tests.
+
 ## Plugin deployment capacity
 
 For the bounded single-host profile, set `STASHD_PLUGIN_CGROUP` in **every**
