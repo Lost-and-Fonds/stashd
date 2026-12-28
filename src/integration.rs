@@ -1,6 +1,6 @@
 mod acquisition;
 mod broadcast;
-mod external;
+pub(crate) mod external;
 mod filesystem;
 pub(crate) mod models;
 

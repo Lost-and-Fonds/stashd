@@ -1,0 +1,10 @@
+**/node_modules/
+/dist/
+/.nuxt/
+/auto-imports.d.ts
+/components.d.ts
+/playwright-report/
+/test-results/
+/blob-report/
+*.local
+.DS_Store

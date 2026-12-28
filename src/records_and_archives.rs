@@ -1,6 +1,6 @@
 pub(crate) mod custody;
 mod ocfl;
-mod projection;
+pub(crate) mod projection;
 mod records;
 mod transactions;
 
@@ -25,9 +25,15 @@ const ROOT_MARKER: &str = "0=ocfl_1.1";
 const ROOT_DECLARATION: &[u8] = b"ocfl_1.1\n";
 const LAYOUT: &str = "0004-hashed-n-tuple-storage-layout";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Newtype)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, laravel::Newtype)]
 #[serde(transparent)]
 pub(crate) struct VaultId(pub(crate) String);
+
+impl std::fmt::Display for VaultId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::Newtype)]
 #[serde(transparent)]

@@ -34,7 +34,7 @@ pub(super) const DEADLINE: Duration = Duration::from_secs(20);
 // Keep the existing text encoding: a protocol token may contain NUL.
 #[derive(Clone, Debug, Deserialize, Serialize, laravel::Newtype)]
 #[serde(transparent)]
-pub(super) struct EncodedToken(String);
+pub(crate) struct EncodedToken(String);
 
 impl EncodedToken {
     fn encode(value: &str) -> Result<Self> {
@@ -47,12 +47,12 @@ impl EncodedToken {
 }
 
 #[model(table = "external_input_pins")]
-pub(super) struct ExternalInputPin {
+pub(crate) struct ExternalInputPin {
     #[key]
-    input_id: InputId,
-    plugin: String,
-    revision: String,
-    component: String,
+    pub(crate) input_id: InputId,
+    pub(crate) plugin: String,
+    pub(crate) revision: String,
+    pub(crate) component: String,
     resolved: EncodedToken,
     resolved_key: Vec<u8>,
     refresh_state: Option<EncodedToken>,
@@ -63,7 +63,7 @@ pub(super) struct ExternalInputPin {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, laravel::Newtype)]
 #[serde(transparent)]
-pub(super) struct ProducerNamespace(pub(super) String);
+pub(crate) struct ProducerNamespace(pub(super) String);
 
 pub async fn configure_external(
     store: PathBuf,

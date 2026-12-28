@@ -1,0 +1,268 @@
+openapi: 3.1.0
+info:
+  title: Stashd browser application
+  version: 1.0.0
+  description: >-
+    Same-origin single-owner application, not the plugin protocol. Load /login for
+    the session and XSRF-TOKEN cookies before posting. Send the decoded XSRF-TOKEN
+    as X-XSRF-TOKEN. Lists use 25 rows per page, ordered by stable identity;
+    histories use descending version. Responses are point-in-time observations,
+    not a new fixity check. A null version never proves archival absence.
+security: [{ owner: [] }]
+paths:
+  /api/v1/auth/login:
+    post:
+      security: []
+      parameters: [ { $ref: '#/components/parameters/Csrf' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Login' }
+      responses:
+        '200': { $ref: '#/components/responses/Owner' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/auth/logout:
+    post:
+      parameters: [ { $ref: '#/components/parameters/Csrf' } ]
+      responses:
+        '204': { description: Session invalidated }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/auth/me:
+    get:
+      responses:
+        '200': { $ref: '#/components/responses/Owner' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/stashes:
+    get:
+      parameters: [ { $ref: '#/components/parameters/Page' } ]
+      responses:
+        '200':
+          description: Derived membership and projected preservation counts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Stashes' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/stashes/{id}:
+    get:
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Known Catalogue membership, first ten Inputs and ten most recent Runs per Input
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Inventory' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/vault:
+    get:
+      parameters: [ { $ref: '#/components/parameters/Page' } ]
+      responses:
+        '200':
+          description: Projected Item heads independent of Stash membership; stash is null
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Inventory' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/items/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'Catalogue UUID or standalone Item object URN' }
+        - { $ref: '#/components/parameters/Page' }
+        - { name: version, in: query, schema: { $ref: '#/components/schemas/Version' } }
+      responses:
+        '200':
+          description: Observation and selected projected record (defaults to head); page affects only version list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Detail' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    owner: { type: apiKey, in: cookie, name: stashd_browser }
+  parameters:
+    Csrf: { name: X-XSRF-TOKEN, in: header, required: true, schema: { type: string } }
+    Page: { name: page, in: query, schema: { type: integer, minimum: 1, maximum: 100000, default: 1 } }
+  responses:
+    Owner:
+      description: Signed-in owner
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Owner' }
+    Error:
+      description: Invalid request, unavailable record, authentication, CSRF, rate limit or service error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [status, message]
+          properties:
+            status: { type: integer, minimum: 400, maximum: 599 }
+            message: { type: string }
+    Login:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username: { type: string }
+        password: { type: string, writeOnly: true }
+    Owner:
+      type: object
+      additionalProperties: false
+      required: [username]
+      properties:
+        username: { type: string }
+    Snapshot:
+      type: object
+      additionalProperties: false
+      required: [vault, indexed_at, incidents, state]
+      properties:
+        vault: { type: string }
+        indexed_at: &optional { type: [string, 'null'] }
+        incidents: { type: [integer, 'null'] }
+        state: { type: string, enum: [missing, partial, stale, snapshot] }
+    Stash:
+      type: object
+      additionalProperties: false
+      required: [id, name, inputs, known, preserved]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        inputs: &count { type: integer, minimum: 0 }
+        known: *count
+        preserved: { type: integer, minimum: 0, description: Count of matching projected heads only. Unknown when snapshot missing. }
+    Stashes:
+      type: object
+      additionalProperties: false
+      required: [snapshot, stashes, more]
+      properties:
+        snapshot: { $ref: '#/components/schemas/Snapshot' }
+        stashes: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/Stash' } }
+        more: { type: boolean }
+    InputSummary:
+      type: object
+      additionalProperties: false
+      required: [input, runs]
+      properties:
+        input:
+          type: object
+          additionalProperties: false
+          required: [id, plugin, component, revision, entry]
+          properties:
+            id: { type: string }
+            plugin: *optional
+            component: { type: string }
+            entry: *optional
+            revision: *optional
+        runs:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, assignment, intent, state, admitted_at, coverage, items, batches]
+            properties:
+              id: { type: string }
+              assignment: { type: string }
+              intent: { type: string, enum: [refresh, complete] }
+              state: { type: string }
+              admitted_at: { type: string }
+              coverage: { enum: [indeterminate, partial, exhaustive, null] }
+              items: *count
+              batches: *count
+    Version: { type: string, pattern: '^v[1-9][0-9]*$' }
+    Item:
+      type: object
+      additionalProperties: false
+      required: [id, input_id, source_id, version, observation]
+      properties:
+        id: { type: string }
+        input_id: *optional
+        source_id: *optional
+        version: { anyOf: [ { $ref: '#/components/schemas/Version' }, { type: 'null' } ] }
+        observation:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [id, facets]
+          properties:
+            id: *optional
+            facets:
+              type: array
+              maxItems: 8
+              items:
+                type: object
+                additionalProperties: false
+                required: [schema, title, channel, published]
+                properties:
+                  schema: { type: string }
+                  title: *optional
+                  channel: *optional
+                  published: *optional
+    Inventory:
+      type: object
+      additionalProperties: false
+      required: [snapshot, stash, inputs, items, more]
+      properties:
+        snapshot: { $ref: '#/components/schemas/Snapshot' }
+        stash: { anyOf: [ { $ref: '#/components/schemas/Stash' }, { type: 'null' } ] }
+        inputs: { type: array, maxItems: 10, items: { $ref: '#/components/schemas/InputSummary' } }
+        items: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/Item' } }
+        more: { type: boolean }
+    Component:
+      type: object
+      additionalProperties: false
+      required: [file, name, asset, bytes, algorithm, digest, receipt, attempt, media_type]
+      properties:
+        file: *optional
+        name: *optional
+        asset: *optional
+        bytes: { type: string, pattern: '^[0-9]+$' }
+        algorithm: { type: string }
+        digest: { type: string }
+        receipt: *optional
+        attempt: *optional
+        media_type: *optional
+    Asset:
+      type: object
+      additionalProperties: false
+      required: [id, version, components, truncated]
+      properties:
+        id: { type: string }
+        version: { $ref: '#/components/schemas/Version' }
+        components: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/Component' } }
+        truncated: { type: boolean }
+    Record:
+      type: [object, 'null']
+      additionalProperties: false
+      required: [id, version, title, transaction, scope, basis, contract, outcome, enumeration, assets, truncated]
+      properties:
+        id: { type: string }
+        version: { $ref: '#/components/schemas/Version' }
+        title: *optional
+        transaction: *optional
+        scope: *optional
+        basis: *optional
+        contract: *optional
+        outcome: *optional
+        enumeration: *optional
+        assets: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/Asset' } }
+        truncated: { type: boolean }
+    Detail:
+      type: object
+      additionalProperties: false
+      required: [item, snapshot, versions, record, more]
+      properties:
+        item: { $ref: '#/components/schemas/Item' }
+        snapshot: { $ref: '#/components/schemas/Snapshot' }
+        versions: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/Version' } }
+        record: { $ref: '#/components/schemas/Record' }
+        more: { type: boolean }
