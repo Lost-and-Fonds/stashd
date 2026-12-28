@@ -1020,6 +1020,7 @@ async fn create_external_input(
     component: String,
     reference: String,
     #[arg(long)] producer_namespace: Option<String>,
+    #[arg(long)] replace_input: Option<InputId>,
     config: Section<PluginConfig>,
     console: &mut Console,
 ) -> Result<()> {
@@ -1030,6 +1031,7 @@ async fn create_external_input(
         component,
         reference,
         producer_namespace,
+        replace_input,
     )
     .await?;
     console.line(input.to_string());

@@ -38,6 +38,16 @@ the exact saved source selection and observation to the capture scope. Asset
 identity is derived from the Item, producer namespace, and semantic Asset key.
 The component key is scoped to that Asset; neither key is used as a path.
 
+To adopt a reviewed, identity-compatible v0.20 revision **for future Runs**,
+repeat the configuration command with the new revision and `--replace-input INPUT_ID`.
+This is an explicit operator assertion of source-ID compatibility. Core probes and
+resolves the new package, locks the existing Input against admission, requires the
+same plugin, component, non-null producer namespace and exact resolved identity,
+and rejects a conflicting pin or unfinished non-abandoned discovery. A revision
+change clears the opaque refresh baseline but retains the Input and its catalogue.
+Existing Demands retain their immutable package selection; keep the old packages.
+Omitting the option continues to configure revisions independently.
+
 Operations offers work and records Attempts. Vault custody activates the offer,
 orders expectations and confirmation, and decides each acceptance after verifying
 private prepared bytes. A response can be lost after the durable journal write.

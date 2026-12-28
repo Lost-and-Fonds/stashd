@@ -614,6 +614,49 @@ def lost_helper(vault, revision, sql):
     print("Worker death with a helper holding a transferred writer drained the cgroup, retained no false custody and permitted explicit Resume")
 
 
+def revision_transition(vault, revision, sql):
+    env = vault.env
+    package = vault.root.parent / 'package'
+    (package / 'revision.txt').write_text('next\n')
+    candidate = reply(env, 'plugin:install', str(package))['revision']
+    assert candidate != revision
+    source = 'fixture:v020:plain/catalogue/1'
+    domain = 'notebook-demo-editions'
+
+    def configure(pin, reference=source, namespace=domain, replace=None, error=None):
+        args = ['input:create-external', 'notebook-input', pin, 'input', reference, '--producer-namespace', namespace]
+        if replace:
+            args.extend(['--replace-input', replace])
+        if error:
+            failure = cli(env, *args, check=False)
+            assert failure.returncode and error in failure.stderr, failure
+        else:
+            return reply(env, *args)['id']
+
+    original = configure(revision)
+    initial = reply(env, 'input:discover', original)
+    configure(candidate, replace=original, error='Finish or abandon')
+    reply(env, 'operations:work')
+    rows = pages(env, 'input:discoveries', initial['run_id'])
+    assert len(rows) == 1
+    configure(candidate, namespace='wrong', replace=original, error='requires identical')
+    different = 'fixture:v020:plain/other/1'
+    configure(candidate, reference=different, replace=original, error='requires identical')
+    other = configure(candidate, reference=different)
+    assert configure(candidate, replace=original) == original != other
+    assert configure(candidate) == original
+    second = reply(env, 'input:discover', original)
+    reply(env, 'operations:work')
+    assert rows == pages(env, 'input:discoveries', second['run_id'])
+    for run, pin in [(initial, revision), (second, candidate)]:
+        saved = json.loads(sql(f"SELECT input::text FROM demands WHERE assignment_id='{run['assignment_id']}'"))
+        assert saved['revision'] == pin and saved['input'] == original
+    duplicate = configure(revision)
+    assert duplicate != original
+    configure(candidate, replace=duplicate, error='Another Input')
+    print('Revision transition: pending Run and incompatible changes refused, catalogue and prior Demand retained')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -648,6 +691,7 @@ def main():
             with database() as (url, sql):
                 vault, revision = setup(Path(folder), url, acceptance.BIN, deployment)
                 expectation_diagnostics(vault, revision, sql)
+                revision_transition(vault, revision, sql)
         return
     if args.plugin_api:
         from progressive_vector_acceptance import run
