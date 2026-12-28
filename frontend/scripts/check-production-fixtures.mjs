@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const sourceRoot = path.resolve('frontend/src')
+const sourceRoot = path.resolve('src')
 const sourceExtensions = new Set(['.js', '.jsx', '.ts', '.tsx', '.vue'])
 const excludedPath = /(?:^|[\\/])(?:test|tests)(?:[\\/]|$)|(?:\.(?:test|spec))\.[^.]+$/i
 const importPattern = /(?:\bfrom\s*|\bimport\s*\(|\brequire\s*\()(['"])([^'"]+)\1/g
@@ -34,5 +34,5 @@ if (violations.length) {
   console.error(violations.join('\n'))
   process.exitCode = 1
 } else {
-  console.log('No fixture/mock/demo imports found in frontend/src.')
+  console.log('No fixture/mock/demo imports found in src.')
 }

@@ -4,18 +4,18 @@ import ui from '@nuxt/ui/vite'
 
 export default defineConfig({
   root: '.',
-  publicDir: false,
+  publicDir: 'public',
   build: {
-    outDir: 'public',
-    emptyOutDir: false
+    outDir: 'dist',
+    emptyOutDir: true,
+    license: { fileName: 'DEPENDENCIES.md' }
   },
   server: {
-    host: true,
+    host: '127.0.0.1',
     port: 5174,
     strictPort: true,
-    allowedHosts: ['stashd.test'],
     watch: {
-      ignored: ['**/.env', '**/target/**', '**/vendor/**']
+      ignored: ['**/.env', '**/dist/**']
     }
   },
   plugins: [
@@ -24,6 +24,8 @@ export default defineConfig({
       // ponytail: no light/dark toggle yet, so skip the color-mode runtime
       // and let the static `class="dark"` in index.html decide the theme.
       colorMode: false,
+      // Never fetch interface assets from the public Iconify service.
+      icon: { clientBundle: { icons: ['lucide:menu', 'lucide:loader-circle', 'lucide:circle-alert', 'lucide:chevron-right'] } },
       ui: {
         colors: {
           primary: 'amber',

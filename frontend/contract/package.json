@@ -1,0 +1,15 @@
+{
+  "name": "stashd-browser-contract",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "openapi-typescript ../../docs/openapi.yaml -o ../src/api/contract.ts",
+    "check": "npm run generate && git diff --exit-code -- ../src/api/contract.ts"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3",
+    "ajv": "8.21.0",
+    "yaml": "2.8.2"
+  }
+}

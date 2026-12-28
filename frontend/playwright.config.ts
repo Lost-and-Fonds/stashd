@@ -1,24 +1,14 @@
-import { defineConfig, devices } from '@playwright/test';
+import { defineConfig, devices } from '@playwright/test'
 
+if (!process.env.STASHD_BASE_URL || !process.env.STASHD_TEST_PASSWORD) throw new Error('Run tests/browser_acceptance.py against a disposable Core installation.')
 export default defineConfig({
-    testDir: './e2e',
-    // e2e/manual/ hits live YouTube and real ffmpeg -- opt-in only
-    // (npx playwright test e2e/manual/<file>), never part of a routine sweep.
-    testIgnore: '**/manual/**',
-    fullyParallel: true,
-    forbidOnly: !!process.env.CI,
-    retries: process.env.CI ? 2 : 0,
-    reporter: 'list',
-    use: {
-        baseURL: process.env.STASHD_BASE_URL ?? 'https://stashd.test',
-        ignoreHTTPSErrors: true,
-        trace: 'on-first-retry',
-        screenshot: 'only-on-failure',
-    },
-    projects: [
-        {
-            name: 'chromium',
-            use: { ...devices['Desktop Chrome'] },
-        },
-    ],
-});
+  testDir: './e2e',
+  workers: 1,
+  forbidOnly: true,
+  reporter: 'list',
+  use: { baseURL: process.env.STASHD_BASE_URL, trace: 'off' },
+  projects: [
+    { name: 'desktop', use: { ...devices['Desktop Chrome'] } },
+    { name: 'phone', use: { ...devices['Desktop Chrome'], viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } }
+  ]
+})

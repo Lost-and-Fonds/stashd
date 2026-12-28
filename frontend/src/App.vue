@@ -1,27 +1,29 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
-import { logout } from './api/auth'
-import { stopLiveUpdates } from './live/mercure'
+import { ref } from 'vue'
+import { logout } from './api/browser'
+
+const open = ref(false)
+const failed = ref(false)
 
 const route = useRoute()
 const router = useRouter()
 
 async function signOut(): Promise<void> {
+  open.value = false
+  failed.value = false
   try {
     await logout()
-  } finally {
-    stopLiveUpdates()
-    await router.push({ name: 'login' })
+    await router.replace({ name: 'login' })
+  } catch {
+    failed.value = true
   }
 }
 
 const primaryLinks = [
   { label: 'Stashes', icon: 'i-lucide-inbox', to: '/stashes' },
-  { label: 'Vault', icon: 'i-lucide-archive', to: '/vault' },
-  { label: 'Status', icon: 'i-lucide-activity', to: '/status' }
+  { label: 'Vault', icon: 'i-lucide-archive', to: '/vault' }
 ]
-
-const mobileItems = [primaryLinks, [{ label: 'Configure', icon: 'i-lucide-sliders-horizontal', to: '/settings' }]]
 
 </script>
 
@@ -40,11 +42,10 @@ const mobileItems = [primaryLinks, [{ label: 'Configure', icon: 'i-lucide-slider
         </nav>
 
         <div class="ml-auto hidden items-center gap-2 md:flex">
-          <UButton label="Configure" icon="i-lucide-sliders-horizontal" to="/settings" variant="ghost" color="neutral" size="sm" class="font-mono" />
           <UButton label="Sign out" variant="ghost" color="neutral" size="sm" class="font-mono" @click="signOut" />
         </div>
 
-        <UDrawer direction="left" :handle="false" class="ml-auto md:hidden">
+        <UDrawer v-model:open="open" title="Navigation" direction="left" :handle="false" class="ml-auto md:hidden">
           <UButton icon="i-lucide-menu" variant="ghost" color="neutral" aria-label="Open navigation" />
           <template #body>
             <div class="flex w-64 flex-col gap-6">
@@ -52,9 +53,10 @@ const mobileItems = [primaryLinks, [{ label: 'Configure', icon: 'i-lucide-slider
                 stashd<span class="text-primary">_</span>
               </p>
               <nav class="flex flex-col gap-1" aria-label="Primary navigation">
-                <RouterLink v-for="item in mobileItems.flat()" :key="item.to" :to="item.to" class="rounded-md px-2.5 py-2 font-mono text-sm text-muted transition-colors hover:bg-elevated/50 hover:text-highlighted">
+                <RouterLink v-for="item in primaryLinks" @click="open = false" :key="item.to" :to="item.to" class="rounded-md px-2.5 py-2 font-mono text-sm text-muted transition-colors hover:bg-elevated/50 hover:text-highlighted">
                   {{ item.label }}
                 </RouterLink>
+                <UButton label="Sign out" variant="ghost" color="neutral" class="font-mono" @click="signOut" />
               </nav>
             </div>
           </template>
@@ -62,6 +64,7 @@ const mobileItems = [primaryLinks, [{ label: 'Configure', icon: 'i-lucide-slider
       </header>
 
       <main class="min-h-0 flex-1 overflow-y-auto">
+        <UAlert v-if="failed" color="error" title="Sign out could not be confirmed. Reload and try again." />
         <RouterView />
       </main>
     </div>
