@@ -1015,6 +1015,14 @@ mod tests {
                 .await,
             Err(HttpError::CredentialUnavailable)
         ));
+        // A requested slot with a removed file yields Some(None) after
+        // transpose, not the None used for an anonymous request.
+        fs::remove_file(&key).unwrap();
+        assert!(matches!(
+            http.request(request(api, "GET", "opaque"), None, None)
+                .await,
+            Err(HttpError::CredentialUnavailable)
+        ));
         fs::remove_file(policy).unwrap();
         assert!(matches!(
             http.request(request(api, "GET", "opaque"), None, None)
