@@ -3,7 +3,8 @@
 Ratified product direction, 28 December 2026 (NZ). This document governs
 frontend integration with Rust Core. It records decisions, source evidence
 and implementation gaps; it is not a claim that the browser application or
-its HTTP API has been implemented.
+its HTTP API has been implemented. For the subsequent slices 0–1 implementation,
+see [browser scope and verification](browser.md) and [OpenAPI](openapi.yaml).
 
 ## Decisions
 

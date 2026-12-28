@@ -54,8 +54,8 @@ publication and its measured limits.
 
 Stashd Core is the primary native Rust and Laravel Rust application. PHP
 Stashd is deprecated and retained as the behavioural/interoperability reference
-and for existing installations until verified migration. The existing frontend
-is to be integrated here as the single actively developed UI; see the
+and for existing installations until verified migration. The [imported Vue
+browser](browser.md) is now the single actively developed UI; see the
 [frontend reconciliation](frontend-reconciliation.md). Preserve the departmental responsibilities,
 terms and invariants, and the independently specified acceptance outcomes.
 Keep PostgreSQL as operational authority (development and CI use 19.0) and OCFL Vaults as preservation
